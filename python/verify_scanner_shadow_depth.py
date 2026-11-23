@@ -4,6 +4,8 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
+from dataclasses import replace
+from fractions import Fraction
 from itertools import groupby
 import json
 from pathlib import Path
@@ -13,6 +15,8 @@ import tempfile
 from threading import Barrier
 import time
 
+from opportunity_scanner.arbitrage_scanner import Observation, scan
+from strategies.cross_venue.arbitrage_economics import InstrumentRules
 from opportunity_scanner.scanner_runtime import (
     MAX_FRAME, MAX_HL_METADATA_BYTES, HyperliquidScannerAdapter,
     NativeScannerAdapter, OkxScannerAdapter, PublicTransport,
@@ -81,7 +85,18 @@ def discover(executable, directory, venue, payload, received, symbols):
     )) for symbol in symbols}
 
 
-def stream(executable, root, venue, seconds, ready):
+def write_record(channel, log, config, sequence, operation, payload, received, epoch):
+    message = request(config, sequence, operation, payload, received, epoch)
+    result = channel.request(message)
+    del message["payload"]
+    log.write(json.dumps(dict(input=message, result=result), separators=(",", ":")) + "\n")
+    log.flush()
+    if (operation != "book" and result["failure"]) or result["capture_failed"] or result["capture_full"]:
+        raise ValueError(f"{operation}: {result['failure']}")
+    return result
+
+
+def stream(executable, root, venue, seconds, ready, recover):
     from websockets.sync.client import connect
 
     okx = venue == 1
@@ -113,13 +128,8 @@ def stream(executable, root, venue, seconds, ready):
 
         def submit(symbol, operation, payload, received, epoch):
             sequence[symbol] += 1
-            message = request(configs[symbol], sequence[symbol], operation, payload, received, epoch)
-            result = channels[symbol].request(message)
-            del message["payload"]
-            logs[symbol].write(json.dumps(dict(input=message, result=result), separators=(",", ":")) + "\n")
-            logs[symbol].flush()
-            if (operation != "book" and result["failure"]) or result["capture_failed"] or result["capture_full"]:
-                raise ValueError(f"{symbol}: {operation}: {result['failure']}")
+            result = write_record(channels[symbol], logs[symbol], configs[symbol], sequence[symbol],
+                                  operation, payload, received, epoch)
             if operation == "book" and result["healthy"]:
                 healthy_books[symbol] += 1
 
@@ -129,8 +139,14 @@ def stream(executable, root, venue, seconds, ready):
         # Timestamp socket delivery before the native worker waits on durable writes.
         writer = stack.enter_context(ThreadPoolExecutor(max_workers=1))
         pending = []
-        with connect(url, open_timeout=10, close_timeout=2, max_size=MAX_FRAME) as socket:
-            ready.wait(timeout=30)
+        frame_limit = 2 * MAX_SESSION_FRAMES if recover else MAX_SESSION_FRAMES
+        def capture(epoch, duration):
+            with connect(url, open_timeout=10, close_timeout=2, max_size=MAX_FRAME) as socket:
+                receive(socket, epoch, duration)
+
+        def receive(socket, epoch, duration):
+            if epoch == 1:
+                ready.wait(timeout=30)
             if okx:
                 subscriptions = [(symbols, dict(op="subscribe", args=[
                     dict(channel="books5", instId=symbol) for symbol in symbols]))]
@@ -144,9 +160,10 @@ def stream(executable, root, venue, seconds, ready):
                 socket.send(payload)
                 for symbol in markets:
                     sent[symbol] = dict(payload=payload, monotonic_ns=monotonic_ns, utc_ns=utc_ns)
-            (directory / "connection.json").write_text(json.dumps(dict(endpoint=url, subscriptions=sent), indent=2),
-                                                       encoding="utf-8")
-            deadline = time.monotonic() + seconds
+            name = "connection.json" if epoch == 1 else f"connection-{epoch}.json"
+            (directory / name).write_text(json.dumps(dict(endpoint=url, subscriptions=sent), indent=2),
+                                          encoding="utf-8")
+            deadline = time.monotonic() + duration
             while (remaining := deadline - time.monotonic()) > 0:
                 try:
                     payload = socket.recv(timeout=remaining)
@@ -165,16 +182,89 @@ def stream(executable, root, venue, seconds, ready):
                     if ack and data["subscription"].get("fast") is not True:
                         raise ValueError("Hyperliquid did not acknowledge fast l2Book")
                     symbol = data["subscription"]["coin"] if ack else data["coin"]
-                if len(pending) == MAX_SESSION_FRAMES:
+                if len(pending) == frame_limit:
                     raise ValueError(f"{url}: shadow capture frame limit reached")
-                pending.append(writer.submit(submit, symbol, "subscribe" if ack else "book", payload, received, 1))
+                pending.append(writer.submit(submit, symbol, "subscribe" if ack else "book", payload, received, epoch))
+            if recover and not okx and epoch == 1:
+                cut = timestamp()
+                payload = json.dumps(dict(event="disconnected", cause="controlled_client_close", epoch=epoch))
+                for symbol in symbols:
+                    pending.append(writer.submit(submit, symbol, "disconnected", payload, cut, epoch))
+
+        capture(1, 2 * seconds + 5 if recover and okx else seconds)
+        if recover and not okx:
+            time.sleep(1)
+            capture(2, seconds)
         for future in pending:
             future.result()
         if min(healthy_books.values()) < 2:
             raise ValueError(f"{url}: insufficient healthy snapshots: {healthy_books}")
 
 
-def verify_market(executable, directory, symbol, replay_root):
+def capture_incremental_gap(executable, root):
+    from websockets.sync.client import connect
+
+    symbol = "BTC-USDT"
+    directory = root / "okx-incremental"
+    directory.mkdir()
+    metadata = PublicTransport().request(OKX_REST + "/api/v5/public/instruments?instType=SPOT&instId=" + symbol)
+    received = timestamp()
+    config = discover(executable, directory / "catalogue", 1, metadata, received, (symbol,))[symbol]
+    with (worker(executable, directory / symbol, config) as channel,
+          (directory / (symbol + ".jsonl")).open("x", encoding="utf-8") as log,
+          connect(OKX_WS, open_timeout=10, close_timeout=2, max_size=MAX_FRAME) as socket):
+        write_record(channel, log, config, 1, "metadata", metadata, received, 0)
+        dropped = None
+        snapshot_sequence = None
+        topic = "books"
+        socket.send(json.dumps(dict(op="subscribe", args=[dict(channel=topic, instId=symbol)])))
+        deadline = time.monotonic() + 12
+        sequence = 1
+        for _ in range(MAX_SESSION_FRAMES):
+            payload = socket.recv(timeout=max(0, deadline - time.monotonic()))
+            received = timestamp()
+            frame = json.loads(payload)
+            if frame.get("event") == "error":
+                raise ValueError(frame)
+            if frame["arg"]["channel"] != topic:
+                continue
+            ack = frame.get("event") == "subscribe"
+            is_update = frame.get("action") == "update"
+            if is_update:
+                book = frame["data"][0]
+                if snapshot_sequence is None or book["seqId"] == book["prevSeqId"]:
+                    continue
+                if dropped is None:
+                    if book["prevSeqId"] != snapshot_sequence:
+                        raise ValueError("OKX incremental capture already had a gap before the controlled drop")
+                    dropped = book["seqId"]
+                    marker = dict(cause="controlled_drop", payload=payload,
+                                  monotonic_ns=received[0], utc_ns=received[1])
+                    (directory / "dropped.json").write_text(json.dumps(marker, indent=2), encoding="utf-8")
+                    continue
+                if book["prevSeqId"] != dropped:
+                    raise ValueError("OKX incremental capture missed the successor of the controlled drop")
+            sequence += 1
+            result = write_record(channel, log, config, sequence, "subscribe" if ack else "book", payload,
+                                  received, 1 if topic == "books" else 2)
+            if is_update:
+                if result["healthy"] or result["failure"]:
+                    raise ValueError("OKX MarketFeedAdapter did not publish the expected sequence gap")
+                topic = "books5"
+                socket.send(json.dumps(dict(op="subscribe", args=[dict(channel=topic, instId=symbol)])))
+            elif not ack and result["healthy"]:
+                if topic == "books5":
+                    return
+                snapshot_sequence = frame["data"][0]["seqId"]
+        raise ValueError("OKX incremental capture frame limit reached")
+
+
+def read_raw(executable, raw_path, session, sequence):
+    return json.loads(subprocess.check_output(
+        [str(executable), str(raw_path), str(session), str(sequence)], timeout=15))
+
+
+def verify_market(executable, directory, symbol, replay_root, recovery=None):
     raw_path = directory / symbol
     transitions = []
     book_count = 0
@@ -185,10 +275,7 @@ def verify_market(executable, directory, symbol, replay_root):
             record = json.loads(line)
             message, expected = record["input"], record["result"]
             raw_sequence = expected["raw_sequence"]
-            raw = json.loads(subprocess.check_output(
-                [str(executable), str(raw_path), str(message["session"]), str(raw_sequence)],
-                timeout=15,
-            ))
+            raw = read_raw(executable, raw_path, message["session"], raw_sequence)
             if (raw["raw_sha256"], raw["visible_at_ns"], raw["utc_ns"]) != (
                     expected["raw_sha256"], message["monotonic_ns"], message["utc_ns"]):
                 raise ValueError(f"{symbol}: RawIngress mismatch at {raw_sequence}")
@@ -198,6 +285,8 @@ def verify_market(executable, directory, symbol, replay_root):
             actual = channel.request(dict(message, payload=raw["payload"]))
             if actual != expected:
                 raise ValueError(f"{symbol}: replay mismatch at {raw_sequence}")
+            if recovery is not None:
+                recovery.append((message, actual, config, raw["payload"]))
             if actual["failure"]:
                 failures[actual["failure"]] += 1
             if message["operation"] == "book" and actual["healthy"]:
@@ -232,14 +321,96 @@ def paired_books(spot, perp):
     return best
 
 
-def verify(executable, root):
+def route_recovery(spot, perp):
+    observations = []
+    timeline = []
+    end = min(events[-1][0]["monotonic_ns"] for events in (spot, perp))
+    for leg, events in enumerate((spot, perp)):
+        metadata, _, config, _ = events[0]
+        # This shadow route supplies market facts only. The shared asset units
+        # let the scanner calculate an observation, with no execution plans.
+        rules = InstrumentRules(config["instrument"], config["rules_version"], 1, 2,
+                                Fraction(config["tick"]), Fraction(config["lot"]),
+                                1, 0, metadata["monotonic_ns"], (1 << 64) - 1)
+        observations.append(Observation(config["venue"], config["session"], ("spot", "linear")[leg],
+                                        rules, None, False, ENVIRONMENT))
+        timeline.extend((message["monotonic_ns"], leg, message, result, payload)
+                        for message, result, _, payload in events if message["monotonic_ns"] <= end)
+    timeline.sort(key=lambda event: event[0])
+    current = [None, None]
+    transitions = []
+    previous = None
+    last_eligible = None
+    for cursor, (at, events) in enumerate(groupby(timeline, key=lambda event: event[0]), 1):
+        utc_ns = 0
+        session_events = []
+        for _, leg, message, result, payload in events:
+            utc_ns = max(utc_ns, message["utc_ns"])
+            wire = bytes.fromhex(result["depth"]) if result["depth"] else None
+            observations[leg] = replace(observations[leg], book=wire, continuous=result["healthy"])
+            current[leg] = dict(session=message["session"], epoch=message["epoch"],
+                                raw_sequence=result["raw_sequence"], healthy=result["healthy"],
+                                utc_ns=message["utc_ns"], failure=result["failure"],
+                                depth=decode_depth_snapshot(wire) if wire else None)
+            if message["operation"] in ("disconnected", "subscribe"):
+                session_events.append(dict(leg=leg, **message, payload=json.loads(payload)))
+        rows = scan(tuple(observations), (), at_ns=at, cursor=cursor,
+                    max_age_ns=5_000_000_000, max_skew_ns=1_000_000_000)["candidates"]
+        candidate = next(row for row in rows if row["direction"] == 1 and row["mode"] == "taker_taker")
+        eligible = candidate["observed_edge_bp"] is not None
+        state = eligible, candidate["reason"]
+        row = dict(at_ns=at, utc_ns=utc_ns, eligible=eligible, reason=candidate["reason"],
+                   candidate=candidate["id"], spot=current[0], perp=current[1], session_events=session_events)
+        if state != previous or session_events:
+            if not eligible and last_eligible is not None and last_eligible is not transitions[-1]:
+                transitions.append(last_eligible)
+            transitions.append(row)
+        last_eligible = row if eligible else None
+        previous = state
+    cut = next((i for i, row in enumerate(transitions) if any(event["operation"] == "disconnected"
+                                                             for event in row["session_events"])), None)
+    if cut is None or cut == 0 or not transitions[cut-1]["eligible"] or transitions[cut]["reason"] != "data_gap":
+        raise ValueError("expected an eligible route to be withdrawn at the controlled disconnect")
+    restored = next((row for row in transitions[cut+1:] if row["eligible"]), None)
+    if restored is None or restored["perp"]["depth"]["capture_epoch"] != 2:
+        raise ValueError("expected a fresh Hyperliquid snapshot from the second connection")
+    return transitions
+
+
+def verify_incremental_gap(executable, root, replay_root):
+    directory = root / "okx-incremental"
+    events = []
+    verify_market(executable, directory, "BTC-USDT", replay_root, events)
+    marker = json.loads((directory / "dropped.json").read_text(encoding="utf-8"))
+    dropped = json.loads(marker["payload"])["data"][0]
+    books = [(message, result, json.loads(payload)) for message, result, _, payload in events
+             if message["operation"] == "book"]
+    snapshot, gap, recovered = books[-3:]
+    before = snapshot[2]["data"][0]
+    after = gap[2]["data"][0]
+    if (snapshot[2]["action"] != "snapshot" or gap[2]["action"] != "update"
+            or not snapshot[1]["healthy"] or gap[1]["healthy"] or gap[1]["failure"]
+            or not recovered[1]["healthy"] or recovered[2]["arg"]["channel"] != "books5"
+            or not snapshot[0]["monotonic_ns"] <= marker["monotonic_ns"] <= gap[0]["monotonic_ns"]
+            or before["seqId"] != dropped["prevSeqId"] or dropped["seqId"] != after["prevSeqId"]
+            or before["seqId"] == after["prevSeqId"]):
+        raise ValueError("OKX incremental gap replay did not reproduce the controlled omission and recovery")
+    return dict(snapshot_sequence=before["seqId"], dropped_sequence=dropped["seqId"],
+                observed_previous_sequence=after["prevSeqId"], observed_sequence=after["seqId"],
+                gap_utc_ns=gap[0]["utc_ns"], gap_raw_sequence=gap[1]["raw_sequence"],
+                recovered_utc_ns=recovered[0]["utc_ns"], recovered_raw_sequence=recovered[1]["raw_sequence"],
+                recovered_depth=decode_depth_snapshot(bytes.fromhex(recovered[1]["depth"])))
+
+
+def verify(executable, root, recover=False):
     report = {}
     with tempfile.TemporaryDirectory(dir=root, prefix="replay-") as temporary:
         for coin in COINS:
+            spot_events, perp_events = ([], []) if recover else (None, None)
             spot, spot_count, spot_failures = verify_market(
-                executable, root / "okx", coin + "-USDT", Path(temporary) / (coin + "-spot"))
+                executable, root / "okx", coin + "-USDT", Path(temporary) / (coin + "-spot"), spot_events)
             perp, perp_count, perp_failures = verify_market(
-                executable, root / "hyperliquid", coin, Path(temporary) / (coin + "-perp"))
+                executable, root / "hyperliquid", coin, Path(temporary) / (coin + "-perp"), perp_events)
             paired = paired_books(spot, perp)
             if paired is None or paired[0] > 1_000_000_000:
                 raise ValueError(f"{coin}: no healthy double-leg depth within one second")
@@ -247,6 +418,10 @@ def verify(executable, root):
             report[coin] = dict(spot=spot_book, perp=perp_book, receive_skew_ns=skew,
                                 spot_books=spot_count, perp_books=perp_count,
                                 spot_failures=spot_failures, perp_failures=perp_failures)
+            if recover:
+                report[coin]["recovery"] = route_recovery(spot_events, perp_events)
+        if recover:
+            report["okx_incremental"] = verify_incremental_gap(executable, root, Path(temporary) / "okx-incremental")
     return report
 
 
@@ -256,13 +431,15 @@ def main():
     parser.add_argument("--worker", type=Path, default=NativeScannerAdapter.executable)
     parser.add_argument("--seconds", type=int, default=9, choices=range(2, 16), metavar="2..15")
     parser.add_argument("--replay", action="store_true")
+    parser.add_argument("--recover", action="store_true", help="verify a controlled reconnect and an incremental gap")
     args = parser.parse_args()
     root, executable = args.directory.resolve(), args.worker.resolve()
     if not args.replay:
         root.mkdir(parents=True)
         ready = Barrier(2)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {venue: pool.submit(stream, executable, root, venue, args.seconds, ready) for venue in (1, 21)}
+            futures = {venue: pool.submit(stream, executable, root, venue, args.seconds, ready, args.recover)
+                       for venue in (1, 21)}
             failures = {}
             for venue, future in futures.items():
                 try:
@@ -271,7 +448,9 @@ def main():
                     failures[venue] = str(error)
         if failures:
             raise SystemExit(f"Shadow capture failed: {failures}")
-    print(json.dumps(verify(executable, root), indent=2))
+        if args.recover:
+            capture_incremental_gap(executable, root)
+    print(json.dumps(verify(executable, root, args.recover), indent=2))
 
 
 if __name__ == "__main__":
