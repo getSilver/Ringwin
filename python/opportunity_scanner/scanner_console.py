@@ -468,7 +468,7 @@ class ScannerConsole:
             return self.view()
 
     def publish(self, session, cursor, observations, plans=(), *, at_ns, evidence=None,
-                plan_failures=None, input_versions=None, fx_rate=None, pairs=None, fresh_ids=None):
+                plan_failures=None, input_versions=None, fx_rate=None, pairs=None, fresh_ids=None, quote_candidates=()):
         """Node-only full canonical input; no HTTP route accepts observations/plans."""
         with self.lock:
             if self.desired != "running" or session != self.session:
@@ -476,7 +476,7 @@ class ScannerConsole:
             if type(cursor) is not int or not 1 <= cursor < 1 << 63:
                 raise ValueError("scanner cursor")
             digest = checkpoint.content((observations, plans, at_ns, self.config, plan_failures or {}, input_versions, fx_rate, pairs,
-                                         tuple(sorted(fresh_ids)) if fresh_ids is not None else None))
+                                         tuple(sorted(fresh_ids)) if fresh_ids is not None else None, quote_candidates))
             if cursor == self.cursor:
                 if self.last_publication != digest:
                     raise ValueError("scanner input identity conflict")
@@ -496,7 +496,8 @@ class ScannerConsole:
             try:
                 snapshot = scanner.scan(observations, plans, at_ns=at_ns, cursor=cursor,
                     max_age_ns=self.max_age_ns, max_skew_ns=self.max_skew_ns, scope=self._scope(),
-                    plan_failures=plan_failures, input_versions=input_versions, fx_rate=fx_rate, selected_pairs=pairs)
+                    plan_failures=plan_failures, input_versions=input_versions, fx_rate=fx_rate,
+                    selected_pairs=pairs, quote_candidates=quote_candidates)
                 snapshot["candidates"] = [r for r in snapshot["candidates"] if all(tuple(map(int, x)) in selected for x in r["pair"])]
             except Exception as error:
                 self.phase = "Faulted"
@@ -520,6 +521,7 @@ class ScannerConsole:
                                     max_skew_ns=str(self.max_skew_ns), snapshot=snapshot,
                                     selected_identities=[list(map(str, x)) for x in sorted(selected)],
                                     supplied_evidence=evidence or {},
+                                    **({"quote_candidates": freeze(quote_candidates)} if quote_candidates else {}),
                                     **({"pairs": freeze(pairs)} if pairs is not None else {})))
             if len(material.encode()) > MAX_BYTES:
                 self._gap("scanner archive capacity")
@@ -757,7 +759,8 @@ class ScannerConsole:
             max_age_ns=int(archive["max_age_ns"]), max_skew_ns=int(archive["max_skew_ns"]), scope=self._scope(archive["config"]),
             plan_failures=archive.get("plan_failures", {}), input_versions=archive.get("input_versions"),
             legacy=archive["schema"] == "scanner_inputs_v1", fx_rate=archive.get("fx_rate"),
-            selected_pairs=archive.get("pairs"), evaluation_details=archive["schema"] == "scanner_inputs_v3")
+            selected_pairs=archive.get("pairs"), evaluation_details=archive["schema"] == "scanner_inputs_v3",
+            quote_candidates=archive.get("quote_candidates", ()))
         registered = {tuple(map(int, x)) for x in archive["selected_identities"]}
         result["candidates"] = [r for r in result["candidates"] if all(tuple(map(int, x)) in registered for x in r["pair"])]
         reply = dict(replayable=True, matches=result == archive["snapshot"], snapshot=result)

@@ -38,6 +38,8 @@ MAX_CATALOGUE = 8192
 MAX_DISCOVERY_BYTES = 4 * 1024 * 1024
 MAX_HL_METADATA_BYTES = 1024 * 1024
 ACTIVE_BOOKS = 16
+QUOTE_PRIORITY_ROUTES = ACTIVE_BOOKS // 2
+QUOTE_REFRESH_NS = 2_000_000_000
 VENUE_CONCURRENCY = 2
 SCAN_MAINTENANCE_SECONDS = .5
 DISPLAY_PAIRS = 42  # Six candidate variants per pair, below the snapshot limit.
@@ -102,7 +104,8 @@ class OkxScannerAdapter(NativeScannerAdapter):
                                              max_bytes=MAX_DISCOVERY_BYTES))
         if value["code"] != "0":
             raise ValueError("OKX ticker batch rejected")
-        return {row["instId"]: (row["bidPx"], row["askPx"]) for row in value["data"]}
+        return {row["instId"]: (row.get("bidPx"), row.get("askPx"), row.get("ts") or "")
+                for row in value["data"]}
 
     def validate_saved_binding(self, row, assets):
         if "okx_binding" not in row:
@@ -162,7 +165,7 @@ class HyperliquidScannerAdapter(NativeScannerAdapter):
 
     def quotes(self, transport, endpoint, product):
         values = json.loads(transport.request(endpoint + "/info", {"type": "allMids"}))
-        return {symbol: (mid, mid) for symbol, mid in values.items()}
+        return {symbol: (mid, mid, None) for symbol, mid in values.items()}
 
     settlement_code = "USDC"
     shared_metadata = True
@@ -457,6 +460,7 @@ class ScannerRuntime:
         self.workers, self.observations, self.evidence, self.failures = {}, {}, {}, {}
         self.pending, self.generations, self.touched = {}, {}, {}
         self.quotes, self.quote_pending = {}, {}
+        self.quote_focus = ()
         self.metadata_requests = {}
         self.coverage_key = None
         self.coverage_routes, self.attempted = {}, {}
@@ -465,6 +469,7 @@ class ScannerRuntime:
         self.diagnostic_markets = set()
         self.round_remaining = set()
         self.round_started_ns = self.round_duration_ns = None
+        self.round_started_dispatch = 0
         self.completed_rounds = 0
         self.executor = ThreadPoolExecutor(max_workers=ACTIVE_BOOKS, thread_name_prefix="scanner-market")
         self.cursor = self.dispatch = 0
@@ -1082,6 +1087,13 @@ class ScannerRuntime:
         except Exception as error:
             return worker, None, error
 
+    def _fetch_quotes(self, source):
+        try:
+            values = self.transport.quote_batch(source)
+        except (OSError, ValueError, KeyError, TypeError):
+            values = {}
+        return self.clock(), self.utc_clock(), values
+
     def _collect_samples(self):
         warmed = set()
         with self.lock:
@@ -1089,10 +1101,7 @@ class ScannerRuntime:
                 if not future.done():
                     continue
                 self.quote_pending.pop(source)
-                try:
-                    self.quotes[source] = self.clock(), future.result()
-                except (OSError, ValueError, KeyError, TypeError):
-                    self.quotes[source] = self.clock(), {}
+                self.quotes[source] = future.result()
             for identity, (generation, future, stage) in tuple(self.pending.items()):
                 if not future.done():
                     continue
@@ -1161,24 +1170,68 @@ class ScannerRuntime:
             market_source=(actual, endpoint, getattr(self.transport, "input_kind", "venue_public")),
             registered_assets=registered_assets)
 
-    def _quote_edge(self, pair, now):
-        if not economics.compatible_quotes(*(self.source.registered[i].rules for i in pair)):
-            return None
-        prices = []
-        for identity in pair:
-            row = self.bindings[identity]
-            at, values = self.quotes.get(self._quote_source(row), (0, {}))
-            if not 0 <= now-at < self.console.max_age_ns:
-                return None
-            try:
-                bid, ask = map(Fraction, values[row["symbol"]])
-                if not 0 < bid <= ask:
-                    return None
-                prices.append((bid, ask))
-            except (ValueError, KeyError, TypeError, ZeroDivisionError):
-                return None
-        (bid, ask), (other_bid, other_ask) = prices
-        return max(other_bid/ask, bid/other_ask) - 1
+    def _market_quote(self, identity, now):
+        row = self.bindings[identity]
+        if identity in self.source.unavailable:
+            return None, "market_unavailable"
+        batch = self.quotes.get(self._quote_source(row))
+        if batch is None or row["symbol"] not in batch[2]:
+            return None, "quote_missing"
+        at, utc, values = batch
+        try:
+            bid, ask, source_ms = values[row["symbol"]]
+            bid, ask = Fraction(bid), Fraction(ask)
+            source_age = utc - int(source_ms)*1_000_000 if source_ms is not None else 0
+        except (ValueError, TypeError, ZeroDivisionError):
+            return None, "quote_invalid"
+        if not 0 < bid <= ask or source_age < 0:
+            return None, "quote_invalid"
+        expires = at - source_age + self.console.max_age_ns
+        if not at <= now < expires:
+            return None, "quote_stale"
+        return (bid, ask, expires), ""
+
+    def _quote_priorities(self, now):
+        if not self.quotes:
+            return {}, {}, ()
+        markets = {i: self._market_quote(i, now) for i in self.paired_markets}
+        signals, reasons = {}, {}
+        for pair in self.coverage_routes:
+            a, z = (self.source.registered[i] for i in pair)
+            legs = tuple(markets[i] for i in pair)
+            issues = [(leg + 1, reason) for leg, (_, reason) in enumerate(legs) if reason]
+            if issues:
+                reasons[pair] = ", ".join(f"leg_{leg}_{reason}" for leg, reason in issues)
+            elif not economics.compatible_quotes(a.rules, z.rules):
+                reasons[pair] = "quote_units_incompatible"
+            else:
+                (bid, ask, expires), (other_bid, other_ask, other_expires) = (quote for quote, _ in legs)
+                edges = [(other_bid/ask - 1, 1)] if z.kind != "spot" else []
+                if a.kind != "spot":
+                    edges.append((bid/other_ask - 1, -1))
+                edge, direction = max(edges, default=(0, 1))
+                if edge > 0:
+                    signals[pair] = (direction, edge, min(expires, other_expires))
+                else:
+                    reasons[pair] = "no_positive_quote_edge"
+        focus = tuple(sorted(signals, key=lambda pair: (-signals[pair][1], pair))[:QUOTE_PRIORITY_ROUTES])
+        return signals, reasons, focus
+
+    def _record_quote_focus(self, signals, reasons, focus):
+        before, after = (dict(zip(pairs, range(1, len(pairs)+1))) for pairs in (self.quote_focus, focus))
+        if before == after:
+            return
+        changes = []
+        for pair in dict.fromkeys((*focus, *self.quote_focus)):
+            old, new = before.get(pair), after.get(pair)
+            if old == new:
+                continue
+            reason = (reasons.get(pair, "outside_priority_budget" if pair in signals else "route_left_scope")
+                      if new is None else "positive_quote_edge" if old is None else "quote_edge_rank_changed")
+            changes.append(dict(pair=pair, before=old, after=new, reason=reason))
+        self.console._record("operations", secrets.token_hex(16), dict(action="quote_priority_changed",
+            at_ns=str(self.clock()), before=self.quote_focus, after=focus, changes=changes))
+        self.quote_focus = focus
 
     def _refresh_coverage_scope(self, selected, now):
         console = self.console
@@ -1187,6 +1240,8 @@ class ScannerRuntime:
         if key == self.coverage_key:
             return
         previous = dict(self.coverage_key[3]) if self.coverage_key and self.coverage_key[0] == console.session else {}
+        if not self.coverage_key or self.coverage_key[0] != console.session:
+            self.quote_focus = ()
         self.coverage_key = key
         self.coverage_routes = {
             pair: self.coverage_routes.get(pair)
@@ -1201,6 +1256,7 @@ class ScannerRuntime:
         self.skew_retried.clear()
         self.round_remaining = set(self.coverage_routes)
         self.round_started_ns = now
+        self.round_started_dispatch = self.dispatch
         self.round_duration_ns = None
         self.completed_rounds = 0
 
@@ -1253,20 +1309,24 @@ class ScannerRuntime:
             futures = []
             paired_book_admission = getattr(self.transport, "paired_book_admission", None)
             backing_off = getattr(self.transport, "backing_off", None)
-            wide = len(self.paired_markets) > ACTIVE_BOOKS
-            if warmed is None and wide and getattr(self.transport, "supports_batch_quotes",
-                    getattr(self.transport, "input_kind", "") != "synthetic_protocol_fixture"):
-                for source in sorted({self._quote_source(self.bindings[i]) for i in self.paired_markets
-                                      if self.adapters[i[0]].batch_quotes}):
+            if warmed is None and getattr(self.transport, "supports_batch_quotes",
+                    hasattr(self.transport, "quote_batch")
+                    and getattr(self.transport, "input_kind", "") != "synthetic_protocol_fixture"):
+                quote_sources = {self._quote_source(self.bindings[i]) for i in self.paired_markets
+                                 if self.adapters[i[0]].batch_quotes}
+                for source in sorted(quote_sources - self.quote_pending.keys(),
+                                     key=lambda s: (self.quotes.get(s, (-QUOTE_REFRESH_NS,))[0], s)):
                     if (sum(inflight.values()) < ACTIVE_BOOKS
-                            and inflight.get(source[0], 0) == 0
-                            and now - self.quotes.get(source, (-2_000_000_000, {}))[0] >= 2_000_000_000
+                            and inflight.get(source[0], 0) < VENUE_CONCURRENCY
+                            and now - self.quotes.get(source, (-QUOTE_REFRESH_NS,))[0] >= QUOTE_REFRESH_NS
                             and self._request_ready((source[1],))):
-                        future = self.executor.submit(self.transport.quote_batch, source)
+                        future = self.executor.submit(self._fetch_quotes, source)
                         self.quote_pending[source] = future
                         inflight[source[0]] = inflight.get(source[0], 0) + 1
                         futures.append(future)
-            edges = {pair: self._quote_edge(pair, now) for pair in self.coverage_routes} if wide else {}
+            _, quote_reasons, focus = self._quote_priorities(now)
+            ranks = {pair: rank for rank, pair in enumerate(focus)}
+            wide = len(self.paired_markets) > ACTIVE_BOOKS
             times = {i: decode_depth_snapshot(o.book)["visible_at_ns"] for i, o in self.observations.items()
                      if self._book_healthy(i, now)}
             route_uses = {}
@@ -1289,11 +1349,13 @@ class ScannerRuntime:
                                and i in self.observations and self.observations[i].continuous for i in pair)
                        and abs(decode_depth_snapshot(self.observations[pair[0]].book)["visible_at_ns"]
                                - decode_depth_snapshot(self.observations[pair[1]].book)["visible_at_ns"]) > console.max_skew_ns}
-            # Low-edge routes with recent depth yield their repeat poll to other routes.
             routes = [pair for pair, sampled in self.coverage_routes.items()
-                      if pair in self.round_remaining or sampled is None or now-sampled >= console.max_age_ns//2
-                      or edges.get(pair) is None or edges[pair] > 0]
-            routes.sort(key=lambda pair: (self.attempted.get(pair, -1), -(edges.get(pair) or 0), pair))
+                      if not wide or pair in self.round_remaining or sampled is None
+                      or now-sampled >= console.max_age_ns//2
+                      or quote_reasons.get(pair) != "no_positive_quote_edge"]
+            # Give each route its first attempt in the round before prioritizing repeats.
+            routes.sort(key=lambda pair: (max(self.attempted.get(pair, 0), self.round_started_dispatch),
+                                         ranks.get(pair, len(ranks)), pair))
             active = set(self.pending) | {i for i, worker in self.workers.items() if worker is not None}
             protected = set()
             singles = sorted((self.diagnostic_markets | external) - self.paired_markets,
@@ -1327,8 +1389,8 @@ class ScannerRuntime:
                     if not warming:
                         protected.update(sampled_legs)
                     continue
-                if any(self._quote_source(self.bindings[i]) in self.quote_pending
-                       and self._quote_source(self.bindings[i]) not in self.quotes for i in pair):
+                if wide and any(self._quote_source(self.bindings[i]) in self.quote_pending
+                                and self._quote_source(self.bindings[i]) not in self.quotes for i in pair):
                     continue
                 idle = active - self.pending.keys() - protected - set(sampled_legs)
                 # Leave room for the legs that need workers while either leg is warming.
@@ -1373,7 +1435,7 @@ class ScannerRuntime:
                     futures.append(future)
             return futures
 
-    def _coverage(self, now, *, advance=False):
+    def _coverage(self, now, signals, focus, *, advance=False):
         selected = self.coverage_key[2] if self.coverage_key else ()
         routes = self.coverage_routes
         times = {i: decode_depth_snapshot(o.book)["visible_at_ns"] for i, o in self.observations.items()}
@@ -1398,22 +1460,26 @@ class ScannerRuntime:
                 state = "unevaluable"
             elif aligned and min(a, z) == sampled:
                 state = "fresh"
+            elif pair in signals:
+                state = "pending_depth"
             elif sampled is not None:
                 state = "expired"
             elif a is not None and z is not None:
                 state = "unevaluable"
             else:
-                edge = self._quote_edge(pair, now)
-                state = "pending_depth" if edge is not None and edge > 0 else "pending"
+                state = "pending"
             counts[state] += 1
             recent.append((pair, sampled, state, books))
         if advance and routes and not self.round_remaining:
             self.round_duration_ns = now-self.round_started_ns
             self.completed_rounds += 1
             self.round_started_ns = now
+            self.round_started_dispatch = self.dispatch
             self.round_remaining = set(routes)
             self.skew_retried.clear()
-        recent.sort(key=lambda item: (item[2] != "fresh", -(item[1] or 0), item[0]))
+        ranks = {pair: rank for rank, pair in enumerate(focus)}
+        recent.sort(key=lambda item: (ranks.get(item[0], len(ranks)), item[2] != "fresh",
+                                      -(item[1] or 0), item[0]))
         metrics = dict(selected=len(selected), discovered=len(routes),
             unpaired_markets=len(set(selected) - self.paired_markets),
             backlog=len(self.round_remaining), active=len(self.pending),
@@ -1431,12 +1497,15 @@ class ScannerRuntime:
                 selected_ids = self.console._selected()
                 with self.source.lock, self.lock:
                     self._refresh_coverage_scope(self.console._selected(include_unavailable=True), at_ns)
-                    _, recent = self._coverage(at_ns, advance=True)
-                    pairs, ids = [], set()
-                    for pair, _, _, _ in recent:
+                    signals, reasons, focus = self._quote_priorities(at_ns)
+                    _, recent = self._coverage(at_ns, signals, focus, advance=True)
+                    pairs, ids, quote_candidates = [], set(), []
+                    for pair, _, state, _ in recent:
                         if set(pair) <= selected_ids and len(ids.union(pair)) <= 64:
                             pairs.append(pair)
                             ids.update(pair)
+                            if state == "pending_depth":
+                                quote_candidates.append((pair, *signals[pair]))
                         if len(pairs) == DISPLAY_PAIRS:
                             break
                     pairs = tuple(pairs)
@@ -1458,7 +1527,8 @@ class ScannerRuntime:
                 self.cursor += 1
                 self.console.publish(session, self.cursor, selected_observations, plans, at_ns=at_ns,
                     evidence=evidence, plan_failures=failures, input_versions=versions, fx_rate=self._fx_rate(at_ns),
-                    pairs=pairs, fresh_ids=fresh_ids)
+                    pairs=pairs, fresh_ids=fresh_ids, quote_candidates=tuple(quote_candidates))
+                self._record_quote_focus(signals, reasons, focus)
 
     def status(self):
         observations = []
@@ -1467,8 +1537,14 @@ class ScannerRuntime:
             if self.console.desired == "running" and not self.console.settings_pending:
                 now = self.clock()
                 self._refresh_coverage_scope(self.console._selected(include_unavailable=True), now)
-                coverage, recent = self._coverage(now)
+                signals, reasons, focus = self._quote_priorities(now)
+                coverage, recent = self._coverage(now, signals, focus)
+                ranks = {pair: rank for rank, pair in enumerate(focus, 1)}
+                coverage["quote_priority"] = [[list(map(str, leg)) for leg in pair] for pair in focus]
                 coverage["routes"] = [dict(pair=[list(map(str, i)) for i in pair], status=state,
+                    quote_priority_rank=ranks.get(pair),
+                    quote_priority_reason=reasons.get(pair, "positive_quote_edge" if pair in ranks else
+                                                      "outside_priority_budget" if pair in signals else "quote_missing"),
                     book_times_ns=list(map(str, books)) if books is not None else None,
                     sampled_at_ns=str(sampled) if sampled is not None else None,
                     sample_age_ms=(now-sampled)//1_000_000 if sampled is not None else None)

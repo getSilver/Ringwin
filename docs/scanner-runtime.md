@@ -78,7 +78,9 @@ Hyperliquid 标准永续 worker 按 Venue、实际公共端点、实际环境和
 
 ## 实际扫描覆盖
 
-广域扫描先按已保存的范围和登记的经济敞口生成跨 Venue 路线。OKX 按产品批量读取 tickers，Hyperliquid 批量读取 allMids。正价差线索显示为等待深度，并优先进入这一轮的双腿采样。中间价或最优价用于排序。所有发现的路线都轮转。本轮已采样且仍有近期深度的低价差路线可以暂缓重复轮询。评估与批准继续使用 native worker 生成的规范深度。
+扫描先按已保存的范围和登记的经济敞口生成跨 Venue 路线。扫描运行期间，OKX 按产品每 2 秒批量读取 tickers，Hyperliquid 批量读取 allMids。报价有效期为 5 秒，分别按 OKX ticker 源时间和 allMids 本地接收时间计算。按扫描器支持的交易方向计算正价差，取前 8 条作为 `market.coverage.quote_priority`，优先安排每轮的首次双腿采样。所有发现的路线继续轮转。已采样且仍有近期深度的低价差路线可以暂缓重复轮询。
+
+`operations` 历史中的 `quote_priority_changed` 记录集合前后及排名变动原因。只有报价证据的候选显示 `pending_depth`，并单列 `quote_edge_bp`。评估与批准使用 native worker 生成的规范深度，批准前重新检查有效期。
 
 每 Venue 至多两个同时进行的盘口任务。轮转尽量同时发出两腿深度请求，慢请求期间继续发布已返回的结果。OKX 公共请求间隔至少 100 ms，Hyperliquid 按每权重 60 ms 调度，限流后按服务端提示退避。参考 [OKX 公共行情](https://www.okx.com/docs-v5/en/#order-book-trading-market-data) 和 [Hyperliquid 限频](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)。
 

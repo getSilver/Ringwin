@@ -61,7 +61,8 @@ class MarketFixture:
                 payload["coin"] = body["coin"]
         else:
             if operation == "tickers":
-                payload = dict(code="0", data=[dict(instId=coin+"-USDT", bidPx="3000", askPx="3001")
+                payload = dict(code="0", data=[dict(instId=coin+"-USDT", bidPx="3000", askPx="3001",
+                                                   ts=str(time.time_ns()//1_000_000))
                                                 for coin in self.coins])
             else:
                 payload = json.loads(self.okx.request(url))
@@ -134,8 +135,8 @@ class MeasuredScannerRuntime(ScannerRuntime):
             self.retry_count += len(self.skew_retried - retries)
             return futures
 
-    def _coverage(self, now, *, advance=False):
-        metrics, routes = super()._coverage(now, advance=advance)
+    def _coverage(self, now, signals, focus, *, advance=False):
+        metrics, routes = super()._coverage(now, signals, focus, advance=advance)
         if advance and self.thread is not None:
             for pair, _, _, books in routes:
                 if books is None:

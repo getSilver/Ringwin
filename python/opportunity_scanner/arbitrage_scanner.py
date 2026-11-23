@@ -273,12 +273,14 @@ def _valid_failure(failure):
 
 
 def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=None,
-         plan_failures=None, input_versions=None, legacy=False, fx_rate=None, selected_pairs=None, evaluation_details=True):
+         plan_failures=None, input_versions=None, legacy=False, fx_rate=None, selected_pairs=None,
+         evaluation_details=True, quote_candidates=()):
     """Full replacement snapshot; omitted/expired rows cannot retain eligibility.
 
     Plans are frozen research scenario inputs, not scanner-generated forecasts.
     Missing research evidence still leaves a visible pending observation.
     """
+    quote_signals = {(pair, direction): (edge, expires) for pair, direction, edge, expires in quote_candidates}
     b.uint(at_ns)
     b.uint(cursor, 1)
     b.uint(max_age_ns, 1)
@@ -394,13 +396,16 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
             if type(failure) is dict:
                 failure_leg, failure = failure["leg"], failure["reason"]
             plan, result, reason = evaluated[0] if evaluated else (None, None, health or unsupported or failure)
+            quote_signal = quote_signals.get((pair, direction)) if health else None
+            if quote_signal:
+                reason = "pending_depth"
             def validity(option):
                 age = min(max_age_ns, option.policy.max_book_age_ns) if option else max_age_ns
                 return min(*(min(b.MAX_U64, t+age) for t in times), *(x.rules.valid_until_ns for x in legs),
                            min(option.valid_until_ns, option.policy.deadline_ns, option.calibration.valid_until_ns)
                            if option else b.MAX_U64)
 
-            end = validity(plan)
+            end = quote_signal[1] if quote_signal else validity(plan)
             economic_rejections = ("reference_profit", "profit", "edge", "probability", "hard_gate")
             details = {}
             if evaluation_details:
@@ -469,6 +474,7 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                 "products": [x.kind for x in legs],
                 **({"legs": route_legs} if not legacy else {}),
                 "observed_edge_bp": _ratio(observed_edge),
+                **({"quote_edge_bp": _ratio(quote_signal[0] * 10_000)} if quote_signal else {}),
                 **estimated_fx,
                 **details,
                 "status": "evaluated" if result is not None and result.allowed and not reason else
@@ -488,7 +494,8 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                 "calibration_version": str(plan.calibration.version) if plan else None,
                 "scenario_digest": result.scenario_digest if result else None,
                 "estimator_digest": result.estimator_digest if result else None,
-                "data_cutoff_ns": str(min(times, default=at_ns)), "valid_until_ns": str(end), "recommended": False,
+                "data_cutoff_ns": str(max(0, end-max_age_ns) if quote_signal else min(times, default=at_ns)),
+                "valid_until_ns": str(end), "recommended": False,
                 **({"input_versions": input_versions.get(candidate_id(*key), {}).get(str(plan.policy.original_base), {})
                    if plan else {}} if input_versions is not None else {})})
     for pair in active_pairs:
@@ -512,7 +519,10 @@ def display_json(snapshot, *, at_ns):
     for row in snapshot["candidates"]:
         row = dict(row)
         if at_ns >= int(row["valid_until_ns"]) and (
-                "executable_quantity_base" not in row or row["status"] in ("evaluated", "rejected")):
+                "executable_quantity_base" not in row or row["status"] in ("evaluated", "rejected")
+                or row["reason"] == "pending_depth"):
+            if row.pop("quote_edge_bp", None) is not None and "fixed_notional_reason" in row:
+                row["fixed_notional_reason"] = "expired"
             row.update(status="pending", reason="expired", trading_qualified=False, recommended=False)
             if "executable_quantity_base" in row:
                 row["executable_quantity_base"] = None

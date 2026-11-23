@@ -1252,8 +1252,9 @@ class IntegrationTests(unittest.TestCase):
         def wire(url, body=None, **kwargs):
             if "market/tickers" in url:
                 return json.dumps(dict(code="0", data=[
-                    dict(instId=coin+"-USDT", bidPx="3100" if i == 0 else "2999",
-                         askPx="3101" if i == 0 else "3001") for i, coin in enumerate(coins)]))
+                    dict(instId=coin+"-USDT", bidPx="2899" if i == 0 else "2999",
+                         askPx="2900" if i == 0 else "3001",
+                         ts=str(self.now[1]//1_000_000)) for i, coin in enumerate(coins)]))
             if body == {"type": "allMids"}:
                 return json.dumps(dict.fromkeys(coins, "3000"))
             if body == {"type": "meta"}:
