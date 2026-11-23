@@ -93,7 +93,7 @@ def write_record(channel, log, config, sequence, operation, payload, received, e
     log.flush()
     if (operation != "book" and result["failure"]) or result["capture_failed"] or result["capture_full"]:
         raise ValueError(f"{operation}: {result['failure']}")
-    return result
+    return message, result, config, payload
 
 
 def stream(executable, root, venue, seconds, ready, recover):
@@ -125,11 +125,15 @@ def stream(executable, root, venue, seconds, ready, recover):
                 for symbol in symbols}
         sequence = dict.fromkeys(symbols, 0)
         healthy_books = dict.fromkeys(symbols, 0)
+        live_events = {symbol: [] for symbol in symbols}
 
         def submit(symbol, operation, payload, received, epoch):
             sequence[symbol] += 1
-            result = write_record(channels[symbol], logs[symbol], configs[symbol], sequence[symbol],
-                                  operation, payload, received, epoch)
+            event = write_record(channels[symbol], logs[symbol], configs[symbol], sequence[symbol],
+                                 operation, payload, received, epoch)
+            if recover:
+                live_events[symbol].append(event)
+            _, result, _, _ = event
             if operation == "book" and result["healthy"]:
                 healthy_books[symbol] += 1
 
@@ -199,6 +203,7 @@ def stream(executable, root, venue, seconds, ready, recover):
             future.result()
         if min(healthy_books.values()) < 2:
             raise ValueError(f"{url}: insufficient healthy snapshots: {healthy_books}")
+        return live_events
 
 
 def capture_incremental_gap(executable, root):
@@ -245,8 +250,8 @@ def capture_incremental_gap(executable, root):
                 if book["prevSeqId"] != dropped:
                     raise ValueError("OKX incremental capture missed the successor of the controlled drop")
             sequence += 1
-            result = write_record(channel, log, config, sequence, "subscribe" if ack else "book", payload,
-                                  received, 1 if topic == "books" else 2)
+            _, result, _, _ = write_record(channel, log, config, sequence, "subscribe" if ack else "book",
+                                           payload, received, 1 if topic == "books" else 2)
             if is_update:
                 if result["healthy"] or result["failure"]:
                     raise ValueError("OKX MarketFeedAdapter did not publish the expected sequence gap")
@@ -264,11 +269,12 @@ def read_raw(executable, raw_path, session, sequence):
         [str(executable), str(raw_path), str(session), str(sequence)], timeout=15))
 
 
-def verify_market(executable, directory, symbol, replay_root, recovery=None):
+def verify_market(executable, directory, symbol, replay_root, recover=False):
     raw_path = directory / symbol
     transitions = []
     book_count = 0
     failures = Counter()
+    events = []
     log = (directory / (symbol + ".jsonl")).read_text(encoding="utf-8").splitlines()
     with ExitStack() as stack:
         for index, line in enumerate(log):
@@ -285,8 +291,8 @@ def verify_market(executable, directory, symbol, replay_root, recovery=None):
             actual = channel.request(dict(message, payload=raw["payload"]))
             if actual != expected:
                 raise ValueError(f"{symbol}: replay mismatch at {raw_sequence}")
-            if recovery is not None:
-                recovery.append((message, actual, config, raw["payload"]))
+            if recover:
+                events.append((message, actual, config, raw["payload"]))
             if actual["failure"]:
                 failures[actual["failure"]] += 1
             if message["operation"] == "book" and actual["healthy"]:
@@ -303,7 +309,7 @@ def verify_market(executable, directory, symbol, replay_root, recovery=None):
     ))
     if audit["captures"] != len(log) or audit["incomplete_tail"] or book_count < 2:
         raise ValueError(f"{symbol}: incomplete capture or insufficient healthy snapshots")
-    return transitions, book_count, failures
+    return transitions, book_count, failures, events
 
 
 def paired_books(spot, perp):
@@ -379,8 +385,7 @@ def route_recovery(spot, perp):
 
 def verify_incremental_gap(executable, root, replay_root):
     directory = root / "okx-incremental"
-    events = []
-    verify_market(executable, directory, "BTC-USDT", replay_root, events)
+    _, _, _, events = verify_market(executable, directory, "BTC-USDT", replay_root, recover=True)
     marker = json.loads((directory / "dropped.json").read_text(encoding="utf-8"))
     dropped = json.loads(marker["payload"])["data"][0]
     books = [(message, result, json.loads(payload)) for message, result, _, payload in events
@@ -404,13 +409,14 @@ def verify_incremental_gap(executable, root, replay_root):
 
 def verify(executable, root, recover=False):
     report = {}
+    if recover:
+        live_report = json.loads((root / "live-recovery.json").read_text(encoding="utf-8"))
     with tempfile.TemporaryDirectory(dir=root, prefix="replay-") as temporary:
         for coin in COINS:
-            spot_events, perp_events = ([], []) if recover else (None, None)
-            spot, spot_count, spot_failures = verify_market(
-                executable, root / "okx", coin + "-USDT", Path(temporary) / (coin + "-spot"), spot_events)
-            perp, perp_count, perp_failures = verify_market(
-                executable, root / "hyperliquid", coin, Path(temporary) / (coin + "-perp"), perp_events)
+            spot, spot_count, spot_failures, spot_events = verify_market(
+                executable, root / "okx", coin + "-USDT", Path(temporary) / (coin + "-spot"), recover)
+            perp, perp_count, perp_failures, perp_events = verify_market(
+                executable, root / "hyperliquid", coin, Path(temporary) / (coin + "-perp"), recover)
             paired = paired_books(spot, perp)
             if paired is None or paired[0] > 1_000_000_000:
                 raise ValueError(f"{coin}: no healthy double-leg depth within one second")
@@ -419,7 +425,10 @@ def verify(executable, root, recover=False):
                                 spot_books=spot_count, perp_books=perp_count,
                                 spot_failures=spot_failures, perp_failures=perp_failures)
             if recover:
-                report[coin]["recovery"] = route_recovery(spot_events, perp_events)
+                recovery = route_recovery(spot_events, perp_events)
+                if json.loads(json.dumps(recovery)) != live_report[coin]:
+                    raise ValueError(f"{coin}: route state replay differed from capture")
+                report[coin]["recovery"] = recovery
         if recover:
             report["okx_incremental"] = verify_incremental_gap(executable, root, Path(temporary) / "okx-incremental")
     return report
@@ -437,18 +446,21 @@ def main():
     if not args.replay:
         root.mkdir(parents=True)
         ready = Barrier(2)
+        captured = {}
         with ThreadPoolExecutor(max_workers=2) as pool:
             futures = {venue: pool.submit(stream, executable, root, venue, args.seconds, ready, args.recover)
                        for venue in (1, 21)}
             failures = {}
             for venue, future in futures.items():
                 try:
-                    future.result()
+                    captured[venue] = future.result()
                 except Exception as error:
                     failures[venue] = str(error)
         if failures:
             raise SystemExit(f"Shadow capture failed: {failures}")
         if args.recover:
+            live_report = {coin: route_recovery(captured[1][coin + "-USDT"], captured[21][coin]) for coin in COINS}
+            (root / "live-recovery.json").write_text(json.dumps(live_report, indent=2), encoding="utf-8")
             capture_incremental_gap(executable, root)
     print(json.dumps(verify(executable, root, args.recover), indent=2))
 
