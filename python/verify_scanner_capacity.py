@@ -1,6 +1,7 @@
 """Offline scanner throughput with production request pacing and native capture."""
 import argparse
-from collections import Counter
+from collections import Counter, deque
+from decimal import Decimal
 import io
 import json
 import math
@@ -22,8 +23,9 @@ class Clock:
 
 
 class MarketFixture:
-    def __init__(self, count):
+    def __init__(self, count, *, hyperliquid_mid="3000"):
         self.coins = [f"TOKEN{i}" for i in range(count)]
+        self.hyperliquid_mid = hyperliquid_mid
         self.okx = DynamicOkxTransport(Clock())
         self.hl = DynamicHyperliquidTransport(Clock())
         self.requests = Counter()
@@ -52,13 +54,12 @@ class MarketFixture:
                 self.metadata[venue, stage] += 1
         if body:
             if operation == "allMids":
-                payload = dict.fromkeys(self.coins, "3000")
+                payload = dict.fromkeys(self.coins, self.hyperliquid_mid)
             elif operation == "meta":
                 payload = json.loads(self.hl.request(url, body))
                 payload["universe"] = [dict(payload["universe"][0], name=coin) for coin in self.coins]
             else:
-                payload = json.loads(self.hl.request(url, dict(body, coin="ETH")))
-                payload["coin"] = body["coin"]
+                payload = self.hyperliquid_book(url, body["coin"])
         else:
             if operation == "tickers":
                 payload = dict(code="0", data=[dict(instId=coin+"-USDT", bidPx="3000", askPx="3001",
@@ -74,6 +75,16 @@ class MarketFixture:
         with self.lock:
             self.responses[200] += 1
         return io.BytesIO(json.dumps(payload).encode())
+
+    def hyperliquid_book(self, url, coin):
+        payload = json.loads(self.hl.request(url, dict(type="l2Book", coin="ETH")))
+        payload["coin"] = coin
+        offset = Decimal(self.hyperliquid_mid) - 3000
+        if offset:
+            for side in payload["levels"]:
+                for level in side:
+                    level["px"] = str(Decimal(level["px"]) + offset)
+        return payload
 
     def registry(self):
         registry = registered_assets()
@@ -108,6 +119,55 @@ class MarketFixture:
                 if okx is not None and hl is not None:
                     waits.append(max(okx, hl) - started_ns)
         return waits
+
+
+class DepthSocket:
+    """Emit native protocol acknowledgements and full snapshots for subscribed markets."""
+
+    def __init__(self, fixture, endpoint):
+        self.fixture = fixture
+        self.okx = "okx.com" in endpoint
+        self.acks = deque()
+        self.next_book = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def send(self, payload):
+        command = json.loads(payload)
+        if self.okx:
+            action, arg = command["op"], command["args"][0]
+            symbol = arg["instId"]
+            ack = dict(event=action, arg=arg)
+        else:
+            action, subscription = command["method"], command["subscription"]
+            symbol = subscription["coin"]
+            ack = dict(channel="subscriptionResponse", data=dict(method=action, subscription=subscription))
+        self.acks.append(ack)
+        if action == "subscribe":
+            self.next_book[symbol] = time.monotonic()
+        else:
+            del self.next_book[symbol]
+
+    def recv(self, *, timeout):
+        if self.acks:
+            return json.dumps(self.acks.popleft())
+        if not self.next_book:
+            time.sleep(timeout)
+            raise TimeoutError
+        symbol = min(self.next_book, key=self.next_book.get)
+        time.sleep(max(0, self.next_book[symbol] - time.monotonic()))
+        self.next_book[symbol] = time.monotonic() + .1
+        if self.okx:
+            book = json.loads(self.fixture.okx.request("https://www.okx.com/api/v5/market/books"))
+            frame = dict(arg=dict(channel="books5", instId=symbol), action="snapshot", data=book["data"])
+        else:
+            frame = dict(channel="l2Book", data=self.fixture.hyperliquid_book(
+                "https://api.hyperliquid.xyz/info", symbol))
+        return json.dumps(frame)
 
 
 def warmup_summary(attempts):
@@ -187,6 +247,88 @@ def percentiles_ms(samples):
     return {str(p): ordered[math.ceil(p*len(ordered)/100)-1]/1e6 if ordered else None for p in (95, 99)}
 
 
+def configure_markets(runtime):
+    for venue, kind in ((1, "okx"), (21, "hyperliquid")):
+        runtime.discover(dict(identity=str(venue).zfill(32), venue=str(venue), type=kind,
+                              environment="production", name=kind))
+    runtime.console.configure(dict(expected_version="0", scopes=[scope(1), scope(21)]))
+
+
+def count_coverage(covered, total):
+    return dict(covered=covered, total=total, fraction=covered / total if total else None)
+
+
+def sustained_sample(runtime, started_ns, scheduled_ms):
+    with runtime.console.lock, runtime.source.lock, runtime.lock:
+        now = runtime.clock()
+        selected = runtime.console._selected(include_unavailable=True)
+        runtime._refresh_coverage_scope(selected, now)
+        signals, _, focus = runtime._quote_priorities(now)
+        coverage, routes = runtime._coverage(now, signals, focus)
+        focus_set = set(focus)
+        quotes = Counter(reason for identity in selected if (reason := runtime._market_quote(identity, now)[1]))
+        missing = Counter()
+        missing_focus = Counter()
+        depth_modes = Counter()
+        for pair, _, state, books, mode in routes:
+            if state == "fresh":
+                depth_modes[mode] += 1
+                continue
+            if any(i in runtime.failures or i in runtime.source.unavailable or
+                   (i in runtime.observations and not runtime._book_healthy(i, now)) for i in pair):
+                reason = "unhealthy"
+            elif books is None:
+                reason = "missing_book"
+            elif not 0 <= now - min(books) < runtime.console.max_age_ns:
+                reason = "stale_book"
+            elif abs(books[0] - books[1]) > runtime.console.max_skew_ns:
+                reason = "leg_skew"
+            else:
+                reason = "older_than_accepted_pair"
+            missing[reason] += 1
+            if pair in focus_set:
+                missing_focus[reason] += 1
+        return dict(
+            scheduled_ms=scheduled_ms, observed_ms=(now - started_ns) // 1_000_000,
+            quotes=count_coverage(len(selected) - sum(quotes.values()), len(selected)),
+            priority_routes=count_coverage(len(focus) - sum(missing_focus.values()), len(focus)),
+            all_routes=count_coverage(coverage["fresh"], coverage["discovered"]),
+            quote_gaps=dict(quotes), priority_gaps=dict(missing_focus), route_gaps=dict(missing),
+            fresh_depth_modes=dict(depth_modes),
+            priority_markets=[[runtime.bindings[i]["symbol"] for i in pair] for pair in focus],
+        )
+
+
+def measure_sustained(selected, seconds, worker_executable, *, streaming):
+    fixture = MarketFixture(selected // 2, hyperliquid_mid="3003")
+    transport = PublicTransport()
+    transport.input_kind = "synthetic_protocol_fixture"
+    transport.supports_batch_quotes = True
+    transport.supports_depth_streams = streaming
+    transport.open_depth_stream = lambda endpoint: DepthSocket(fixture, endpoint)
+    with (tempfile.TemporaryDirectory() as root, patch("urllib.request.build_opener", return_value=fixture),
+          patch.object(NativeScannerAdapter, "executable", worker_executable or NativeScannerAdapter.executable)):
+        runtime = ScannerRuntime(root, transport=transport, asset_provider=fixture.registry)
+        try:
+            configure_markets(runtime)
+            started_ns = runtime.clock()
+            runtime.console.start()
+            samples = []
+            for scheduled_ms in range(500, seconds * 1000 + 1, 500):
+                deadline = started_ns + scheduled_ms * 1_000_000
+                time.sleep(max(0, (deadline - runtime.clock()) / 1e9))
+                samples.append(sustained_sample(runtime, started_ns, scheduled_ms))
+            faults = runtime.status()["capture_storage"]["faults"]
+            if faults:
+                raise ValueError(faults)
+        finally:
+            runtime.close()
+    return dict(selected=selected, mode="stream_and_poll" if streaming else "polling",
+                window_seconds=seconds, interval_ms=500, markets=fixture.coins,
+                stream_limit_per_source=runtime.depth_subscriptions_per_source if streaming else 0,
+                samples=samples)
+
+
 def measure(selected, max_seconds, target_rounds, worker_executable=None, *, automatic=False):
     fixture = MarketFixture(selected // 2)
     transport = PublicTransport()
@@ -197,10 +339,7 @@ def measure(selected, max_seconds, target_rounds, worker_executable=None, *, aut
         runtime = MeasuredScannerRuntime(root, fixture, transport, automatic=automatic)
         directory = Path(root)
         try:
-            for venue, kind in ((1, "okx"), (21, "hyperliquid")):
-                runtime.discover(dict(identity=str(venue).zfill(32), venue=str(venue), type=kind,
-                                      environment="production", name=kind))
-            runtime.console.configure(dict(expected_version="0", scopes=[scope(1), scope(21)]))
+            configure_markets(runtime)
             before_bytes = bytes_on_disk(directory)
             initial_metadata = fixture.metadata.copy()
             before_requests, before_429 = fixture.requests.copy(), fixture.responses[429]
@@ -283,6 +422,14 @@ if __name__ == "__main__":
     parser.add_argument("--selected", nargs="+", type=int, choices=(16, 64, 256), default=(16, 64, 256))
     parser.add_argument("--worker", type=lambda path: Path(path).resolve(strict=True))
     parser.add_argument("--automatic", action="store_true", help="Use the service loop and measure paired dispatches")
+    parser.add_argument("--sustained-seconds", type=int, help="Compare both depth modes over a fixed window")
     args = parser.parse_args()
+    if args.sustained_seconds is not None and args.sustained_seconds <= 0:
+        parser.error("--sustained-seconds must be positive")
     for selected in args.selected:
-        print(json.dumps(measure(selected, args.seconds, args.rounds, args.worker, automatic=args.automatic)), flush=True)
+        if args.sustained_seconds is not None:
+            for streaming in (False, True):
+                result = measure_sustained(selected, args.sustained_seconds, args.worker, streaming=streaming)
+                print(json.dumps(result, separators=(",", ":")), flush=True)
+        else:
+            print(json.dumps(measure(selected, args.seconds, args.rounds, args.worker, automatic=args.automatic)), flush=True)

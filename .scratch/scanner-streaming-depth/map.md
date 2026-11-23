@@ -1,6 +1,6 @@
 # 机会扫描器批量报价与流式深度
 
-Status: open
+Status: closed
 
 ## Destination
 
@@ -28,7 +28,7 @@ Status: open
 
 ## Frontier
 
-- [06 对照测量三档持续覆盖](issues/06-measure-sustained-coverage.md)
+无未完成工单。
 
 ## Decisions so far
 
@@ -43,6 +43,8 @@ Status: open
 [04 按优先级持续订阅双腿深度](issues/04-stream-priority-routes.md) 已完成。重点路线按公共市场共享订阅和规范盘口。离线协议验收覆盖退订后的共享盘口更新、流式机会评估、断线撤回，以及已展示盘口过期后拒绝批准。
 
 [05 用有上限的轮询补足订阅容量](issues/05-bounded-polling.md) 已完成。每个公共深度连接按重点路线排名分配名额，剩余腿由有并发和速率上限的轮询补采。离线协议验收在每来源 1 个名额下验证流式、混合、轮询和 429 后缺深度的路线，以及退避后恢复。
+
+[06 对照测量三档持续覆盖](issues/06-measure-sustained-coverage.md) 已完成。16、64、256 盘口离线对照共记录 720 个采样点。64 和 256 盘口的覆盖增量集中于重点集合，16 盘口的轮询组在该窗口覆盖更高。公共行情旁路证据适用于 BTC、ETH 两条实测路线。
 
 ## Not yet specified
 
