@@ -126,13 +126,20 @@ class OkxScannerAdapter(NativeScannerAdapter):
             config.update(okx_binding=row["okx_binding"], okx_specification=row["specification"])
         return config
 
+    @staticmethod
+    def rule_binding(item):
+        symbol = item["symbol"]
+        instrument = OKX_LEGACY_IDENTITIES.get(symbol, ScannerRuntime._stable_id("okx-instrument-v1", symbol))
+        version = ScannerRuntime._stable_id("okx-rules-v1", json.dumps(item, sort_keys=True, separators=(",", ":"))) & ((1<<53)-1) or 1
+        return instrument, version, dict(symbol=symbol, instrument=instrument, product=item["product"],
+                                         base=item["base"], quote=item["quote"])
+
     def discovery_row(self, runtime, setting, product, item, assets):
         if item["product"] != product:
             raise ValueError("OKX catalogue product mismatch")
         base = runtime._asset(setting, item["base"], assets)
         quote = runtime._asset(setting, item["quote"], assets)
-        instrument = OKX_LEGACY_IDENTITIES.get(item["symbol"], runtime._stable_id("okx-instrument-v1", item["symbol"]))
-        version = runtime._stable_id("okx-rules-v1", json.dumps(item, sort_keys=True, separators=(",", ":"))) & ((1<<53)-1) or 1
+        instrument, version, binding = self.rule_binding(item)
         lot_base = Fraction(item["lot"]) * Fraction(item["contract_value"] or "1")
         if (lot_base * 10**18).denominator != 1:
             return None
@@ -146,7 +153,7 @@ class OkxScannerAdapter(NativeScannerAdapter):
             base_asset=base, quote_asset=quote,
             asset_associations=runtime._associations(setting, base=item["base"], quote=item["quote"]),
             tick=item["tick"], lot_wire=item["lot"], lot_base=str(lot_base), minimum_size=item["minimum_size"], contract_value=item["contract_value"], specification=item,
-            okx_binding=dict(symbol=item["symbol"], instrument=instrument, product=product, base=item["base"], quote=item["quote"]))
+            okx_binding=binding)
 
 
 class HyperliquidScannerAdapter(NativeScannerAdapter):
@@ -192,6 +199,19 @@ class HyperliquidScannerAdapter(NativeScannerAdapter):
     def worker_config(self, row, discovery):
         return {} if discovery else dict(binding=row["binding"])
 
+    @staticmethod
+    def rule_binding(item, environment):
+        coin = item["coin"]
+        instrument = ScannerRuntime._stable_id("hyperliquid-standard-perp-v1", "21:" + environment + ":" + coin)
+        version = ScannerRuntime._stable_id("hyperliquid-rules-v1", json.dumps(item, sort_keys=True, separators=(",", ":"))) & ((1<<53)-1) or 1
+        size = item["size_decimals"]
+        tick = "0."+"0"*(5-size)+"1" if size < 6 else "1"
+        lot = "0."+"0"*(size-1)+"1" if size else "1"
+        binding = dict(instrument=instrument, coin=coin, product="isolated_linear", universe_index=item["universe_index"],
+            size_decimals=size, rules_version=version, expected_metadata_digest=item["metadata_digest"],
+            price_scale=6-size, tick_atoms=1, quantity_scale=size, lot_atoms=1)
+        return instrument, version, tick, lot, binding
+
     def discovery_row(self, runtime, setting, product, item, assets):
         key = "21:" + setting["environment"]
         coin = item["coin"]
@@ -199,14 +219,7 @@ class HyperliquidScannerAdapter(NativeScannerAdapter):
         base = runtime._asset(setting, coin, assets)
         quote = runtime._asset(setting, item["price_quote"], assets)
         settlement = runtime._asset(setting, "USDC", assets)
-        instrument = runtime._stable_id("hyperliquid-standard-perp-v1", key+":"+coin)
-        version = runtime._stable_id("hyperliquid-rules-v1", json.dumps(item, sort_keys=True, separators=(",", ":"))) & ((1<<53)-1) or 1
-        size = item["size_decimals"]
-        tick = "0."+"0"*(5-size)+"1" if size < 6 else "1"
-        lot = "0."+"0"*(size-1)+"1" if size else "1"
-        binding = dict(instrument=instrument, coin=coin, product="isolated_linear", universe_index=item["universe_index"],
-            size_decimals=size, rules_version=version, expected_metadata_digest=item["metadata_digest"],
-            price_scale=6-size, tick_atoms=1, quantity_scale=size, lot_atoms=1)
+        instrument, version, tick, lot, binding = self.rule_binding(item, setting["environment"])
         return dict(venue=21, environment=setting["environment"], symbol=coin, product="linear", instrument=str(instrument),
             observation_identity=str(runtime._stable_id("scanner-source-v1", key)), rules_version=version,
             base_asset=base, quote_asset=quote, settlement_asset=settlement, tick=tick, lot_wire=lot, lot_base=lot,

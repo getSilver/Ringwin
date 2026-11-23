@@ -28,7 +28,7 @@ Status: open
 
 ## Frontier
 
-- [02 小组市场双 Venue 深度旁路采集](issues/02-shadow-depth-capture.md)
+- [03 验证失同步撤回、恢复与重放](issues/03-recover-and-replay.md)
 
 ## Decisions so far
 
@@ -36,9 +36,11 @@ Status: open
 
 [01 用批量报价更新重点路线](issues/01-batch-quote-priority.md) 已完成。每 2 秒刷新批量报价，有效期为 5 秒，按正价差取前 8 条并记录优先级变化。仅有报价证据的候选待深度确认。
 
+[02 小组市场双 Venue 深度旁路采集](issues/02-shadow-depth-capture.md) 已完成。BTC 与 ETH 两条路线使用 OKX `books5` 和 Hyperliquid `l2Book` 快速快照，两边各在一条连接上订阅两个市场，RawIngress 重建结果与旁路采集逐腿一致。
+
 ## Not yet specified
 
-频道与实际可用订阅预算在小组旁路采集时核实。
+可持续订阅预算及增量频道选型仍待核实。
 
 ## Out of scope
 
