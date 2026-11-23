@@ -28,7 +28,7 @@ Status: open
 
 ## Frontier
 
-- [04 按优先级持续订阅双腿深度](issues/04-stream-priority-routes.md)
+- [05 用有上限的轮询补足订阅容量](issues/05-bounded-polling.md)
 
 ## Decisions so far
 
@@ -39,6 +39,8 @@ Status: open
 [02 小组市场双 Venue 深度旁路采集](issues/02-shadow-depth-capture.md) 已完成。BTC 与 ETH 两条路线使用 OKX `books5` 和 Hyperliquid `l2Book` 快速快照，两边各在一条连接上订阅两个市场，RawIngress 重建结果与旁路采集逐腿一致。
 
 [03 验证失同步撤回、恢复与重放](issues/03-recover-and-replay.md) 已完成。Hyperliquid 受控断开撤回 BTC 与 ETH 两条路线，经新会话完整快照和双腿时效校验恢复评估资格。OKX `books` 主动跳过一帧后检测到前驱缺口，转回 `books5` 完整快照恢复。RawIngress 重放复现双腿状态变更。
+
+[04 按优先级持续订阅双腿深度](issues/04-stream-priority-routes.md) 已完成。重点路线按公共市场共享订阅和规范盘口。离线协议验收覆盖退订后的共享盘口更新、流式机会评估、断线撤回，以及已展示盘口过期后拒绝批准。
 
 ## Not yet specified
 

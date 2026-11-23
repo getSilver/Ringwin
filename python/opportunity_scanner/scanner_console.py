@@ -52,6 +52,7 @@ class CanonicalSource:
         self.subscribe, self.unsubscribe = subscribe, unsubscribe
         self.assets = json.loads(encoded(assets))
         self.runtime_status = lambda: {}
+        self.require_current_books = None
         self.replay_raw_book = None
         for asset in self.assets:
             if (set(asset) != {"identity", "code", "atomic_scale"} or type(asset["code"]) is not str
@@ -598,6 +599,8 @@ class ScannerConsole:
                 if self.authority is None or self.resolve_selection is None:
                     raise ValueError("core pair authorization unavailable")
                 binding = self.resolve_selection(resolved, row)
+            if selection["enabled"] and self.source.require_current_books is not None:
+                self.source.require_current_books(row["pair"])
             if selection["enabled"] and self.clock() >= int(row["valid_until_ns"]):
                 raise ValueError("current evaluated candidate required: expired")
             if type(binding) is not dict:

@@ -9,6 +9,7 @@ Python 跨场所策略实现位于 `python/strategies/cross_venue/`，机会扫�
 ## 启动
 
 ```powershell
+python -m pip install "websockets>=15,<16"
 python tools/zig-entry.py build-exe src/runtime/scanner_market_node.zig -O ReleaseSafe --stack 536870912 "-femit-bin=zig-out/bin/ringwin-scanner-market.exe"
 python tools/zig-entry.py build-exe src/testing/integration/control_projection_probe.zig -O ReleaseSafe --stack 536870912 "-femit-bin=zig-out/bin/ringwin-control-projection.exe"
 npm.cmd --prefix D:/github/RingwinUi run build
@@ -56,7 +57,7 @@ OKX 动态目录的 `specification` 返回产品、资产、状态、tick、lot�
 
 `ControlPlaneApp → ScannerRuntime → PublicTransport → ringwin-scanner-market → MarketFeedAdapter → market.Projection → depth_snapshot → scanner.scan → ScannerConsole/History → Web`。
 
-正常 transport 使用有超时和容量限制的公共 HTTPS REST。OKX 调用 `/api/v5/public/instruments` 和 `/api/v5/market/books?sz=5`；Hyperliquid 调用 `/info` 的 `meta` 和 `l2Book`。依据 [OKX 官方接口](https://www.okx.com/docs-v5)及 [Hyperliquid 官方接口](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api)。每轮轮询发布完整替换快照。
+公共 HTTPS REST 采集目录、规则、批量报价和轮询深度。OKX 调用 `/api/v5/public/instruments` 和 `/api/v5/market/books?sz=5`，Hyperliquid 调用 `/info` 的 `meta` 和 `l2Book`。重点路线使用公共 WebSocket 完整快照，OKX 订阅 `books5`，Hyperliquid 订阅 `l2Book` 快速快照。[OKX 官方接口](https://www.okx.com/docs-v5) · [Hyperliquid 订阅协议](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions)
 
 Hyperliquid 标准永续 worker 按 Venue、实际公共端点、实际环境和产品范围共享 `meta` 原文。复用窗口从完整响应返回时起算 5 秒，覆盖相邻轮转批次内多个 1.2 秒元数据限频间隔，约为 30 秒规则重验周期的六分之一。缓存命中保留原始获取时刻，每个 worker 仍以该时刻为基准在 30 秒后重验，并用原生适配器核对 Instrument 和 InstrumentRules 后才使用盘口。OKX 单品种元数据的请求按产品及品种隔离。
 
@@ -64,9 +65,9 @@ Hyperliquid 标准永续 worker 按 Venue、实际公共端点、实际环境和
 
 公共 transport 不发送 `User-Agent`，通过请求私有的 urllib opener 禁用默认 `Python-urllib` 标识；不修改全局 opener、系统代理或 TLS 验证。该默认标识在本机网络对 OKX 触发 HTTP 403／Cloudflare 1010；省略字段后在线时间、永续目录和盘口返回业务码 0。HTTP 线上请求回归同时覆盖 GET 和 JSON POST。网络超时、目录解码与规则拒绝仍独立报告，接口可达不表示整个目录已被接纳。
 
-动态目录最多 8192 条；每个 OKX SPOT／SWAP 响应最多 4096 行、4 MiB，并受原有 4 MiB 捕获预算约束。实际同时保留最多 16 个盘口 worker。广域范围按路线轮转，释放闲置 worker 时保留其最近的规范盘口供 TTL 检查。OKX 普通行情及订阅元数据响应仍最多 120 KiB，超限明确失败，不截取部分目录。Zig 单个 OKX feed 有 16 个状态槽（3 个保留兼容、13 个动态）；畸形帧可同时撤销全部槽位的健康状态。
+动态目录最多 8192 条；每个 OKX SPOT／SWAP 响应最多 4096 行、4 MiB，并受原有 4 MiB 捕获预算约束。轮询最多保留 16 个盘口 worker。重点路线的流式 worker 由前 8 条路线的去重市场集合决定。广域范围按路线轮转，释放闲置轮询 worker 时保留其最近的规范盘口供 TTL 检查。OKX 普通行情及订阅元数据响应仍最多 120 KiB，超限明确失败，不截取部分目录。Zig 单个 OKX feed 有 16 个状态槽（3 个保留兼容、13 个动态）。
 
-每个公共来源使用独立只读 native worker。private pipe 复用现有有界请求实现，校验 schema、会话、连续序号、时间和深度 codec；不涉及 StrategyHost，不增加共享内存。来源终止后迟到结果被拒绝。停止／暂停先撤销候选，然后释放自身订阅；其他消费者的所有权保留。
+重点市场共用同端点的公共 WebSocket，每个市场的原帧由对应的只读 native worker 捕获并解码。private pipe 复用有界请求实现，校验 schema、会话、连续序号、时间和深度 codec。来源终止后拒绝迟到结果。停止或暂停会先撤销候选，再释放自身订阅。其他消费者继续保有各自的订阅。
 
 盘口保持来源覆盖：OKX 至多 5 档，Hyperliquid 验证来源有限快照、保留至多 8 档并标记截断。不推断不可见深度；价格／数量使用整数与分数。重复快照不刷新深度时间；过旧、乱序、冲突、断连和写入失败撤销输入。Console 独立执行 5 秒 TTL，无新帧也不保留推荐。
 
@@ -78,9 +79,9 @@ Hyperliquid 标准永续 worker 按 Venue、实际公共端点、实际环境和
 
 ## 实际扫描覆盖
 
-扫描先按已保存的范围和登记的经济敞口生成跨 Venue 路线。扫描运行期间，OKX 按产品每 2 秒批量读取 tickers，Hyperliquid 批量读取 allMids。报价有效期为 5 秒，分别按 OKX ticker 源时间和 allMids 本地接收时间计算。按扫描器支持的交易方向计算正价差，取前 8 条作为 `market.coverage.quote_priority`，优先安排每轮的首次双腿采样。所有发现的路线继续轮转。已采样且仍有近期深度的低价差路线可以暂缓重复轮询。
+扫描先按已保存的范围和登记的经济敞口生成跨 Venue 路线。扫描运行期间，OKX 按产品每 2 秒批量读取 tickers，Hyperliquid 批量读取 allMids。报价有效期为 5 秒，分别按 OKX ticker 源时间和 allMids 本地接收时间计算。按扫描器支持的交易方向计算正价差，取前 8 条作为 `market.coverage.quote_priority`。两条路线共用的市场只保留一个订阅和一个盘口，最后一条重点路线退出时才释放。其余盘口沿用轮询轮转。
 
-`operations` 历史中的 `quote_priority_changed` 记录集合前后及排名变动原因。只有报价证据的候选显示 `pending_depth`，并单列 `quote_edge_bp`。评估与批准使用 native worker 生成的规范深度，批准前重新检查有效期。
+`operations` 历史中的 `quote_priority_changed` 记录集合前后及排名变动原因。只有报价证据的候选显示 `pending_depth`，并单列 `quote_edge_bp`。评估要求双腿健康、盘口仍在 5 秒有效期内且采样时差不超过 1 秒。批准提交前重查已展示评估的有效期与当前双腿盘口。断线撤回依赖该连接的机会，重新订阅并收到新鲜完整快照后才可恢复。
 
 每 Venue 至多两个同时进行的盘口任务。轮转尽量同时发出两腿深度请求，慢请求期间继续发布已返回的结果。OKX 公共请求间隔至少 100 ms，Hyperliquid 按每权重 60 ms 调度，限流后按服务端提示退避。参考 [OKX 公共行情](https://www.okx.com/docs-v5/en/#order-book-trading-market-data) 和 [Hyperliquid 限频](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)。
 

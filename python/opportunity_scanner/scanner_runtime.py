@@ -1,4 +1,4 @@
-"""Public REST polling -> native MarketFeedAdapter -> canonical depth -> scanner.
+"""Public market transport -> native MarketFeedAdapter -> canonical depth -> scanner.
 
 Public protocol transport is replaceable; asset bindings come from node-owned
 activated-registry projection. No credentials or execution capability.
@@ -30,6 +30,7 @@ from opportunity_scanner.scanner_history import History
 from opportunity_scanner.scanner_segments import CaptureSegments, CaptureStorageError
 from opportunity_scanner.scanner_assets import AssetBindings
 from opportunity_scanner.scanner_evaluation import EvaluationInputs
+from opportunity_scanner.scanner_stream import DepthStream, Subscription
 from strategy_instance import NativeAuthority
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -67,6 +68,7 @@ class NativeScannerAdapter:
     settlement_code = None
     batch_quotes = False
     shared_metadata = False
+    depth_streams = {}
 
     def settings(self):
         return dict(type=self.kind, label=self.label, venue=str(self.venue),
@@ -86,6 +88,7 @@ class OkxScannerAdapter(NativeScannerAdapter):
     kind, label, venue = "okx", "OKX", 1
     products = ("spot", "linear")
     batch_quotes = True
+    depth_streams = dict.fromkeys(("production", "demo"), "wss://ws.okx.com/ws/v5/public")
     routes = {"production": ("https://www.okx.com", "production"),
               "demo": ("https://www.okx.com", "production")}
 
@@ -160,6 +163,8 @@ class HyperliquidScannerAdapter(NativeScannerAdapter):
     kind, label, venue = "hyperliquid", "Hyperliquid", 21
     products = ("linear",)
     batch_quotes = True
+    depth_streams = {"production": "wss://api.hyperliquid.xyz/ws",
+                     "testnet": "wss://api.hyperliquid-testnet.xyz/ws"}
     routes = {"production": ("https://api.hyperliquid.xyz", "production"),
               "testnet": ("https://api.hyperliquid-testnet.xyz", "testnet")}
     metadata_limit = MAX_HL_METADATA_BYTES
@@ -241,6 +246,12 @@ class PublicBookError(Exception):
 
 
 class PublicTransport:
+    @staticmethod
+    def open_depth_stream(endpoint):
+        from websockets.sync.client import connect
+
+        return connect(endpoint, open_timeout=5, close_timeout=1, max_size=MAX_FRAME, max_queue=16)
+
     def __init__(self, adapters=DEFAULT_SCANNER_ADAPTERS):
         self.adapters = {adapter.venue: adapter for adapter in adapters}
         self._request_lock = threading.Lock()
@@ -469,11 +480,13 @@ class ScannerRuntime:
             entries.append(entry)
         self.source = CanonicalSource(entries, subscribe=self.acquire, unsubscribe=self.release, assets=configuration["assets"])
         self.source.runtime_status = self.status
+        self.source.require_current_books = self._require_current_books
         self.source.replay_raw_book = self.segments.replay
         self.workers, self.observations, self.evidence, self.failures = {}, {}, {}, {}
         self.pending, self.generations, self.touched = {}, {}, {}
         self.quotes, self.quote_pending = {}, {}
         self.quote_focus = ()
+        self.depth_streams, self.stream_markets = {}, {}
         self.metadata_requests = {}
         self.coverage_key = None
         self.coverage_routes, self.attempted = {}, {}
@@ -927,14 +940,15 @@ class ScannerRuntime:
             environment=row["environment"], instrument=row["instrument"], budget=config["raw_budget_bytes"],
             capture_bytes=0, sampled=False), str(path)
 
-    def _input(self, worker, operation, payload):
+    def _input(self, worker, operation, payload, *, received=None):
         _, channel, state, _ = worker
         limit = MAX_DISCOVERY_BYTES if operation == "discover" else self.adapters[state["venue"]].metadata_limit if operation == "metadata" else MAX_FRAME
         if len(payload.encode()) > limit:
             raise ValueError("public frame capacity")
         state["sequence"] += 1
+        monotonic_ns, utc_ns = received or (self.clock(), self.utc_clock())
         request = dict(schema=1, session=state["session"], sequence=state["sequence"], epoch=state["epoch"], operation=operation, payload=payload,
-                       monotonic_ns=self.clock(), utc_ns=self.utc_clock())
+                       monotonic_ns=monotonic_ns, utc_ns=utc_ns)
         result = channel.request(request)
         if (result.get("schema"), result.get("session"), result.get("sequence")) != (1, state["session"], state["sequence"]):
             raise ValueError("native market response identity")
@@ -1125,10 +1139,16 @@ class ScannerRuntime:
                     if worker:
                         self._close_worker(worker)
                     continue
+                if stage == "retired":
+                    if worker:
+                        self._close_worker(worker)
+                    self.workers[identity] = None
+                    continue
                 if isinstance(error, PublicBookError) or (result is not None and not result["healthy"]):
                     source = self._book_source(identity)
                     for alias, observation in self.observations.items():
-                        if alias != identity and observation.continuous and self._book_source(alias) == source:
+                        if (alias != identity and alias not in self.stream_markets
+                                and observation.continuous and self._book_source(alias) == source):
                             self.observations[alias] = replace(observation, continuous=False)
                 if error is not None:
                     old = self.observations.get(identity)
@@ -1149,38 +1169,144 @@ class ScannerRuntime:
                     if stage == "warm":
                         warmed.add(identity)
                     continue
-                row = self.bindings[identity]
-                if result["depth"] is not None:
-                    depth = bytes.fromhex(result["depth"])
-                    previous = self.observations.get(identity)
-                    if (previous and result["healthy"] and (previous.book == depth or
-                            self.evidence[identity]["raw_sha256"] == result["raw_sha256"])):
-                        # A reopened worker can accept the last frame in a new native epoch.
-                        # Preserve its canonical time and matching archive evidence.
-                        self.failures.pop(identity, None)
-                        continue
-                    self.observations[identity] = replace(self._observation(identity),
-                        book=depth, continuous=result["healthy"])
-                elif not result["healthy"] and identity in self.observations:
-                    self.observations[identity] = replace(self.observations[identity], continuous=False)
-                self.evidence[identity] = dict(result, venue=str(row["venue"]), instrument=row["instrument"],
-                    raw_path=worker[3], requested_environment=row["environment"],
-                    actual_environment=self.adapters[row["venue"]].routes[row["environment"]][1],
-                    input_kind=getattr(self.transport, "input_kind", "venue_public"), asset_basis=self._asset_basis(row))
-                self.failures.pop(identity, None)
+                depth = bytes.fromhex(result["depth"]) if result["depth"] is not None else None
+                self._record_book(identity, worker, result, depth)
 
         return warmed
 
-    def _observation(self, identity):
+    def _record_book(self, identity, worker, result, depth, *, endpoint=None):
+        row = self.bindings[identity]
+        if depth is not None:
+            previous = self.observations.get(identity)
+            if (previous and result["healthy"] and (previous.book == depth or
+                    self.evidence[identity]["raw_sha256"] == result["raw_sha256"])):
+                # Preserve the canonical time and archive evidence of duplicate snapshots.
+                self.failures.pop(identity, None)
+                return
+            self.observations[identity] = replace(self._observation(identity, endpoint=endpoint),
+                book=depth, continuous=result["healthy"])
+        elif not result["healthy"] and identity in self.observations:
+            self.observations[identity] = replace(self.observations[identity], continuous=False)
+        captured_environment = worker[2]["environment"]
+        self.evidence[identity] = dict(result, venue=str(row["venue"]), instrument=row["instrument"],
+            raw_path=worker[3], requested_environment=captured_environment,
+            actual_environment=self.adapters[row["venue"]].routes[captured_environment][1],
+            input_kind=getattr(self.transport, "input_kind", "venue_public"), asset_basis=self._asset_basis(row))
+        self.failures.pop(identity, None)
+
+    def _invalidate_book(self, identity):
+        old = self.observations.get(identity)
+        if old is not None:
+            self.observations[identity] = replace(old, continuous=False)
+
+    def _stream_result(self, market, result=None, *, error=None):
+        # Serialize market invalidation with serving and approving the cached evaluation.
+        depth = bytes.fromhex(result["depth"]) if result is not None and result["depth"] is not None else None
+        with self.console.lock:
+            with self.source.lock, self.lock:
+                members = set()
+                for identity, (generation, subscription) in self.stream_markets.items():
+                    if subscription is not market or self.generations.get(identity) is not generation:
+                        continue
+                    members.add(identity)
+                    previous = self.observations.get(identity)
+                    if error is not None:
+                        self._invalidate_book(identity)
+                        self.failures[identity] = (str(error) or type(error).__name__)[:2048]
+                    else:
+                        endpoint = self.adapters[identity[0]].depth_streams[market.row["environment"]]
+                        self._record_book(identity, market.worker, result, depth, endpoint=endpoint)
+                    current = self.observations.get(identity)
+                    if error is not None or bool(current and current.continuous) != bool(previous and previous.continuous):
+                        self.wake.set()
+                now = self.clock()
+                invalid = False
+                for row in self.console.snapshot["candidates"]:
+                    if not members or (row["status"] not in ("evaluated", "rejected") and not row.get("fixed_notional")):
+                        continue
+                    pair = tuple(tuple(map(int, leg)) for leg in row["pair"])
+                    if members.intersection(pair) and self._book_issue(pair, now):
+                        invalid = True
+                        break
+            if invalid:
+                self._publish()
+
+    def _sync_depth_streams(self, focus):
+        if not getattr(self.transport, "supports_depth_streams",
+                       hasattr(self.transport, "open_depth_stream")
+                       and getattr(self.transport, "input_kind", "") != "synthetic_protocol_fixture"):
+            return
+        wanted = {}
+        for pair in focus:
+            if all(self.bindings[i]["environment"] in self.adapters[i[0]].depth_streams for i in pair):
+                for identity in pair:
+                    wanted.setdefault(self._book_source(identity), set()).add(identity)
+        previous = {}
+        for _, market in self.stream_markets.values():
+            row = market.row
+            key = (*self._metadata_source(row["venue"], row["environment"]), int(row["instrument"]))
+            previous[key] = market
+        groups = {}
+        members = {}
+        for key, identities in wanted.items():
+            market = previous.get(key)
+            owner = min(identities)
+            if market is None or not any(self.bindings[i]["rules_version"] == market.row["rules_version"] for i in identities):
+                market = Subscription(owner, self.bindings[owner])
+            row = market.row
+            endpoint = self.adapters[row["venue"]].depth_streams[row["environment"]]
+            groups.setdefault((row["venue"], endpoint), {})[row["symbol"]] = market
+            for identity in identities:
+                if self.bindings[identity]["rules_version"] == row["rules_version"]:
+                    members[identity] = self.generations[identity], market
+        for identity in self.stream_markets.keys() | members.keys():
+            if self.stream_markets.get(identity) == members.get(identity):
+                continue
+            self._invalidate_book(identity)
+            self.failures.pop(identity, None)
+            if identity not in members:
+                continue
+            worker = self.workers[identity]
+            if identity in self.pending:
+                generation, future, _ = self.pending[identity]
+                self.pending[identity] = generation, future, "retired"
+            elif worker is not None:
+                self._close_worker(worker)
+                self.workers[identity] = None
+        self.stream_markets = members
+        for venue, endpoint in groups:
+            if (venue, endpoint) not in self.depth_streams:
+                self.depth_streams[venue, endpoint] = DepthStream(self, venue, endpoint)
+        for source, stream in self.depth_streams.items():
+            stream.update(groups.get(source, {}))
+
+    def _require_current_books(self, pair):
+        identities = tuple(tuple(map(int, leg)) for leg in pair)
+        with self.source.lock, self.lock:
+            issue = self._book_issue(identities, self.clock())
+        if issue:
+            raise ValueError(f"current evaluated candidate required: {issue}")
+
+    def _book_issue(self, identities, now):
+        if any(i not in self.observations or not self._book_healthy(i, now) for i in identities):
+            return "data_gap"
+        times = [decode_depth_snapshot(self.observations[i].book)["visible_at_ns"] for i in identities]
+        if not all(0 <= now - at < self.console.max_age_ns for at in times):
+            return "expired"
+        if abs(times[0] - times[1]) > self.console.max_skew_ns:
+            return "data_skew"
+        return None
+
+    def _observation(self, identity, *, endpoint=None):
         entry = self.source.registered[identity]
         binding = self.bindings[identity]
-        endpoint, actual = self.adapters[entry.venue].routes[entry.environment]
+        rest_endpoint, actual = self.adapters[entry.venue].routes[entry.environment]
         associations = binding.get("asset_associations", {})
         assets = tuple(associations.get(role) for role in ("base", "quote"))
         registered_assets = (tuple((int(asset["asset"]), asset["atomic_scale"]) for asset in assets)
                              if all(assets) else None)
         return Observation(entry.venue, entry.account, entry.kind, entry.rules, None, False, entry.environment,
-            market_source=(actual, endpoint, getattr(self.transport, "input_kind", "venue_public")),
+            market_source=(actual, endpoint or rest_endpoint, getattr(self.transport, "input_kind", "venue_public")),
             registered_assets=registered_assets)
 
     def _market_quote(self, identity, now):
@@ -1382,8 +1508,12 @@ class ScannerRuntime:
                     protected.update(pair)
                     continue
                 reused = (self._reusable_book(pair, now, times, shared)
-                          if len(pair) == 2 and pair not in retries else None)
-                sampled_legs = tuple(i for i in pair if reused is None or i != reused[0])
+                          if len(pair) == 2 and pair not in retries
+                          and self.stream_markets.keys().isdisjoint(pair) else None)
+                sampled_legs = tuple(i for i in pair if i not in self.stream_markets
+                                     and (reused is None or i != reused[0]))
+                if not sampled_legs:
+                    continue
                 warming = [i for i in sampled_legs if self.workers[i] is None
                            or self._needs_rotation(self.workers[i])
                            or now >= self.workers[i][2]["next_metadata_ns"]]
@@ -1428,7 +1558,8 @@ class ScannerRuntime:
                         identity, owner = reused
                         if owner != identity:
                             self.observations[identity] = replace(self._observation(identity),
-                                book=self.observations[owner].book, continuous=True)
+                                book=self.observations[owner].book, continuous=True,
+                                market_source=self.observations[owner].market_source)
                             self.evidence[identity] = dict(self.evidence[owner],
                                 asset_basis=self._asset_basis(self.bindings[identity]))
                     if len(pair) == 2:
@@ -1506,11 +1637,12 @@ class ScannerRuntime:
         with self.console.lock:
             if self.console.desired == "running" and not self.console.settings_pending:
                 session = self.console.session
-                at_ns = self.clock()
                 selected_ids = self.console._selected()
                 with self.source.lock, self.lock:
+                    at_ns = self.clock()
                     self._refresh_coverage_scope(self.console._selected(include_unavailable=True), at_ns)
                     signals, reasons, focus = self._quote_priorities(at_ns)
+                    self._sync_depth_streams(focus)
                     _, recent = self._coverage(at_ns, signals, focus, advance=True)
                     pairs, ids, quote_candidates = [], set(), []
                     for pair, _, state, _ in recent:
@@ -1542,6 +1674,9 @@ class ScannerRuntime:
                     evidence=evidence, plan_failures=failures, input_versions=versions, fx_rate=self._fx_rate(at_ns),
                     pairs=pairs, fresh_ids=fresh_ids, quote_candidates=tuple(quote_candidates))
                 self._record_quote_focus(signals, reasons, focus)
+            else:
+                with self.source.lock, self.lock:
+                    self._sync_depth_streams(())
 
     def status(self):
         observations = []
@@ -1564,7 +1699,7 @@ class ScannerRuntime:
                     for pair, sampled, state, books in recent]
             scales = {int(a["identity"]): a["atomic_scale"] for a in self.source.assets}
             bases = {identity: row.get("asset_basis") for identity, row in self.evidence.items()}
-            active = {i for i, worker in self.workers.items() if worker is not None} | set(self.pending)
+            active = {i for i, worker in self.workers.items() if worker is not None} | self.pending.keys() | self.stream_markets.keys()
             visible = sorted(active)
             books = [(i, self.observations[i]) for i in visible if i in self.observations]
             evidence = [self.evidence[i] for i in visible if i in self.evidence]
@@ -1626,6 +1761,10 @@ class ScannerRuntime:
             self.thread.join(timeout=20)
             if self.thread.is_alive():
                 raise OSError("public scanner worker did not stop")
+        for stream in self.depth_streams.values():
+            stream.changed.set()
+        for stream in self.depth_streams.values():
+            stream.thread.join()
         self.executor.shutdown(wait=True)
         with self.poll_lock:
             self._collect_samples()
