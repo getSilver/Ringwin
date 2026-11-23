@@ -28,7 +28,7 @@ Status: open
 
 ## Frontier
 
-- [05 用有上限的轮询补足订阅容量](issues/05-bounded-polling.md)
+- [06 对照测量三档持续覆盖](issues/06-measure-sustained-coverage.md)
 
 ## Decisions so far
 
@@ -41,6 +41,8 @@ Status: open
 [03 验证失同步撤回、恢复与重放](issues/03-recover-and-replay.md) 已完成。Hyperliquid 受控断开撤回 BTC 与 ETH 两条路线，经新会话完整快照和双腿时效校验恢复评估资格。OKX `books` 主动跳过一帧后检测到前驱缺口，转回 `books5` 完整快照恢复。RawIngress 重放复现双腿状态变更。
 
 [04 按优先级持续订阅双腿深度](issues/04-stream-priority-routes.md) 已完成。重点路线按公共市场共享订阅和规范盘口。离线协议验收覆盖退订后的共享盘口更新、流式机会评估、断线撤回，以及已展示盘口过期后拒绝批准。
+
+[05 用有上限的轮询补足订阅容量](issues/05-bounded-polling.md) 已完成。每个公共深度连接按重点路线排名分配名额，剩余腿由有并发和速率上限的轮询补采。离线协议验收在每来源 1 个名额下验证流式、混合、轮询和 429 后缺深度的路线，以及退避后恢复。
 
 ## Not yet specified
 

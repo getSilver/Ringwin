@@ -138,7 +138,7 @@ class MeasuredScannerRuntime(ScannerRuntime):
     def _coverage(self, now, signals, focus, *, advance=False):
         metrics, routes = super()._coverage(now, signals, focus, advance=advance)
         if advance and self.thread is not None:
-            for pair, _, _, books in routes:
+            for pair, _, _, books, _ in routes:
                 if books is None:
                     continue
                 a, z = books
@@ -168,8 +168,8 @@ class MeasuredScannerRuntime(ScannerRuntime):
                 fixture.worker.stage = "warmup"
         return super()._open(identity, row=row, discovery=discovery)
 
-    def _input(self, worker, operation, payload):
-        result = super()._input(worker, operation, payload)
+    def _input(self, worker, operation, payload, *, received=None):
+        result = super()._input(worker, operation, payload, received=received)
         if operation == "subscribe" and not result["failure"]:
             fixture = self.fixture
             with fixture.lock:

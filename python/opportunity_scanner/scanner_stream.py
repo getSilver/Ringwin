@@ -18,10 +18,11 @@ class Subscription:
 
 
 class DepthStream:
-    def __init__(self, runtime, venue, endpoint):
+    def __init__(self, runtime, venue, endpoint, limit):
         self.runtime = runtime
         self.venue = venue
         self.endpoint = endpoint
+        self.limit = limit
         self.targets = {}
         self.epoch = 0
         self.changed = threading.Event()
@@ -120,13 +121,15 @@ class DepthStream:
                 self._send(socket, "unsubscribe", symbol)
                 del active[symbol]
                 self._retire(market, "unsubscribed")
-            for symbol in targets.keys() - active.keys():
-                if time.monotonic() < targets[symbol].retry_at:
+            for symbol, market in targets.items():
+                if len(active) == self.limit:
+                    break
+                if symbol in active or time.monotonic() < market.retry_at:
                     continue
                 self._send(socket, "subscribe", symbol)
-                active[symbol] = targets[symbol]
-                active[symbol].acknowledged = False
-                active[symbol].sent_at = time.monotonic()
+                active[symbol] = market
+                market.acknowledged = False
+                market.sent_at = time.monotonic()
             if any(not m.acknowledged and time.monotonic() - m.sent_at >= 5 for m in active.values()):
                 raise TimeoutError("public depth subscription acknowledgement timed out")
             try:

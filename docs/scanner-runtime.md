@@ -79,13 +79,13 @@ Hyperliquid 标准永续 worker 按 Venue、实际公共端点、实际环境和
 
 ## 实际扫描覆盖
 
-扫描先按已保存的范围和登记的经济敞口生成跨 Venue 路线。扫描运行期间，OKX 按产品每 2 秒批量读取 tickers，Hyperliquid 批量读取 allMids。报价有效期为 5 秒，分别按 OKX ticker 源时间和 allMids 本地接收时间计算。按扫描器支持的交易方向计算正价差，取前 8 条作为 `market.coverage.quote_priority`。两条路线共用的市场只保留一个订阅和一个盘口，最后一条重点路线退出时才释放。其余盘口沿用轮询轮转。
+扫描先按已保存的范围和登记的经济敞口生成跨 Venue 路线。扫描运行期间，OKX 按产品每 2 秒批量读取 tickers，Hyperliquid 批量读取 allMids。报价有效期为 5 秒，分别按 OKX ticker 源时间和 allMids 本地接收时间计算。按扫描器支持的交易方向计算正价差，取前 8 条作为 `market.coverage.quote_priority`。每个公共深度连接默认最多订阅 4 个市场，按路线排名分配，共用市场只占一个名额。其余盘口沿用轮询轮转。`ScannerRuntime` 的 `depth_subscriptions_per_source` 可指定配额，设为 0 时只走轮询。
 
 `operations` 历史中的 `quote_priority_changed` 记录集合前后及排名变动原因。只有报价证据的候选显示 `pending_depth`，并单列 `quote_edge_bp`。评估要求双腿健康、盘口仍在 5 秒有效期内且采样时差不超过 1 秒。批准提交前重查已展示评估的有效期与当前双腿盘口。断线撤回依赖该连接的机会，重新订阅并收到新鲜完整快照后才可恢复。
 
 每 Venue 至多两个同时进行的盘口任务。轮转尽量同时发出两腿深度请求，慢请求期间继续发布已返回的结果。OKX 公共请求间隔至少 100 ms，Hyperliquid 按每权重 60 ms 调度，限流后按服务端提示退避。参考 [OKX 公共行情](https://www.okx.com/docs-v5/en/#order-book-trading-market-data) 和 [Hyperliquid 限频](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)。
 
-机会页显示选中盘口数、发现的路线数、各采样状态、当前积压及上一轮耗时。全轮耗时在每条路线都取得满足时差约束的双腿深度后更新。采样时间使用该次配对的较早一腿，健康和时效按当前时间判断。页面最多展示 256 条覆盖明细，聚合统计覆盖完整范围。评估快照受 256 条候选和 64 个规范观察的输入边界约束，优先纳入新鲜路线。过期候选会解除推荐、失去批准资格。
+机会页显示选中盘口数、发现的路线数、各采样状态、当前积压及上一轮耗时。`market.coverage.depth_streams` 记录各来源的配额与订阅目标数。覆盖明细的 `depth_mode` 按当前双腿证据标为 `stream`、`mixed`、`polling` 或 `missing_depth`，`depth_modes` 汇总完整范围。全轮耗时在每条路线都取得满足健康、时效和时差要求的双腿深度后更新。采样时间使用该次配对的较早一腿。页面最多展示 256 条覆盖明细。评估快照受 256 条候选和 64 个规范观察的输入边界约束，优先纳入新鲜路线。过期候选会解除推荐、失去批准资格。
 
 ## 机会评估
 

@@ -40,6 +40,7 @@ MAX_DISCOVERY_BYTES = 4 * 1024 * 1024
 MAX_HL_METADATA_BYTES = 1024 * 1024
 ACTIVE_BOOKS = 16
 QUOTE_PRIORITY_ROUTES = ACTIVE_BOOKS // 2
+DEPTH_SUBSCRIPTIONS_PER_SOURCE = 4
 QUOTE_REFRESH_NS = 2_000_000_000
 VENUE_CONCURRENCY = 2
 SCAN_MAINTENANCE_SECONDS = .5
@@ -256,9 +257,11 @@ class PublicTransport:
         self.adapters = {adapter.venue: adapter for adapter in adapters}
         self._request_lock = threading.Lock()
         self._request_after = {}
+        self._send_after = {}
         self._retry_after = {}
         self._backoff = {}
         self._paired_request = threading.local()
+        self._request_slots = {}
 
     @staticmethod
     def _budget(endpoint):
@@ -334,29 +337,41 @@ class PublicTransport:
             del self._paired_request.admit
 
     def request(self, url, body=None, *, max_bytes=MAX_FRAME):
-        # Conservative per-IP spacing, including catalogue/metadata requests.
         endpoint = urlsplit(url).netloc
         budget = self._budget(endpoint)
-        admit = getattr(self._paired_request, "admit", None)
-        if admit is not None:
-            admit()
-        else:
-            while True:
-                with self._request_lock:
-                    now = time.monotonic()
-                    if now < self._retry_deadline(endpoint, budget):
-                        raise OSError("public source temporarily backing off")
-                    delay = self._request_after.get(budget, 0) - now
-                    if delay <= 0:
-                        light = body and body.get("type") in ("l2Book", "allMids")
-                        self._request_after[budget] = now + self._spacing(budget, light=light)
-                        break
-                time.sleep(delay)
+        with self._request_lock:
+            if budget not in self._request_slots:
+                self._request_slots[budget] = threading.BoundedSemaphore(VENUE_CONCURRENCY)
+            slots = self._request_slots[budget]
+        with slots:
+            return self._request(url, body, max_bytes, endpoint, budget)
+
+    def _request(self, url, body, max_bytes, endpoint, budget):
         data = None if body is None else json.dumps(body, separators=(",", ":")).encode()
         request = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
         # urllib's default client signature is rejected by the OKX public gateway.
         opener = urllib.request.build_opener()
         opener.addheaders = []
+        admit = getattr(self._paired_request, "admit", None)
+        if admit is not None:
+            admit()
+        light = body and body.get("type") in ("l2Book", "allMids")
+        spacing = self._spacing(budget, light=light)
+        while True:
+            with self._request_lock:
+                now = time.monotonic()
+                if now < self._retry_deadline(endpoint, budget):
+                    if admit is not None:
+                        raise BookRequestDeferred
+                    raise OSError("public source temporarily backing off")
+                # A paired leg skips its reservation, but still spaces its actual send.
+                deadline = self._send_after if admit is not None else self._request_after
+                delay = deadline.get(budget, 0) - now
+                if delay <= 0:
+                    self._send_after[budget] = now + spacing
+                    self._request_after[budget] = max(self._request_after.get(budget, 0), now + spacing)
+                    break
+            time.sleep(delay)
         try:
             with opener.open(request, timeout=3) as response:
                 payload = response.read(max_bytes + 1)
@@ -419,7 +434,10 @@ def _system_evaluation_clock_id():
 class ScannerRuntime:
     def __init__(self, directory, *, transport=None, clock=time.monotonic_ns,
                  utc_clock=time.time_ns, automatic=True, asset_provider=None, adapters=DEFAULT_SCANNER_ADAPTERS,
-                 evaluation_clock_id=None):
+                 evaluation_clock_id=None, depth_subscriptions_per_source=DEPTH_SUBSCRIPTIONS_PER_SOURCE):
+        if type(depth_subscriptions_per_source) is not int or depth_subscriptions_per_source < 0:
+            raise ValueError("depth subscription limit must be a nonnegative integer")
+        self.depth_subscriptions_per_source = depth_subscriptions_per_source
         configuration = dict(schema=1, assets=[], bindings=[])
         bindings = []
         self.directory = Path(directory).resolve()
@@ -1104,7 +1122,8 @@ class ScannerRuntime:
                 if isinstance(error, OSError):
                     self._invalidate_metadata(metadata_key, metadata_request)
                 raise PublicBookError(str(error)) from error
-            result = self._input(worker, "book", payload)
+            received = self.clock(), self.utc_clock()
+            result = self._input(worker, "book", payload, received=received)
             if result["failure"]:
                 self._invalidate_metadata(metadata_key, metadata_request)
                 raise PublicBookError(result["failure"])
@@ -1191,6 +1210,7 @@ class ScannerRuntime:
         self.evidence[identity] = dict(result, venue=str(row["venue"]), instrument=row["instrument"],
             raw_path=worker[3], requested_environment=captured_environment,
             actual_environment=self.adapters[row["venue"]].routes[captured_environment][1],
+            depth_source="stream" if endpoint is not None else "polling",
             input_kind=getattr(self.transport, "input_kind", "venue_public"), asset_basis=self._asset_basis(row))
         self.failures.pop(identity, None)
 
@@ -1238,8 +1258,8 @@ class ScannerRuntime:
             return
         wanted = {}
         for pair in focus:
-            if all(self.bindings[i]["environment"] in self.adapters[i[0]].depth_streams for i in pair):
-                for identity in pair:
+            for identity in pair:
+                if self.bindings[identity]["environment"] in self.adapters[identity[0]].depth_streams:
                     wanted.setdefault(self._book_source(identity), set()).add(identity)
         previous = {}
         for _, market in self.stream_markets.values():
@@ -1255,7 +1275,11 @@ class ScannerRuntime:
                 market = Subscription(owner, self.bindings[owner])
             row = market.row
             endpoint = self.adapters[row["venue"]].depth_streams[row["environment"]]
-            groups.setdefault((row["venue"], endpoint), {})[row["symbol"]] = market
+            source = (row["venue"], endpoint)
+            targets = groups.get(source, {})
+            if len(targets) >= self.depth_subscriptions_per_source:
+                continue
+            groups.setdefault(source, targets)[row["symbol"]] = market
             for identity in identities:
                 if self.bindings[identity]["rules_version"] == row["rules_version"]:
                     members[identity] = self.generations[identity], market
@@ -1276,7 +1300,7 @@ class ScannerRuntime:
         self.stream_markets = members
         for venue, endpoint in groups:
             if (venue, endpoint) not in self.depth_streams:
-                self.depth_streams[venue, endpoint] = DepthStream(self, venue, endpoint)
+                self.depth_streams[venue, endpoint] = DepthStream(self, venue, endpoint, self.depth_subscriptions_per_source)
         for source, stream in self.depth_streams.items():
             stream.update(groups.get(source, {}))
 
@@ -1464,6 +1488,7 @@ class ScannerRuntime:
                         inflight[source[0]] = inflight.get(source[0], 0) + 1
                         futures.append(future)
             _, quote_reasons, focus = self._quote_priorities(now)
+            self._sync_depth_streams(focus)
             ranks = {pair: rank for rank, pair in enumerate(focus)}
             wide = len(self.paired_markets) > ACTIVE_BOOKS
             times = {i: decode_depth_snapshot(o.book)["visible_at_ns"] for i, o in self.observations.items()
@@ -1476,7 +1501,8 @@ class ScannerRuntime:
             shared = {}
             for identity in times:
                 source = self._book_source(identity)
-                if route_uses.get(source, 0) > 1:
+                # Stream disconnects invalidate only that subscription's members.
+                if route_uses.get(source, 0) > 1 and self.evidence[identity]["depth_source"] == "polling":
                     shared.setdefault(source, []).append(identity)
             sampling = {self._book_source(i) for i, (_, _, stage) in self.pending.items()
                         if stage == "book" and i in self.bindings}
@@ -1584,6 +1610,7 @@ class ScannerRuntime:
         routes = self.coverage_routes
         times = {i: decode_depth_snapshot(o.book)["visible_at_ns"] for i, o in self.observations.items()}
         counts = dict(pending=0, pending_depth=0, fresh=0, expired=0, unevaluable=0)
+        depth_modes = dict(stream=0, mixed=0, polling=0, missing_depth=0)
         recent = []
         for pair, sampled in routes.items():
             a, z = (times.get(i) for i in pair)
@@ -1613,7 +1640,12 @@ class ScannerRuntime:
             else:
                 state = "pending"
             counts[state] += 1
-            recent.append((pair, sampled, state, books))
+            mode = "missing_depth"
+            if aligned:
+                a_source, z_source = (self.evidence[i]["depth_source"] for i in pair)
+                mode = a_source if a_source == z_source else "mixed"
+            depth_modes[mode] += 1
+            recent.append((pair, sampled, state, books, mode))
         if advance and routes and not self.round_remaining:
             self.round_duration_ns = now-self.round_started_ns
             self.completed_rounds += 1
@@ -1629,6 +1661,7 @@ class ScannerRuntime:
             backlog=len(self.round_remaining), active=len(self.pending),
             completed_rounds=self.completed_rounds,
             full_round_ns=str(self.round_duration_ns) if self.round_duration_ns is not None else None,
+            depth_modes=depth_modes,
             **counts)
         return metrics, recent[:256]
 
@@ -1645,7 +1678,7 @@ class ScannerRuntime:
                     self._sync_depth_streams(focus)
                     _, recent = self._coverage(at_ns, signals, focus, advance=True)
                     pairs, ids, quote_candidates = [], set(), []
-                    for pair, _, state, _ in recent:
+                    for pair, _, state, _, _ in recent:
                         if set(pair) <= selected_ids and len(ids.union(pair)) <= 64:
                             pairs.append(pair)
                             ids.update(pair)
@@ -1690,13 +1723,17 @@ class ScannerRuntime:
                 ranks = {pair: rank for rank, pair in enumerate(focus, 1)}
                 coverage["quote_priority"] = [[list(map(str, leg)) for leg in pair] for pair in focus]
                 coverage["routes"] = [dict(pair=[list(map(str, i)) for i in pair], status=state,
+                    depth_mode=mode,
                     quote_priority_rank=ranks.get(pair),
                     quote_priority_reason=reasons.get(pair, "positive_quote_edge" if pair in ranks else
                                                       "outside_priority_budget" if pair in signals else "quote_missing"),
                     book_times_ns=list(map(str, books)) if books is not None else None,
                     sampled_at_ns=str(sampled) if sampled is not None else None,
                     sample_age_ms=(now-sampled)//1_000_000 if sampled is not None else None)
-                    for pair, sampled, state, books in recent]
+                    for pair, sampled, state, books, mode in recent]
+                coverage["depth_streams"] = [dict(venue=str(venue), endpoint=endpoint,
+                    limit=stream.limit, targets=len(stream.targets))
+                    for (venue, endpoint), stream in sorted(self.depth_streams.items())]
             scales = {int(a["identity"]): a["atomic_scale"] for a in self.source.assets}
             bases = {identity: row.get("asset_basis") for identity, row in self.evidence.items()}
             active = {i for i, worker in self.workers.items() if worker is not None} | self.pending.keys() | self.stream_markets.keys()
