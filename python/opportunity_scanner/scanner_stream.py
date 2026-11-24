@@ -128,28 +128,38 @@ class DepthStream:
         while self.targets and not self.runtime.closing.is_set():
             targets = self.targets
             for symbol, market in tuple(active.items()):
-                if market.preparing is not None:
-                    if targets.get(symbol) is not market:
-                        del active[symbol]
-                        self._retire(market, "unsubscribed")
-                    elif market.preparing.done():
-                        future, market.preparing = market.preparing, None
-                        try:
-                            market.worker = future.result()
-                        except Exception as error:
-                            self.runtime._stream_result(market, error=error)
-                            market.retry_at = time.monotonic() + 1
+                wanted = targets.get(symbol) is market
+                if market.preparing is not None and market.preparing.done() and wanted:
+                    future, market.preparing = market.preparing, None
+                    try:
+                        prepared = future.result()
+                    except Exception as error:
+                        self.runtime._stream_result(market, error=error)
+                        market.retry_at = time.monotonic() + 1
+                        if not market.acknowledged:
                             del active[symbol]
                             continue
-                        self._send(socket, "subscribe", symbol)
-                        market.sent_at = last_message = time.monotonic()
-                    continue
+                    else:
+                        if market.acknowledged:
+                            self._retire(market, "capture_rotated")
+                            market.worker = prepared
+                            self._ingest(market, "subscribe", '{"event":"continued_subscription"}')
+                        else:
+                            market.worker = prepared
+                            self._send(socket, "subscribe", symbol)
+                            market.sent_at = last_message = time.monotonic()
+                        continue
                 if not market.acknowledged:
+                    if not wanted and market.preparing is not None:
+                        del active[symbol]
+                        self._retire(market, "unsubscribed")
                     continue
-                if (targets.get(symbol) is market and market.worker is not None
-                        and not self.runtime._needs_rotation(market.worker)
-                        and self.runtime.clock() < market.worker[2]["next_metadata_ns"]):
-                    continue
+                if wanted and market.worker is not None and time.monotonic() >= market.retry_at:
+                    remaining = market.worker[2]["next_metadata_ns"] - self.runtime.clock()
+                    if remaining > 0 and not self.runtime._needs_rotation(market.worker):
+                        if remaining < 5_000_000_000 and market.preparing is None:
+                            market.preparing = self.runtime.executor.submit(self._prepare, market)
+                        continue
                 self._send(socket, "unsubscribe", symbol)
                 del active[symbol]
                 self._retire(market, "unsubscribed")
@@ -175,7 +185,7 @@ class DepthStream:
             market = active.get(symbol)
             if market is None:
                 continue
-            if operation == "subscribe" and not market.acknowledged:
+            if operation == "subscribe" and not market.acknowledged and market.worker is not None:
                 market.acknowledged = True
                 if self.targets.get(symbol) is market:
                     self._ingest(market, operation, payload)
