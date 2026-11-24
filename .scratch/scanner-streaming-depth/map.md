@@ -48,7 +48,7 @@ Status: closed
 
 [06 对照测量三档持续覆盖](issues/06-measure-sustained-coverage.md) 已完成。16、64、256 盘口离线对照共记录 720 个采样点。64 和 256 盘口的覆盖增量集中于重点集合，16 盘口的轮询组在该窗口覆盖更高。公共行情旁路证据适用于 BTC、ETH 两条实测路线。
 
-[07 实测快照订阅预算](issues/07-live-snapshot-budget.md) 已记录结论。每来源 2 个市场的 10 分钟配对筛选为 0/1,200，按规则停止升档。订阅预算待定，恢复窗口未取得合格双腿基线。
+[07 实测快照订阅预算](issues/07-live-snapshot-budget.md) 已按用户确认的实测结论完成。OKX 按品种并行处理后，4 档正式复测为 1,186/1,200（98.83%），距 99% 门槛差 2 点。重点名单切换和 Hyperliquid 单侧断连均取得撤回和恢复证据。订阅预算待定。
 
 [08 验证增量盘口并选择频道](issues/08-incremental-feed-selection.md) 已完成。OKX 增量恢复通过离线验收，BTC、ETH 旁路未显示切换收益，保留 `books5`。Hyperliquid 公共帧确认了 `l2` 的初始快照和压缩增量，连续性证据不足，保留快速 `l2Book`。
 
