@@ -90,6 +90,15 @@ fn validateMetadata(cfg: Configuration, allocator: std.mem.Allocator, payload: [
         (cfg.minimum_size != null and !std.mem.eql(u8, item.minimum_size, cfg.minimum_size.?))) return error.InstrumentRulesMismatch;
 }
 
+fn isOkxIncrementalSubscription(allocator: std.mem.Allocator, payload: []const u8, symbol: []const u8) bool {
+    const Ack = struct { event: []const u8, arg: struct { channel: []const u8, instId: []const u8 } };
+    const ack = std.json.parseFromSlice(Ack, allocator, payload, .{ .ignore_unknown_fields = true }) catch return false;
+    defer ack.deinit();
+    return std.mem.eql(u8, ack.value.event, "subscribe") and
+        std.mem.eql(u8, ack.value.arg.channel, "books") and
+        std.mem.eql(u8, ack.value.arg.instId, symbol);
+}
+
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
     defer args.deinit();
@@ -243,6 +252,14 @@ pub fn main(init: std.process.Init) !void {
                 ofeed.beginSubscription(okx_instrument, t, r.payload) catch |err| {
                     failure = @errorName(err);
                 };
+                if (failure == null and r.operation == .subscribe and
+                    isOkxIncrementalSubscription(init.gpa, r.payload, cfg.okx_binding.?.symbol))
+                {
+                    state.beginBookSubscription(cfg.instrument) catch |err| {
+                        failure = @errorName(err);
+                    };
+                    book_time = 0;
+                }
             } else {
                 ofeed.ingest(init.gpa, t, r.payload) catch |err| {
                     failure = @errorName(err);

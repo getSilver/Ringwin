@@ -240,6 +240,7 @@ const BookState = struct {
     health: MarketDataHealth = .awaiting_snapshot,
     last_sequence: ?i64 = null,
     last_content_hash: ?[Sha256.digest_length]u8 = null,
+    incremental: bool = false,
 };
 
 const FeedMemory = struct {
@@ -560,6 +561,7 @@ pub const Decoder = struct {
         const state = self.bookState(instrument);
 
         if (std.mem.eql(u8, action, "snapshot")) {
+            if (sequence < 0 or previous != -1) return error.InvalidField;
             if (state.last_sequence == sequence) {
                 if (state.last_content_hash) |last_hash| {
                     if (std.mem.eql(u8, &last_hash, &content_hash)) return;
@@ -571,6 +573,7 @@ pub const Decoder = struct {
             state.health = .healthy;
             state.last_sequence = sequence;
             state.last_content_hash = content_hash;
+            state.incremental = !compact_snapshot;
             try batch.append(makeEvent(times, source_ms, raw_evidence, identity, .{
                 .l2_book_snapshot = .{
                     .instrument = instrument,
@@ -606,6 +609,8 @@ pub const Decoder = struct {
         }
         if (state.health != .healthy or state.last_sequence == null) return;
         const last = state.last_sequence.?;
+        if (!state.incremental)
+            return self.recordGap(instrument, .source_sequence_gap, previous, sequence, times, source_ms, raw_evidence, batch);
         if (previous == last and sequence == last and bids.len == 0 and asks.len == 0)
             return;
         if (sequence == last) {

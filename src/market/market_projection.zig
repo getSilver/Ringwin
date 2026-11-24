@@ -165,6 +165,14 @@ pub const Projection = struct {
         entry.failure = .invalid_depth;
     }
 
+    pub fn beginBookSubscription(self: *Projection, instrument: canonical.InstrumentIdentity) !void {
+        const entry = self.getPtr(instrument) orelse return error.MissingInstrumentDefinition;
+        entry.last_book = null;
+        entry.last_delta = null;
+        entry.health = .awaiting_snapshot;
+        entry.failure = null;
+    }
+
     pub fn aggregateHealth(self: *const Projection) canonical.MarketDataHealth {
         if (self.count == 0) return .awaiting_snapshot;
         var result: canonical.MarketDataHealth = .healthy;

@@ -134,8 +134,8 @@ def offline(exe, source, root):
                  [True, False, False, False, True, True]),
         "reorder": ([snap, first, second, first, ack_json, fresh, continuation],
                     [True, True, True, False, False, True, True]),
-        "disconnect": ([snap, first, disconnect, second, ack_json, fresh, continuation],
-                       [True, True, False, False, False, True, True]),
+        "disconnect": ([snap, disconnect, first, ack_json, snap, first],
+                       [True, False, False, False, True, True]),
     }
 
     report = {}
@@ -212,9 +212,11 @@ def capture(topic, start, cut, end, path):
 
         time.sleep(max(0, (start-time.monotonic_ns())/NS))
         for epoch, deadline in enumerate((cut, end), 1):
+            connected = False
             try:
                 with connect(OKX_WS if topic.startswith("books") else HL_WS, open_timeout=6,
                              close_timeout=1, max_size=MAX_FRAME, compression=None) as socket:
+                    connected = True
                     for subscription in subscriptions(topic):
                         payload = json.dumps(subscription)
                         record("send", payload, epoch)
@@ -225,10 +227,14 @@ def capture(topic, start, cut, end, path):
                         except TimeoutError:
                             break
             except (OSError, WebSocketException) as error:
+                connected = False
                 record("error", str(error), epoch)
             if epoch == 1:
                 time.sleep(max(0, (deadline-time.monotonic_ns())/NS))
-                record("disconnect", json.dumps(dict(event="disconnected", cause="controlled_client_close")), epoch)
+                if connected:
+                    record("disconnect", json.dumps(dict(event="disconnected", cause="controlled_client_close")), epoch)
+                else:
+                    record("cut", json.dumps(dict(event="scheduled_cut")), epoch)
 
 
 
@@ -287,6 +293,7 @@ def review_window(exe, source, directory, output):
     output.mkdir()
     series = {}
     stats = {}
+    cuts = {}
     for topic in TOPICS:
         rows = [json.loads(line) for line in (directory / (topic+".jsonl")).read_text().splitlines()]
         sizes = [len(row["payload"].encode()) for row in rows
@@ -296,6 +303,11 @@ def review_window(exe, source, directory, output):
         if topic == "l2":
             stats[topic]["protocol"] = hl_protocol(rows)
             continue
+        marker = next(r for r in rows if r["kind"] in ("cut", "disconnect") and r["epoch"] == 1)
+        closed = marker["kind"] == "disconnect" and any(
+            r["kind"] == "send" and r["epoch"] == 1 for r in rows
+        )
+        cuts[topic] = (marker["monotonic_ns"], closed)
         stats[topic].update(worker_cpu_s=0, raw_ingress_bytes=0, markets={})
         for coin in COINS:
             okx = topic.startswith("books")
@@ -304,27 +316,30 @@ def review_window(exe, source, directory, output):
                                           lambda m, _: m["operation"] == "metadata")
             configuration = json.loads(raw["metadata"])["configuration"]
             mapped = list(live_stream(topic, rows, coin, start, end))
-            inputs = [event("metadata", raw["payload"], message["monotonic_ns"], message["utc_ns"], 0)]
+            metadata_at = min(message["monotonic_ns"], start - 1)
+            inputs = [event("metadata", raw["payload"], metadata_at, message["utc_ns"], 0)]
             inputs.extend(e for e, _ in mapped)
             results, cpu = native(exe, output / (topic+"-"+coin), configuration, inputs)
             observations = [observation(configuration, r) for r in results]
             published = None
+            last_wire = None
+            healthy_frames = 0
             points = []
             for e, result, ob, source_ms in zip(inputs, results, observations, [None]+[ms for _, ms in mapped]):
                 depth = book(result)
                 if not depth:
                     published = None
-                elif source_ms is not None and depth["visible_at_ns"] == e["monotonic_ns"]:
+                elif source_ms is not None and result["depth"] != last_wire:
                     published = (source_ms, depth, result["raw_sequence"])
+                    healthy_frames += 1
+                last_wire = result["depth"]
                 points.append((ob, published, e))
             series[topic, coin] = ([e["monotonic_ns"] for e in inputs], points)
             stat = stats[topic]
             stat["worker_cpu_s"] += cpu
             stat["raw_ingress_bytes"] += results[-1]["capture_bytes"]
-            stat["markets"][coin] = dict(healthy_book_frames=sum(
-                e["operation"] == "book" and b is not None and e["monotonic_ns"] == b[1]["visible_at_ns"]
-                for _, b, e in points
-            ), failures=Counter(r["failure"] for r in results if r["failure"]))
+            stat["markets"][coin] = dict(healthy_book_frames=healthy_frames,
+                                         failures=Counter(r["failure"] for r in results if r["failure"]))
             write_json(output / f"{topic}-{coin}.json", dict(configuration=configuration,
                        requests=inputs, results=results))
 
@@ -350,7 +365,7 @@ def review_window(exe, source, directory, output):
                                             for side in ("bids", "asks")) else "different") if matched else "unmatched"
             comparison.append(row)
 
-    summary = dict(channels=stats, windows={})
+    summary = dict(worker_sha256=sha256(exe.read_bytes()).hexdigest(), channels=stats, windows={})
     for phase in ("steady", "recovery"):
         selected = [r for r in comparison if r["window"] == phase]
         summary["windows"][phase] = dict(planned_route_points=len(selected),
@@ -358,21 +373,22 @@ def review_window(exe, source, directory, output):
             matching=Counter(r["match"] for r in selected))
     for topic in ("books5", "books"):
         for coin in COINS:
-            times, points = series[topic, coin]
-            disconnect_at = next((t for t, (_, _, e) in zip(times, points)
-                                  if t >= cut and e["operation"] == "disconnected"), None)
-            recovery_ms = None
-            if disconnect_at is not None:
-                perp_times, _ = series["l2Book", coin]
-                eligible_before = route(point(topic, coin, disconnect_at-1)[0],
-                                        point("l2Book", coin, disconnect_at-1)[0], disconnect_at-1, 1)["eligible"]
-                for at in sorted(set(times + perp_times)):
-                    if disconnect_at <= at < end and route(point(topic, coin, at)[0],
-                                                           point("l2Book", coin, at)[0], at, 1)["eligible"]:
-                        recovery_ms = (at-disconnect_at)/1_000_000
-                        break
-                stats[topic]["markets"][coin]["eligible_before_disconnect"] = eligible_before
-                stats[topic]["markets"][coin]["recovery_ms"] = recovery_ms
+            times, _ = series[topic, coin]
+            marker_at, closed = cuts[topic]
+            first_eligible_ms = None
+            perp_times, _ = series["l2Book", coin]
+            eligible_before = route(point(topic, coin, marker_at-1)[0],
+                                    point("l2Book", coin, marker_at-1)[0], marker_at-1, 1)["eligible"]
+            for at in sorted(set(times + perp_times)):
+                if marker_at <= at < end and route(point(topic, coin, at)[0],
+                                                   point("l2Book", coin, at)[0], at, 1)["eligible"]:
+                    first_eligible_ms = (at-marker_at)/1_000_000
+                    break
+            stats[topic]["markets"][coin].update(
+                controlled_disconnect=closed, eligible_before_cut=eligible_before,
+                first_eligible_after_cut_ms=first_eligible_ms,
+                recovery_ms=first_eligible_ms if closed and eligible_before else None,
+            )
     write_json(output / "points.json", comparison)
     write_json(output / "summary.json", summary)
 
