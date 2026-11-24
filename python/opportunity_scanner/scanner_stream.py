@@ -160,6 +160,8 @@ class DepthStream:
                         if remaining < 5_000_000_000 and market.preparing is None:
                             market.preparing = self.runtime.executor.submit(self._prepare, market)
                         continue
+                if wanted and market.worker is not None:
+                    self.runtime._stream_result(market, error=ValueError("depth subscription interrupted"))
                 self._send(socket, "unsubscribe", symbol)
                 del active[symbol]
                 self._retire(market, "unsubscribed")
