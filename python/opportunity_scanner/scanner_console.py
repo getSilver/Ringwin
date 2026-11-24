@@ -469,7 +469,8 @@ class ScannerConsole:
             return self.view()
 
     def publish(self, session, cursor, observations, plans=(), *, at_ns, evidence=None,
-                plan_failures=None, input_versions=None, fx_rate=None, pairs=None, fresh_ids=None, quote_candidates=()):
+                plan_failures=None, input_versions=None, fx_rate=None, pairs=None, fresh_ids=None, quote_candidates=(),
+                return_view=True):
         """Node-only full canonical input; no HTTP route accepts observations/plans."""
         with self.lock:
             if self.desired != "running" or session != self.session:
@@ -481,7 +482,11 @@ class ScannerConsole:
             if cursor == self.cursor:
                 if self.last_publication != digest:
                     raise ValueError("scanner input identity conflict")
-                return self.view()
+                if return_view:
+                    return self.view()
+                self._refresh_display(self.clock())
+                self._health()
+                return None
             if cursor < self.cursor or at_ns < self.last_input_ns or at_ns > self.clock():
                 raise ValueError("scanner input order/time")
             if any(x.identity not in self.source.registered or
@@ -540,8 +545,11 @@ class ScannerConsole:
                 self.committed = self.sequence
             except (OSError, ValueError) as error:
                 self._gap(str(error))
+            if return_view:
+                self._health()
+                return self.view()
+            self._refresh_display(self.clock())
             self._health()
-            return self.view()
 
     def _health(self):
         if self.desired != "running":
@@ -783,21 +791,24 @@ class ScannerConsole:
         return dict(schema="scanner_console_v1", session=self.session, config_version=self.config["version"],
                     sequence=str(self.sequence), snapshot=json.loads(encoded(self.snapshot)), sources=self.sources())
 
+    def _refresh_display(self, now):
+        if int(self.snapshot["at_ns"]) <= now:
+            refreshed = json.loads(scanner.display_json(self.snapshot, at_ns=now))
+            if refreshed["candidates"] != self.snapshot["candidates"] and self.session:
+                self.snapshot = refreshed
+                self.sequence += 1
+                try:
+                    envelope = self._envelope()
+                    envelope["evidence"] = list(self.last_evidence)
+                    self.history.batch(envelope, wall_ms=self.wall_clock(), threshold=self.config["statistics"], evidence=self.last_evidence)
+                    self.committed = self.sequence
+                except (OSError, ValueError) as error:
+                    self._gap(str(error))
+
     def view(self):
         with self.lock:
             now = self.clock()
-            if int(self.snapshot["at_ns"]) <= now:
-                refreshed = json.loads(scanner.display_json(self.snapshot, at_ns=now))
-                if refreshed["candidates"] != self.snapshot["candidates"] and self.session:
-                    self.snapshot = refreshed
-                    self.sequence += 1
-                    try:
-                        envelope = self._envelope()
-                        envelope["evidence"] = list(self.last_evidence)
-                        self.history.batch(envelope, wall_ms=self.wall_clock(), threshold=self.config["statistics"], evidence=self.last_evidence)
-                        self.committed = self.sequence
-                    except (OSError, ValueError) as error:
-                        self._gap(str(error))
+            self._refresh_display(now)
             self._health()
             catalogue = [dict(venue=str(x.venue), account=str(x.account), instrument=str(x.rules.instrument),
                 product=x.kind, environment=x.environment, base_asset=str(x.rules.exposure_asset),
