@@ -258,9 +258,9 @@ def count_coverage(covered, total):
     return dict(covered=covered, total=total, fraction=covered / total if total else None)
 
 
-def sustained_sample(runtime, started_ns, scheduled_ms):
+def sustained_sample(runtime, started_ns, scheduled_ms, *, now=None):
     with runtime.console.lock, runtime.source.lock, runtime.lock:
-        now = runtime.clock()
+        now = runtime.clock() if now is None else now
         selected = runtime.console._selected(include_unavailable=True)
         runtime._refresh_coverage_scope(selected, now)
         signals, _, focus = runtime._quote_priorities(now)
