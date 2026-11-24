@@ -80,3 +80,32 @@ python python/verify_scanner_snapshot_budget.py .scratch/build/scanner-budget-07
 Expand-Archive .scratch/scanner-streaming-depth/07-live-snapshot-budget.zip .scratch/build/scanner-budget-07/offline
 python python/verify_scanner_snapshot_budget.py .scratch/build/scanner-budget-07/offline
 ```
+
+## 同机对照与恢复触发复测
+
+复测仍用同一 worker 和 BTC、ETH 每来源 2 个订阅。稳态计时与恢复分开。采集器先确认 BTC、ETH 两条路线均满足现有健康、5 秒有效期和 1 秒配对规则，以及 Hyperliquid 会话在线且两市场已经确认，再开恢复窗。单侧断连额外要求两条路线的 Hyperliquid 腿来自流式盘口，并将请求绑定到当时的连接 ID。等待超时会留下「未启动」记录。触发后，名单移除、退订、深度资格撤回、重订阅、首帧和首个合格双腿分别记录。
+
+第一轮对照为 5 秒预热加 45 秒稳态。扫描器同步运行期间，两路旁路各自只读公共 WebSocket，使用与扫描器相同的订阅消息。帧计数按市场和 Venue 时间戳去重，帧延迟比较使用同一市场、同一 Venue 时间戳的盘口。
+
+| 市场 | 旁路盘口数 | 扫描器读到的盘口数 | 匹配帧在扫描器侧晚到的中位数 / P95 |
+| --- | ---: | ---: | --- |
+| OKX BTC-USDT | 314 | 0 | 无匹配帧 |
+| OKX ETH-USDT | 312 | 0 | 无匹配帧 |
+| Hyperliquid BTC | 89 | 63 | 672 / 1,641 ms |
+| Hyperliquid ETH | 89 | 69 | 844 / 2,140 ms |
+
+旁路四个市场全部收到确认，观测期间两条旁路均未断开。OKX 旁路市场最大帧间隔约 1.16 秒。扫描器只读到 OKX BTC-USDT 的确认，之后在同一读循环同步进行元数据校验。三次校验耗时为 5.44、7.66、11.33 秒，均超过读循环等待后续订阅确认的 5 秒阈值。对应的原生 worker 元数据处理最长 156 ms。采样取锁 P95 为 657 ms，最大 859 ms。首轮 45 秒稳态为 0/90，26 点跨拍。两轮 25 秒恢复前置等待均超时，操作未触发。此轮仍无法验证真实撤回与恢复。
+
+旁路和扫描器使用独立连接。同一时段旁路持续收到盘口，且扫描器记录到明确的同步等待和采样锁等待，因此这次覆盖失败存在可观察的应用侧延迟。随后有一次复跑在公共 REST 发现阶段遇到 TLS 握手超时，证明连接异常也实际出现过。现有对照无法进一步把 TLS 超时归因到本机、网络链路或 Venue。
+
+第二轮为 5 秒预热加 30 秒稳态。60 个计划点全数按时采到，双腿覆盖仍为 0/60。OKX 旁路 BTC、ETH 分别读到 208、225 个盘口，扫描器分别读到 15、17 个。26 个匹配的 OKX 盘口在扫描器侧晚到的中位数为 2.093 秒。原帧显示 OKX 公共目录请求发生 TLS 握手超时，紧接着 BTC、ETH 的独立 worker 元数据请求均因共享来源退避而失败。BTC 的元数据获取调用耗时 2.625 秒，到达 HTTP 请求入口后即被退避。两轮旁路均未中断。第二轮两项 15 秒恢复前置等待也超时，仍未触发切换或单侧断连。
+
+[后续复测归档](../07-live-snapshot-followup.zip)留存旁路原帧、扫描器原帧、逐点时刻、worker 阶段耗时和离线结果。定向复核也确认原 10 分钟归档的离线汇总保持一致。
+
+```powershell
+$env:PYTHONPATH='.scratch/build/scanner-shadow-deps'
+python python/verify_scanner_snapshot_budget.py .scratch/build/scanner-budget-07/repeat-comparison --worker .scratch/build/scanner-shadow-worker.exe --tier 2 --warmup 5 --seconds 45 --recovery-wait 25 --compare
+Expand-Archive .scratch/scanner-streaming-depth/07-live-snapshot-followup.zip .scratch/build/scanner-budget-07/followup-offline
+python python/verify_scanner_snapshot_budget.py .scratch/build/scanner-budget-07/followup-offline/45s
+python python/verify_scanner_snapshot_budget.py .scratch/build/scanner-budget-07/followup-offline/30s
+```
