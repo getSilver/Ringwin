@@ -109,3 +109,13 @@ Expand-Archive .scratch/scanner-streaming-depth/07-live-snapshot-followup.zip .s
 python python/verify_scanner_snapshot_budget.py .scratch/build/scanner-budget-07/followup-offline/45s
 python python/verify_scanner_snapshot_budget.py .scratch/build/scanner-budget-07/followup-offline/30s
 ```
+
+### 读循环修复后的 2 档复测
+
+生产源码 `952b79ce` 将 worker 启动和元数据校验移出读循环。流式订阅发送前已备好捕获 worker。Hyperliquid 返回 `AwaitingFreshSnapshot` 时保留订阅并继续等待合格帧。
+
+同机同网 30 秒预热、600 秒稳态的 [复测归档](../07-live-snapshot-reader-fix.zip) 留有双方原帧、计时、逐点数据、Native RawIngress 与配置。扫描器读到了 OKX BTC、ETH 两个确认及盘口。预热和稳态合计，按市场与来源时间去重，OKX 两个市场分别读到 15、19 帧，旁路分别为 4,736、4,811 帧。Hyperliquid 分别读到 108、107 帧，旁路均为 1,161 帧。稳态没有应用侧确认超时。
+
+稳态通过 0/1,200 点，漏采 10 点。按时点的报价样本中有 9,076/9,520 个记录为市场不可用。公共 HTTP 日志记录 5 次 TLS 握手超时及 2 次共享退避，其中一次退避命中 OKX SWAP 目录刷新。原生盘口处理还记录了 8 次 StaleSourceTime。两次独立的恢复基线等待各 30 秒，均未达到触发条件。运行预算继续待定，按停止规则未升档。
+
+复核时将归档解压到新目录，执行 `python python/verify_scanner_snapshot_budget.py <解压目录>`。原始实测命令在本页的 2 档采集命令上增加 `--compare`。
