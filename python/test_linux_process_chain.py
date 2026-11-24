@@ -1,4 +1,8 @@
-"""Linux role control acceptance against the compiled native executable."""
+"""Linux role control acceptance against the compiled engine and Writer fixture.
+
+Build production_engine_fixture.zig with tools/zig-entry.py beside the engine as
+ringwin-production-engine-fixture, or set RINGWIN_LINUX_ENGINE_FIXTURE.
+"""
 import os
 from pathlib import Path
 import socket
@@ -31,11 +35,20 @@ class LinuxProcessChainTests(unittest.TestCase):
         self.addCleanup(self.stop_child, child)
         return child
 
-    def start(self, *startup):
+    def start(self, *startup, ready=b"R"):
         self.child = self.spawn(*(startup or ("--generation", "1")))
         self.peer = self.connect(self.child, self.endpoint)
         self.assertEqual(self.peer.recv(1), b"H")
-        self.assertEqual(self.peer.recv(1), b"R")
+        self.assertEqual(self.peer.recv(1), ready)
+
+    def provision_engine(self):
+        fixture = Path(os.environ.get("RINGWIN_LINUX_ENGINE_FIXTURE",
+            str(self.engine.with_name("ringwin-production-engine-fixture")))).resolve()
+        self.assertTrue(fixture.is_file(), "build the Linux production_engine_fixture beside ringwin")
+        result = subprocess.run([str(fixture), str(self.state)], cwd=ROOT,
+                                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return "--state-dir", str(self.state)
 
     def connect(self, child, endpoint):
         peer = socket.socket(socket.AF_UNIX)
@@ -96,14 +109,14 @@ class LinuxProcessChainTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0,
                          "managed controller requires root")
     def test_managed_generation_serializes_restarts_and_blocks_unsigned_enable(self):
-        startup = ("--state-dir", str(self.state))
+        startup = self.provision_engine()
         generation = self.state / "generation"
-        self.start(*startup)
+        self.start(*startup, ready=b"V")
         self.assertEqual(int.from_bytes(generation.read_bytes(), "little"), 1)
         self.assertNotEqual(self.spawn(*startup).wait(timeout=5), 0)
         self.command(b"A", b"X")
         self.assertNotEqual(self.child.wait(timeout=5), 0)
-        self.start(*startup)
+        self.start(*startup, ready=b"V")
         self.assertEqual(int.from_bytes(generation.read_bytes(), "little"), 2)
         self.command(b"D", b"G")
         self.command(b"S", b"T")
@@ -115,12 +128,12 @@ class LinuxProcessChainTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0,
                          "managed controller requires root")
     def test_managed_generation_advances_after_controller_loses_the_role(self):
-        startup = ("--state-dir", str(self.state))
+        startup = self.provision_engine()
         generation = self.state / "generation"
-        self.start(*startup)
+        self.start(*startup, ready=b"V")
         self.child.kill()
         self.assertLess(self.child.wait(timeout=5), 0)
-        self.start(*startup)
+        self.start(*startup, ready=b"V")
         self.assertEqual(int.from_bytes(generation.read_bytes(), "little"), 2)
         self.command(b"D", b"G")
         self.command(b"S", b"T")
@@ -129,7 +142,7 @@ class LinuxProcessChainTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux") and os.geteuid() == 0,
                          "requires a distinct non-root peer")
     def test_managed_role_rejects_nonroot_peer_even_when_socket_is_accessible(self):
-        child = self.spawn("--state-dir", str(self.state))
+        child = self.spawn(*self.provision_engine())
         deadline = time.monotonic() + 5
         while not Path(self.endpoint).exists():
             if child.poll() is not None or time.monotonic() >= deadline:
