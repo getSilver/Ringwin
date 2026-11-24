@@ -30,7 +30,15 @@ class ConsoleTests(unittest.TestCase):
         from verify_scanner_console import canonical_fixture, PASSPHRASE, ROOT
         from strategy_host import encode_depth_snapshot
         binary = "ringwin-strategy-authority-probe" + (".exe" if os.name == "nt" else "")
-        probe = os.environ.get("RINGWIN_SCANNER_APPROVAL_PROBE", str(ROOT / "zig-out" / "bin" / binary))
+        probe = os.environ.get("RINGWIN_SCANNER_APPROVAL_PROBE")
+        if not probe:
+            build = tempfile.TemporaryDirectory(prefix="ringwin-scanner-approval-")
+            self.addCleanup(build.cleanup)
+            result = subprocess.run(["zig", "build", "strategy-authority-probe", "-Doptimize=Debug",
+                                     "--prefix", build.name, "--summary", "all"],
+                                    cwd=ROOT, capture_output=True, text=True, timeout=600)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            probe = str(Path(build.name) / "bin" / binary)
         web, writer = socket.socketpair()
         with tempfile.TemporaryDirectory() as directory, web, writer, child(
                 [probe, "-", "deployed-scanner"], stdin=subprocess.PIPE, stdout=subprocess.PIPE) as core:

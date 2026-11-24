@@ -102,13 +102,14 @@ class BindingTests(unittest.TestCase):
                 with patch.object(control_plane_node, "ThreadingHTTPServer"):
                     control_plane_node.main()
                 app.call_args.args[1].close()
-            asset_provider = app.call_args.kwargs["asset_provider"]
+            projection = app.call_args.kwargs["projection_provider"]
+            self.assertIsInstance(projection, control_plane_web.ProjectionProvider)
             def probe(command, **_):
                 self.assertEqual(command[:2], [str(root / "projection"), "assets"])
                 self.assertEqual(Path(command[2]).read_text(), b"journal".hex())
                 return SimpleNamespace(returncode=0, stdout='{"schema":1,"bindings":[]}')
             with patch("subprocess.run", side_effect=probe) as run:
-                self.assertEqual(asset_provider(), dict(schema=1, bindings=[]))
+                self.assertEqual(projection.asset_bindings(), dict(schema=1, bindings=[]))
                 run.assert_called_once()
 
 
