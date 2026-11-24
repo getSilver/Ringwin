@@ -21,9 +21,49 @@ const Rules = struct {
     contract_value: ?okx.Decimal,
     state: okx.InstrumentState,
 };
+const BookSide = struct {
+    levels: [okx.max_book_levels]canonical.DepthLevel = undefined,
+    len: usize = 0,
+
+    fn slice(self: *const BookSide) []const canonical.DepthLevel {
+        return self.levels[0..self.len];
+    }
+
+    fn append(self: *BookSide, level: canonical.DepthLevel) void {
+        self.levels[self.len] = level;
+        self.len += 1;
+    }
+};
 const BookState = struct {
     ready: bool = false,
-    depth: ?canonical.BookDepth = null,
+    bids: BookSide = .{},
+    asks: BookSide = .{},
+
+    fn projection(self: *const BookState, rules: Rules, sequence: u64, visible_at_ns: u64) !canonical.L2BookSnapshot {
+        if (self.bids.len == 0 or self.asks.len == 0) return error.IncompleteBookSnapshot;
+        var depth: canonical.BookDepth = .{
+            .visible_at_ns = visible_at_ns,
+            .bid_count = @intCast(@min(self.bids.len, canonical.max_depth_levels)),
+            .ask_count = @intCast(@min(self.asks.len, canonical.max_depth_levels)),
+            .bids_truncated = self.bids.len > canonical.max_depth_levels,
+            .asks_truncated = self.asks.len > canonical.max_depth_levels,
+        };
+        @memcpy(depth.bids[0..depth.bid_count], self.bids.slice()[0..depth.bid_count]);
+        @memcpy(depth.asks[0..depth.ask_count], self.asks.slice()[0..depth.ask_count]);
+        const snapshot: canonical.L2BookSnapshot = .{
+            .instrument = rules.identity,
+            .sequence = sequence,
+            .depth = depth,
+            .best_bid = .{ .instrument = rules.identity, .rules_version = rules.version, .ticks = depth.bids[0].ticks },
+            .best_ask = .{ .instrument = rules.identity, .rules_version = rules.version, .ticks = depth.asks[0].ticks },
+            .best_bid_quantity = .{ .instrument = rules.identity, .rules_version = rules.version, .lots = depth.bids[0].lots.? },
+            .best_ask_quantity = .{ .instrument = rules.identity, .rules_version = rules.version, .lots = depth.asks[0].lots.? },
+            .next_ask = if (depth.ask_count > 1) .{ .instrument = rules.identity, .rules_version = rules.version, .ticks = depth.asks[1].ticks } else null,
+            .next_ask_quantity = if (depth.ask_count > 1) .{ .instrument = rules.identity, .rules_version = rules.version, .lots = depth.asks[1].lots.? } else null,
+        };
+        try @import("../../market/depth_snapshot.zig").validate(snapshot);
+        return snapshot;
+    }
 };
 
 pub const OkxMarketFeed = struct {
@@ -203,38 +243,15 @@ pub const OkxMarketFeed = struct {
                         .market_data_health_changed = .{ .instrument = self.instrumentIdentity(snapshot.instrument), .health = .gap },
                     });
                 }
-                const bid = try price(snapshot.instrument, rules, snapshot.bids.slice()[0].price);
-                const ask = try price(snapshot.instrument, rules, snapshot.asks.slice()[0].price);
-                const bid_quantity = try quantity(snapshot.instrument, rules, snapshot.bids.slice()[0].quantity);
-                const ask_quantity = try quantity(snapshot.instrument, rules, snapshot.asks.slice()[0].quantity);
-                var depth: canonical.BookDepth = .{
-                    .visible_at_ns = event.envelope.receive_time_utc_ns,
-                    .bid_count = @intCast(@min(snapshot.bids.len, canonical.max_depth_levels)),
-                    .ask_count = @intCast(@min(snapshot.asks.len, canonical.max_depth_levels)),
-                    .bids_truncated = snapshot.bids.len > canonical.max_depth_levels,
-                    .asks_truncated = snapshot.asks.len > canonical.max_depth_levels,
+                const book: BookState = .{
+                    .ready = true,
+                    .bids = try snapshotSide(snapshot.bids.slice(), snapshot.instrument, rules, true),
+                    .asks = try snapshotSide(snapshot.asks.slice(), snapshot.instrument, rules, false),
                 };
-                // Validate every received level, including the discarded tail.
-                for (snapshot.bids.slice(), 0..) |level, i| {
-                    const px = try price(snapshot.instrument, rules, level.price);
-                    const qty = try quantity(snapshot.instrument, rules, level.quantity);
-                    if (px.ticks <= 0 or qty.lots < 0) return error.InvalidDepthLevel;
-                    if (i > 0 and try compareDecimal(snapshot.bids.slice()[i - 1].price, level.price) != .gt) return error.InvalidDepthLevel;
-                    if (i < depth.bid_count) depth.bids[i] = .{ .ticks = px.ticks, .lots = qty.lots };
-                }
-                for (snapshot.asks.slice(), 0..) |level, i| {
-                    const px = try price(snapshot.instrument, rules, level.price);
-                    const qty = try quantity(snapshot.instrument, rules, level.quantity);
-                    if (px.ticks <= 0 or qty.lots < 0) return error.InvalidDepthLevel;
-                    if (i > 0 and try compareDecimal(snapshot.asks.slice()[i - 1].price, level.price) != .lt) return error.InvalidDepthLevel;
-                    if (i < depth.ask_count) depth.asks[i] = .{ .ticks = px.ticks, .lots = qty.lots };
-                }
                 const sequence = try sourceSequence(snapshot.source_sequence);
-                try @import("../../market/depth_snapshot.zig").validate(.{ .instrument = self.instrumentIdentity(snapshot.instrument), .sequence = sequence, .depth = depth, .best_bid = bid, .best_ask = ask, .best_bid_quantity = bid_quantity, .best_ask_quantity = ask_quantity });
-                self.books[index] = .{ .ready = true, .depth = depth };
-                try self.append(output, event.envelope, self.instrumentIdentity(snapshot.instrument), sequence, null, .{
-                    .l2_book_snapshot = .{ .instrument = self.instrumentIdentity(snapshot.instrument), .sequence = sequence, .depth = depth, .best_bid = bid, .best_ask = ask, .best_bid_quantity = bid_quantity, .best_ask_quantity = ask_quantity, .next_ask = if (depth.ask_count > 1) .{ .instrument = bid.instrument, .rules_version = rules.version, .ticks = depth.asks[1].ticks } else null, .next_ask_quantity = if (depth.ask_count > 1) .{ .instrument = bid.instrument, .rules_version = rules.version, .lots = depth.asks[1].lots.? } else null },
-                });
+                const projected = try book.projection(rules, sequence, event.envelope.receive_time_utc_ns);
+                self.books[index] = book;
+                try self.append(output, event.envelope, rules.identity, sequence, null, .{ .l2_book_snapshot = projected });
             },
             .l2_book_delta => |delta| try self.translateDelta(output, event.envelope, delta),
             .reference_price => |reference| {
@@ -265,32 +282,34 @@ pub const OkxMarketFeed = struct {
     fn translateDelta(self: *OkxMarketFeed, output: *canonical.AdapterOutputBatch, envelope: okx.EventEnvelope, delta: okx.L2BookDelta) !void {
         const index = @intFromEnum(delta.instrument);
         const rules = self.rules[index] orelse return error.MissingInstrumentRules;
-        var book = &self.books[index];
+        const book = &self.books[index];
         const sequence = try sourceSequence(delta.source_sequence);
         const previous = try sourceSequence(delta.previous_source_sequence);
-        if (!book.ready or book.depth == null) {
-            book.ready = false;
+        if (!book.ready) {
             return self.append(output, envelope, self.instrumentIdentity(delta.instrument), sequence, previous, .{
                 .market_data_health_changed = .{ .instrument = self.instrumentIdentity(delta.instrument), .health = .gap },
             });
         }
-        var depth = book.depth.?;
-        if (depth.bids_truncated or depth.asks_truncated) return error.TruncatedBookRequiresSnapshot;
-        try updateSide(&depth.bids, &depth.bid_count, delta.bids.slice(), delta.instrument, rules, true);
-        try updateSide(&depth.asks, &depth.ask_count, delta.asks.slice(), delta.instrument, rules, false);
-        if (depth.bid_count == 0 or depth.ask_count == 0) return error.IncompleteBookSnapshot;
-        depth.visible_at_ns = envelope.receive_time_utc_ns;
-        const instrument = self.instrumentIdentity(delta.instrument);
-        const bid: canonical.InstrumentPrice = .{ .instrument = instrument, .rules_version = rules.version, .ticks = depth.bids[0].ticks };
-        const ask: canonical.InstrumentPrice = .{ .instrument = instrument, .rules_version = rules.version, .ticks = depth.asks[0].ticks };
-        const bid_quantity: canonical.InstrumentQuantity = .{ .instrument = instrument, .rules_version = rules.version, .lots = depth.bids[0].lots.? };
-        const ask_quantity: canonical.InstrumentQuantity = .{ .instrument = instrument, .rules_version = rules.version, .lots = depth.asks[0].lots.? };
-        const next_ask: ?canonical.InstrumentPrice = if (depth.ask_count > 1) .{ .instrument = instrument, .rules_version = rules.version, .ticks = depth.asks[1].ticks } else null;
-        const next_quantity: ?canonical.InstrumentQuantity = if (depth.ask_count > 1) .{ .instrument = instrument, .rules_version = rules.version, .lots = depth.asks[1].lots.? } else null;
-        try @import("../../market/depth_snapshot.zig").validate(.{ .instrument = instrument, .sequence = sequence, .depth = depth, .best_bid = bid, .best_ask = ask, .best_bid_quantity = bid_quantity, .best_ask_quantity = ask_quantity, .next_ask = next_ask, .next_ask_quantity = next_quantity });
-        book.* = .{ .depth = depth, .ready = true };
-        try self.append(output, envelope, instrument, sequence, previous, .{
-            .l2_book_delta = .{ .instrument = instrument, .previous_sequence = previous, .sequence = sequence, .depth = depth, .best_bid = bid, .best_ask = ask, .best_bid_quantity = bid_quantity, .best_ask_quantity = ask_quantity, .next_ask = next_ask, .next_ask_quantity = next_quantity },
+        const candidate: BookState = .{
+            .ready = true,
+            .bids = try updateSide(&book.bids, delta.bids.slice(), delta.instrument, rules, true),
+            .asks = try updateSide(&book.asks, delta.asks.slice(), delta.instrument, rules, false),
+        };
+        const projected = try candidate.projection(rules, sequence, envelope.receive_time_utc_ns);
+        book.* = candidate;
+        try self.append(output, envelope, rules.identity, sequence, previous, .{
+            .l2_book_delta = .{
+                .instrument = rules.identity,
+                .previous_sequence = previous,
+                .sequence = sequence,
+                .depth = projected.depth,
+                .best_bid = projected.best_bid,
+                .best_ask = projected.best_ask,
+                .best_bid_quantity = projected.best_bid_quantity,
+                .best_ask_quantity = projected.best_ask_quantity,
+                .next_ask = projected.next_ask,
+                .next_ask_quantity = projected.next_ask_quantity,
+            },
         });
     }
 
@@ -354,38 +373,54 @@ fn health(value: okx.MarketDataHealth) canonical.MarketDataHealth {
     };
 }
 
-// Apply all updates to a candidate; a failed side never publishes partial depth.
-fn updateSide(levels: *[canonical.max_depth_levels]canonical.DepthLevel, count: *u8, updates: []const okx.BookLevel, instrument: okx.FeedInstrument, rules: Rules, bids: bool) !void {
-    for (updates, 0..) |update, update_index| {
-        const px = try price(instrument, rules, update.price);
-        const qty = try quantity(instrument, rules, update.quantity);
-        if (px.ticks <= 0 or qty.lots < 0) return error.InvalidDepthLevel;
-        for (updates[0..update_index]) |earlier| {
-            if ((try price(instrument, rules, earlier.price)).ticks == px.ticks) return error.ConflictingBookDelta;
-        }
-        var index: usize = 0;
-        while (index < count.* and (if (bids) levels[index].ticks > px.ticks else levels[index].ticks < px.ticks)) : (index += 1) {}
-        const found = index < count.* and levels[index].ticks == px.ticks;
-        if (qty.lots == 0) {
-            if (found) {
-                var i = index;
-                while (i + 1 < count.*) : (i += 1) levels[i] = levels[i + 1];
-                count.* -= 1;
-                levels[count.*] = .{};
-            }
-        } else if (found) {
-            levels[index].lots = qty.lots;
+fn bookLevel(level: okx.BookLevel, instrument: okx.FeedInstrument, rules: Rules) !canonical.DepthLevel {
+    const px = try price(instrument, rules, level.price);
+    const qty = try quantity(instrument, rules, level.quantity);
+    if (px.ticks <= 0 or qty.lots < 0) return error.InvalidDepthLevel;
+    return .{ .ticks = px.ticks, .lots = qty.lots };
+}
+
+fn betterPrice(bids: bool, a: canonical.DepthLevel, b: canonical.DepthLevel) bool {
+    return if (bids) a.ticks > b.ticks else a.ticks < b.ticks;
+}
+
+fn snapshotSide(levels: []const okx.BookLevel, instrument: okx.FeedInstrument, rules: Rules, bids: bool) !BookSide {
+    var side: BookSide = .{};
+    for (levels) |level| {
+        const next = try bookLevel(level, instrument, rules);
+        if (side.len != 0 and !betterPrice(bids, side.levels[side.len - 1], next))
+            return error.InvalidDepthLevel;
+        side.append(next);
+    }
+    return side;
+}
+
+fn updateSide(current: *const BookSide, updates: []const okx.BookLevel, instrument: okx.FeedInstrument, rules: Rules, bids: bool) !BookSide {
+    if (updates.len == 0) return current.*;
+    var changed: BookSide = .{};
+    for (updates) |update| changed.append(try bookLevel(update, instrument, rules));
+    const ordered = changed.levels[0..changed.len];
+    std.mem.sort(canonical.DepthLevel, ordered, bids, betterPrice);
+    for (ordered[1..], ordered[0 .. ordered.len - 1]) |level, previous| {
+        if (level.ticks == previous.ticks) return error.ConflictingBookDelta;
+    }
+
+    // Merge the complete update before bounding the new Venue book.
+    var next: BookSide = .{};
+    var old: usize = 0;
+    var update: usize = 0;
+    while (next.len < okx.max_book_levels and (old < current.len or update < changed.len)) {
+        if (update == changed.len or (old < current.len and betterPrice(bids, current.levels[old], ordered[update]))) {
+            next.append(current.levels[old]);
+            old += 1;
         } else {
-            if (count.* == levels.len) return error.DepthCapacityExceeded;
-            // A bounded snapshot proves only through its last supplied price.
-            // A new worse price cannot prove the unknown intervening tail empty.
-            if (count.* == 0 or index == count.*) return error.UnprovenDepthCoverage;
-            var i: usize = count.*;
-            while (i > index) : (i -= 1) levels[i] = levels[i - 1];
-            levels[index] = .{ .ticks = px.ticks, .lots = qty.lots };
-            count.* += 1;
+            const level = ordered[update];
+            if (old < current.len and current.levels[old].ticks == level.ticks) old += 1;
+            if (level.lots.? != 0) next.append(level);
+            update += 1;
         }
     }
+    return next;
 }
 
 const TestRawSink = struct {
@@ -644,11 +679,6 @@ test "02 captured multi-level snapshot retains both sides at the public seam" {
     try std.testing.expectError(error.InsufficientDepth, depth_module.quote(bounded, .sell, 9, 990, 0, .quote));
 }
 
-fn compareDecimal(a: okx.Decimal, b: okx.Decimal) !std.math.Order {
-    const scale = @max(a.scale, b.scale);
-    return std.math.order(try canonicalDecimal(a).exactAtoms(scale), try canonicalDecimal(b).exactAtoms(scale));
-}
-
 test "03 depth updates delete levels and preserve Host evidence" {
     const projection_module = @import("../../market/market_projection.zig");
     const host = @import("../../strategy/strategy_host_gateway.zig");
@@ -680,13 +710,12 @@ test "03 depth updates delete levels and preserve Host evidence" {
     try std.testing.expectEqual(@as(u8, 2), visible.depth.?.ask_count);
     try std.testing.expectEqual(@as(i128, 610), (try depth_module.quote(visible, .buy, 6, 102, 0, .quote)).quote_tick_lots);
     try std.testing.expectEqual(@as(?i128, 5), visible.depth.?.bids[1].lots);
-    // A single update beyond known coverage cannot prove the intervening tail.
-    try std.testing.expectError(error.UnprovenDepthCoverage, feed.ingest(std.testing.allocator, test_times,
+    // A new Venue level extends the local book beyond its former last level.
+    try feed.ingest(std.testing.allocator, test_times,
         \\{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"asks":[["103","1","0","1"]],"bids":[],"ts":"1800000000002","seqId":"110","prevSeqId":"105"}]}
-    ));
-    const failed = (try adapter.tryDrain()).?;
-    try projection.apply(failed.events[0].event);
-    try std.testing.expectError(error.MarketGap, host.depthSnapshotInput(&projection, btc_usdt_spot, 3, &wire, 10, 12));
+    );
+    const extended = (try adapter.tryDrain()).?.events[0].event.l2_book_delta;
+    try std.testing.expectEqual(@as(i128, 103), extended.depth.?.asks[2].ticks);
 }
 
 // Each captured frame is checked at the MarketFeedAdapter and Host boundaries.
@@ -773,7 +802,7 @@ test "03 depth resynchronization capture replay agrees at every failure cut" {
     try std.testing.expectEqual(@as(u64, 0), replay_sink.append_count);
 }
 
-test "03 depth capacity unknown quantity and numeric overflow fail closed" {
+test "03 depth conflicting updates unknown quantity and numeric overflow fail closed" {
     // Raw cases use a fresh captured snapshot before every invalid update.
     const definition =
         \\{"arg":{"channel":"instruments","instType":"SPOT"},"data":[{"instType":"SPOT","instId":"BTC-USDT","state":"live","ruleType":"normal","tickSz":"1","lotSz":"1","minSz":"1","ts":"1800000000000"}]}
@@ -782,13 +811,13 @@ test "03 depth capacity unknown quantity and numeric overflow fail closed" {
         \\{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"snapshot","data":[{"asks":[["100","1","0","1"],["101","1","0","1"],["102","1","0","1"],["103","1","0","1"],["104","1","0","1"],["105","1","0","1"],["106","1","0","1"],["107","1","0","1"]],"bids":[["99","1","0","1"]],"ts":"1800000000000","seqId":"100","prevSeqId":"-1"}]}
     ;
     const updates = [_][]const u8{
-        \\{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"asks":[["108","1","0","1"]],"bids":[],"ts":"1800000000001","seqId":"105","prevSeqId":"100"}]}
+        \\{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"asks":[["108","1","0","1"],["108","2","0","1"]],"bids":[],"ts":"1800000000001","seqId":"105","prevSeqId":"100"}]}
         ,
         \\{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"asks":[["100","170141183460469231731687303715884105728","0","1"]],"bids":[],"ts":"1800000000001","seqId":"105","prevSeqId":"100"}]}
         ,
         \\{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"asks":[["100",null,"0","1"]],"bids":[],"ts":"1800000000001","seqId":"105","prevSeqId":"100"}]}
         ,
-        \\{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"asks":[],"bids":[],"ts":"1800000000001","seqId":"99","prevSeqId":"100"}]}
+        \\{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"asks":[],"bids":[],"ts":"1800000000001","seqId":"99","prevSeqId":"98"}]}
     };
     for (updates) |raw| {
         var sink = TestRawSink{};
@@ -799,7 +828,7 @@ test "03 depth capacity unknown quantity and numeric overflow fail closed" {
         try feed.ingest(std.testing.allocator, test_times, snapshot);
         _ = try adapter.tryDrain();
         feed.ingest(std.testing.allocator, test_times, raw) catch |err| {
-            try std.testing.expectEqual(error.DepthCapacityExceeded, err);
+            try std.testing.expectEqual(error.ConflictingBookDelta, err);
         };
         const failed = (try adapter.tryDrain()).?;
         try std.testing.expectEqual(canonical.MarketDataHealth.gap, failed.events[0].event.market_data_health_changed.health);
@@ -810,13 +839,13 @@ test "03 depth capacity unknown quantity and numeric overflow fail closed" {
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(captured, &digest, .{});
             replay_feed.replay(std.testing.allocator, 6, test_times, .{ .stream_sequence = cut + 1, .sha256 = digest }, captured) catch |err| {
-                try std.testing.expectEqual(error.DepthCapacityExceeded, err);
+                try std.testing.expectEqual(error.ConflictingBookDelta, err);
             };
             const restored = (try replay_adapter.tryDrain()).?;
             if (cut == 2) try std.testing.expectEqualDeep(failed.events[0..failed.len], restored.events[0..restored.len]);
         }
     }
-    // A truncated snapshot is bounded evidence, but cannot seed an incremental book.
+    // A snapshot truncated in the projection can still seed an incremental book.
     var sink = TestRawSink{};
     var feed = OkxMarketFeed.init(sink.sink());
     const adapter = try startTest(&feed);
@@ -827,8 +856,12 @@ test "03 depth capacity unknown quantity and numeric overflow fail closed" {
     try feed.ingest(std.testing.allocator, test_times, truncated);
     const bounded = (try adapter.tryDrain()).?;
     try std.testing.expect(bounded.events[0].event.l2_book_snapshot.depth.?.asks_truncated);
-    try std.testing.expectError(error.TruncatedBookRequiresSnapshot, feed.ingest(std.testing.allocator, test_times, updates[0]));
-    try std.testing.expectEqual(canonical.MarketDataHealth.gap, (try adapter.tryDrain()).?.events[0].event.market_data_health_changed.health);
+    try feed.ingest(std.testing.allocator, test_times,
+        \\{"arg":{"channel":"books","instId":"BTC-USDT"},"action":"update","data":[{"asks":[["100","0","0","1"]],"bids":[],"ts":"1800000000001","seqId":"105","prevSeqId":"100"}]}
+    );
+    const changed = (try adapter.tryDrain()).?.events[0].event.l2_book_delta.depth.?;
+    try std.testing.expectEqual(@as(i128, 108), changed.asks[7].ticks);
+    try std.testing.expect(!changed.asks_truncated);
 }
 
 test "03 oversized captured frames revoke depth and replay before fresh recovery" {

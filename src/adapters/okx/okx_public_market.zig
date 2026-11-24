@@ -623,22 +623,10 @@ pub const Decoder = struct {
                 batch,
             );
         }
-        if (sequence < last) {
-            return self.recordGap(
-                instrument,
-                .source_sequence_regression,
-                previous,
-                sequence,
-                times,
-                source_ms,
-                raw_evidence,
-                batch,
-            );
-        }
         if (previous != last) {
             return self.recordGap(
                 instrument,
-                .source_sequence_gap,
+                if (sequence < last) .source_sequence_regression else .source_sequence_gap,
                 previous,
                 sequence,
                 times,

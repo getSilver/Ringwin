@@ -8,7 +8,7 @@ Status: closed
 
 ## Definition of done
 
-小组公共行情与三档离线覆盖已有验收证据。快照订阅预算以真实公共行情测量为准，短筛未达标时记录缺口。
+小组公共行情与三档离线覆盖已有验收证据。后续以真实公共行情确定快照订阅预算或记录未达标原因，并按 Venue 给出有证据的频道选择。
 
 ## Rules
 
@@ -26,6 +26,7 @@ Status: closed
 | [05 用有上限的轮询补足订阅容量](issues/05-bounded-polling.md) | [04 按优先级持续订阅双腿深度](issues/04-stream-priority-routes.md) |
 | [06 对照测量三档持续覆盖](issues/06-measure-sustained-coverage.md) | [05 用有上限的轮询补足订阅容量](issues/05-bounded-polling.md) |
 | [07 实测快照订阅预算](issues/07-live-snapshot-budget.md) | [06](issues/06-measure-sustained-coverage.md) |
+| [08 验证增量盘口并选择频道](issues/08-incremental-feed-selection.md) | [03](issues/03-recover-and-replay.md)；运行档对照取决于 [07](issues/07-live-snapshot-budget.md) 的结论 |
 
 ## Frontier
 
@@ -49,9 +50,11 @@ Status: closed
 
 [07 实测快照订阅预算](issues/07-live-snapshot-budget.md) 已记录结论。每来源 2 个市场的 10 分钟配对筛选为 0/1,200，按规则停止升档。订阅预算待定，恢复窗口未取得合格双腿基线。
 
+[08 验证增量盘口并选择频道](issues/08-incremental-feed-selection.md) 已完成。OKX 增量恢复通过离线验收，BTC、ETH 旁路未显示切换收益，保留 `books5`。Hyperliquid 公共帧确认了 `l2` 的初始快照和压缩增量，连续性证据不足，保留快速 `l2Book`。
+
 ## Not yet specified
 
-可持续订阅预算及增量频道选型仍待核实。
+可持续订阅预算待定，暂无合格运行档可用于频道复测。
 
 ## Out of scope
 
