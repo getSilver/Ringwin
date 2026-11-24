@@ -645,6 +645,7 @@ class InstanceManager:
             self._save(previous)
             candidate = InstanceManager(self.directory / (successor + "-candidate"), self.releases, self.source, lock=self._lock)
             begun = False
+            rejected_before_cutover = None
             try:
                 result = candidate._run(binding, generation=generation)
                 package.require(result["status"] == "Ready", result["reason"])
@@ -657,7 +658,10 @@ class InstanceManager:
                               transition="Rebuild", operation_identity=request["operation_identity"])
                 for op in ("begin_successor", "commit_successor"):
                     progress = dict(progress, status="draining" if op == "begin_successor" else "committing")
-                    self._save(dict(self._records[identity], successor_transition=progress))
+                    before_cutover = self._records[identity]
+                    # Persist the fail-closed projection before the Writer stamps its catch-up batch.
+                    self._save(dict(before_cutover, successor_transition=progress,
+                                    status="Recovering", trading_authorized=False))
                     host = candidate._hosts[successor]
                     begun = True
                     try:
@@ -667,8 +671,8 @@ class InstanceManager:
                         if op == "begin_successor" and str(error) in ("ReadyBarrierMismatch", "VenueReconciliationUnavailable",
                                 "InvalidSuccessorTransition", "SuccessorResponsibilityOpen"):
                             begun = False
+                            rejected_before_cutover = before_cutover
                         raise
-                    self._save(dict(self._records[identity], status="Recovering", trading_authorized=False))
                     _, outputs = candidate._exchange(successor, response["host_command"])
                     package.require(not outputs, "successor catch-up produced unauthorized output")
                     package.require(self._records[identity]["status"] == "Recovering", "target stopped during successor cutover")
@@ -690,7 +694,7 @@ class InstanceManager:
                 if begun:
                     self._fail(identity, dict(previous, successor_transition=progress), str(error))
                 else:
-                    self._save(dict(self._records[identity], successor_transition=progress))
+                    self._save(dict(rejected_before_cutover or self._records[identity], successor_transition=progress))
                 return self._records[identity]
             finally:
                 for candidate_identity in list(candidate._hosts):
@@ -745,6 +749,7 @@ class InstanceManager:
                                         self.releases, self.source, lock=self._lock)
             begun = False
             snapshot_ok = False
+            rejected_before_cutover = None
             try:
                 snapshot, _ = self._exchange(identity, dict(checkpoint=True))
                 snapshot_ok = True
@@ -761,7 +766,9 @@ class InstanceManager:
                               operation_identity=operation[:32])
                 for op in ("begin_config", "commit_config"):
                     progress = dict(progress, status="draining" if op == "begin_config" else "committing")
-                    self._save(dict(self._records[identity], config_transition=progress))
+                    before_cutover = self._records[identity]
+                    self._save(dict(before_cutover, config_transition=progress,
+                                    status="Recovering", trading_authorized=False))
                     host = candidate._hosts[identity]
                     begun = True
                     try:
@@ -771,8 +778,8 @@ class InstanceManager:
                         # These native guards precede the first durable pause.
                         if op == "begin_config" and str(error) in ("ReadyBarrierMismatch", "VenueReconciliationUnavailable", "InvalidConfigTransition"):
                             begun = False
+                            rejected_before_cutover = before_cutover
                         raise
-                    self._save(dict(self._records[identity], status="Recovering", trading_authorized=False))
                     _, outputs = candidate._exchange(identity, response["host_command"])
                     package.require(not outputs, "config catch-up produced unauthorized output")
                     package.require(self._records[identity]["status"] == "Recovering", "target stopped during config cutover")
@@ -793,7 +800,7 @@ class InstanceManager:
                 if begun or not snapshot_ok:
                     self._fail(identity, dict(previous, config_transition=progress), str(error))
                 else:
-                    self._save(dict(self._records[identity], config_transition=progress))
+                    self._save(dict(rejected_before_cutover or self._records[identity], config_transition=progress))
                 return self._records[identity]
             finally:
                 # Uncommitted candidates never touch the old Host's native authority.

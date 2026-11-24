@@ -58,7 +58,9 @@ pub const definitions = [_]Definition{ base, blk: {
 } };
 '''
         manifest.write_text(text)
-        result = subprocess.run(['zig', 'build', 'strategy-authority-probe', '-Doptimize=ReleaseSafe', '--summary', 'all'],
+        # This fixture checks Web and native authority behavior. Build the isolated
+        # registry without optimizing the entire core on every cold test run.
+        result = subprocess.run(['zig', 'build', 'strategy-authority-probe', '-Doptimize=Debug', '--summary', 'all'],
                                 cwd=root, capture_output=True, text=True, timeout=600)
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)

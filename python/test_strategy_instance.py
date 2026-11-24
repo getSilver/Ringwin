@@ -1549,6 +1549,39 @@ finally:
             self.assertFalse(body["result"]["trading_authorized"])
         self.assertGreaterEqual(len(publications), 4)
 
+    def test_config_persists_recovering_before_requesting_fresh_batches(self):
+        authority = self.native_authority()
+        self.install(transitions={"Keep": {"mutable_config_fields": ["warmup_events"], "rebuild_state_fields": []}})
+        status, body = self.create()
+        self.assertEqual(status, 200, body)
+        saves = []
+        save = self.instances._save
+        request = authority.request
+
+        def slow_save(record):
+            if record["status"] == "Recovering" and record.get("config_transition", {}).get("status") in (
+                    "draining", "committing"):
+                time.sleep(.08)
+                saves.append(record["config_transition"]["status"])
+            return save(record)
+
+        def require_persisted_projection(command):
+            stage = {"begin_config": "draining", "commit_config": "committing"}.get(command["operation"])
+            if stage:
+                self.assertEqual(saves[-1:], [stage])
+                persisted = json.loads(self.instances.path.read_bytes().splitlines()[-1])
+                self.assertEqual(persisted["status"], "Recovering")
+                self.assertFalse(persisted["trading_authorized"])
+            return request(command)
+
+        with patch.object(self.instances, "_save", side_effect=slow_save), \
+                patch.object(authority, "request", side_effect=require_persisted_projection):
+            status, body = self.update_config()
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["ok"], body)
+        self.assertEqual(body["result"]["config_transition"]["status"], "completed")
+        self.assertEqual(saves, ["draining", "committing"])
+
     def test_candidate_intents_consume_sequence_but_cannot_enter_admission(self):
         code = OBSERVER.replace(b"return ()", b'''intent = OrderIntent(self.next_intent_sequence, 1, 2, 3, "buy", "gtc", False, 1, 100)
         self.next_intent_sequence += 1
