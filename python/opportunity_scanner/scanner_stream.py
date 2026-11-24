@@ -1,5 +1,6 @@
 """Multiplex the scanner's priority markets on public depth connections."""
 
+from concurrent.futures import Future
 from dataclasses import dataclass
 import json
 import threading
@@ -12,6 +13,8 @@ class Subscription:
     identity: tuple
     row: dict
     worker: Optional[tuple] = None
+    preparing: Optional[Future] = None
+    barrier: str = ""
     acknowledged: bool = False
     sent_at: float = 0
     retry_at: float = 0
@@ -65,6 +68,10 @@ class DepthStream:
         return None, None
 
     def _retire(self, market, reason):
+        if market.preparing is not None:
+            future, market.preparing = market.preparing, None
+            if not future.cancel():
+                future.add_done_callback(self._discard_prepared)
         if market.worker is None:
             return
         try:
@@ -75,13 +82,30 @@ class DepthStream:
             self.runtime._close_worker(market.worker)
             market.worker = None
 
-    def _open(self, market, barrier):
+    def _prepare(self, market):
         runtime = self.runtime
-        market.worker = runtime._open(market.identity, row=market.row)
-        runtime._validate_worker_metadata(market.worker, market.row, runtime._metadata_key(market.row))
+        worker = runtime._open(market.identity, row=market.row)
+        try:
+            runtime._validate_worker_metadata(worker, market.row, runtime._metadata_key(market.row))
+            return worker
+        except Exception:
+            runtime._close_worker(worker)
+            raise
+
+    def _discard_prepared(self, future):
+        if future.exception() is None:
+            self.runtime._close_worker(future.result())
+
+    def _start_preparing(self, market, barrier):
+        market.barrier = barrier
+        market.preparing = self.runtime.executor.submit(self._prepare, market)
+
+    def _activate(self, market):
+        future, market.preparing = market.preparing, None
+        market.worker = future.result()
         self.epoch += 1
         market.worker[2]["epoch"] = self.epoch
-        result = runtime._input(market.worker, "subscribe", barrier)
+        result = self.runtime._input(market.worker, "subscribe", market.barrier)
         if result["failure"]:
             raise ValueError(result["failure"])
 
@@ -90,12 +114,17 @@ class DepthStream:
         try:
             if operation == "rotate":
                 self._retire(market, "capture_rotated")
-                self._open(market, json.dumps(dict(event="continued_subscription")))
+                self._start_preparing(market, json.dumps(dict(event="continued_subscription")))
             elif operation == "subscribe":
-                self._open(market, payload)
+                self._start_preparing(market, payload)
+            elif operation == "activate":
+                self._activate(market)
             else:
                 result = runtime._input(market.worker, "book", payload, received=received)
                 market.worker[2]["sampled"] |= result["healthy"]
+                if result["failure"] == "AwaitingFreshSnapshot":
+                    runtime._stream_result(market, error=ValueError(result["failure"]))
+                    return
                 if result["failure"]:
                     raise ValueError(result["failure"])
                 runtime.segments.report_capture(market.row["venue"], market.row["environment"],
@@ -112,6 +141,10 @@ class DepthStream:
             targets = self.targets
             for symbol, market in tuple(active.items()):
                 if not market.acknowledged:
+                    continue
+                if targets.get(symbol) is market and market.preparing is not None:
+                    if market.preparing.done():
+                        self._ingest(market, "activate", "")
                     continue
                 if targets.get(symbol) is market and market.worker is not None:
                     if (self.runtime._needs_rotation(market.worker)
@@ -144,7 +177,7 @@ class DepthStream:
             market = active.get(symbol)
             if market is None:
                 continue
-            if operation == "subscribe":
+            if operation == "subscribe" and not market.acknowledged:
                 market.acknowledged = True
                 if self.targets.get(symbol) is market:
                     self._ingest(market, operation, payload)
