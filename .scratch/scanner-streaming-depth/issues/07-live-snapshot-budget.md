@@ -1,0 +1,82 @@
+# 07 实测快照订阅预算
+
+Type: task
+Status: resolved
+Assignee:
+Blocked by: [06 对照测量三档持续覆盖](06-measure-sustained-coverage.md)
+Parent: [模块地图](../map.md)
+
+## Question
+
+现有 OKX books5、Hyperliquid l2Book 快速快照加限额轮询，在真实公共行情下能持续支撑哪些重点路线？
+
+## 完成条件
+
+- [x] 从 BTC、ETH 每来源 2 个市场开始，再测默认 4 个。核对公开频道、连接及订退限制后，逐档测 8、16、32。逐档列出目标配额、实际确认的不同市场、重点名单及双腿均被流式订阅的路线数。实际订阅不足时按实测数报告，注明重点集合或调度上限。
+- [ ] 每档固定市场集合、非空重点名单、配额和轮询参数，事先划定稳态窗口，先筛选 10 分钟。重点集合切换、单侧断连各在独立恢复窗口观测，记录触发、撤回、重订阅确认、首帧和首个合格双腿快照的时间；核对断连腿影响的路线均撤回。遇协议硬限制或当前档失败即停止升档。
+- [x] 每 500 ms 记录计划与实际采样时刻。沿用 06 的有效报价、重点路线和全路线分子分母、缺口原因和盘口来源；记录确认数、首帧延迟、过期、双腿时差、限频、积压与最长连续未覆盖时长。健康、5 秒有效期和最多 1 秒双腿接收时差沿用现行口径。
+- [ ] 至少 99% 的全部计划稳态点上，固定名单的每条路线双腿均有效。10 分钟至少 1,188/1,200 点通过。漏采算未通过，跨拍迟到不能回填，恢复窗口单列。
+- [x] 最高通过档及相邻更高档各复跑至少 60 分钟；相邻档触及协议硬限制或已到 32 时注明边界。短筛无通过档则记录缺口，预算待定。配对升档先给配对结论；若失败指向单侧，只补一次该侧升档、另一侧保持已通过档的对照，固定共同受评路线。逐 Venue 列实测通过范围、建议运行档与下一档失败或未测原因，单侧上限无法归因时注明。
+- [x] 留存只读公共行情原帧、逐点数据、窗口与市场配置、worker 版本、可重跑的采集和离线复核命令。仅做定向验收。
+
+## Answer
+
+**2 档配对短筛失败，运行预算待定。** 1,200 个计划稳态点中 0 个满足两条重点路线双腿同时有效，门槛为 1,188 点。177 点跨拍迟到并计为漏采。最长连续未覆盖 600 秒。短筛没有通过档，按停止规则跳过更高档、单侧升档对照和 60 分钟复跑。
+
+| 每来源目标配额 | 固定重点路线 | 稳态实际确认的不同市场 | 采样时双腿同时确认的路线峰值 | 结果 |
+| ---: | --- | --- | ---: | --- |
+| 2 | BTC、ETH | OKX 1 个 BTC-USDT，Hyperliquid 2 个 BTC、ETH | 1 | 0/1,200 |
+| 4 | 未启动 | — | — | 2 档失败后停止 |
+| 8 | 未启动 | — | — | 同上 |
+| 16 | 未启动 | — | — | 同上。现行调度最多 8 条重点路线 |
+| 32 | 未启动 | — | — | 同上。现行调度最多 8 条重点路线 |
+
+1,023 个按时稳态点的有效报价为 1,259/8,184，重点路线双腿覆盖为 0/2,046，全路线双腿覆盖为 0/4,092。全路线缺口包括不健康 3,598、过期 455、缺盘口 39。有效报价缺口包括报价过期 3,821、市场不可用 3,104。没有可汇总的健康双腿接收时差或有效盘口来源样本。待覆盖路线峰值为 4，在途盘口任务峰值为 4，两侧均未记录 HTTP 429。归档状态无存储故障。
+
+整个采集中，OKX BTC-USDT 的 15 次请求均收到订阅确认，发送至确认为 93–391 ms。该市场在收到确认后没有捕获到首帧，ETH-USDT 的 15 次请求也没有捕获到应用读取的确认。OKX 共出现 15 次应用侧确认超时，其中 14 次在稳态窗内。Hyperliquid BTC、ETH 均确认了快速订阅，发送至首帧的已观测范围约为 390–4,094 ms。扫描器多次报告 `AwaitingFreshSnapshot`，表示新订阅收到的初始盘口早于本地订阅屏障。订阅确认只证明应用已读取确认，健康深度仍需通过原有校验。
+
+| Venue | 实测通过范围 | 建议运行档 | 下一档及单侧结论 |
+| --- | --- | --- | --- |
+| OKX `books5` | 无已验证通过档 | 待定 | 配对 2 档失败，4 档未测。单侧上限未确定 |
+| Hyperliquid 快速 `l2Book` | 无已验证通过档 | 待定 | 配对 2 档失败，4 档未测。单侧上限未确定 |
+
+### 恢复窗口
+
+| 恢复操作 | 触发单调时刻（ns） | 按时采样 | 可核验结果 |
+| --- | ---: | ---: | --- |
+| 重点名单 BTC、ETH → ETH、SOL | 829475953000000 | 40/40 | 名单已改变。触发前无合格双腿，窗口内无新的确认、首帧或合格双腿 |
+| 名单复原后请求仅断开 Hyperliquid 深度 | 829514984000000 | 40/40 | 当时没有可触发的活动深度会话。BTC、ETH 从首个恢复点起均不可评估。断连生效、撤回与恢复时序仍待验证 |
+
+原始采集器在上一窗最后一次采样后即可触发下一窗。归档的所有稳态采样均在恢复操作之前。复跑脚本等待上一窗的计划结束时刻后再触发恢复，且逐点记录全路线状态，可直接核对重点移除和深度资格撤回。
+
+## 实测口径
+
+2026-11-24 在 Windows 主机上使用 06 同一 Zig ReleaseSafe 原生 worker。OKX 为主网 USDT 现货，Hyperliquid 为主网标准永续。各来源使用一条公共深度连接。验收程序用显式探针资产关联把同一基础资产的两腿配成路线，并固定重点名单。原始配置将这组探针关联写作 `venue_economic_fields`。关联实际来自验收名单，复跑脚本已改用 `test_fixture` 标记。报价有效性、市场发现、深度订阅、限额轮询、RawIngress 和覆盖计算继续走现有扫描器。
+
+2 档选择 BTC、ETH、SOL、XRP 四条路线用于报价和全路线分母，固定重点为 BTC、ETH。SOL、XRP 留在相同市场范围内供轮询和切换。重点切换用 SOL 替换 BTC。名单复原并经过一个独立等待窗后，仅断开 Hyperliquid 深度连接。稳态计划为预热后 600 秒，每 500 ms 取一次，共 1,200 点。恢复窗口各设 20 秒。每点使用实际持锁采样时刻，同一采样的健康、过期和双腿时差判断使用同一个单调时钟值。达到下一计划时刻的迟到样本记作漏采。
+
+扫描器有 16 个公共盘口任务名额，每 Venue 最多 2 个 HTTP 请求并发。OKX REST 请求间隔 100 ms，Hyperliquid 轻请求间隔 120 ms，其余 1,200 ms。批量报价目标刷新间隔 2 秒。盘口有效期 5 秒，双腿最大接收时差 1 秒。默认流式配额每来源 4，现行重点调度上限 8 条路线。
+
+### 升档限制
+
+- OKX `books5` 为公共五档快照。盘口变化时约每 100 ms 推送。每 IP 每秒最多建立 3 个 WebSocket 连接，每连接每小时合计 480 次订阅、退订及登录请求，单次订阅参数总大小上限 64 KB。[OKX API 文档](https://www.okx.com/docs-v5/en/#overview-websocket) · [OKX 行情说明](https://www.okx.com/docs-v5/trick_en/#market-data)
+- Hyperliquid 公共 `l2Book` 通过订阅和退订消息管理。官方按 IP 限制 10 个连接、每分钟 30 个新连接、1,000 个订阅及每分钟 2,000 个发往服务器的消息。本次使用扫描器的 `fast: true` 请求，并以服务器回显确认该参数。[Hyperliquid 订阅文档](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions) · [Hyperliquid 限额](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/rate-limits-and-user-limits)
+
+这些文档限额允许单连接以当前请求体尝试 32 个市场。依照工单，任一档短筛失败即停止升档。
+
+采集将两边 WebSocket 原帧和公共 HTTP 响应同步压缩写入同一日志。写入开销包含在该主机的观测路径中。扫描器收到首个订阅确认后会同步启动 worker 并验证元数据，再继续读该连接。这两处会影响应用收到后续确认及处理盘口的时刻。采集里的确认超时是应用侧现象，Venue 单侧容量需要独立实测。
+
+## 数据与复核
+
+[验收归档](../07-live-snapshot-budget.zip)包含 `config.json`、`samples.jsonl`、`public.jsonl.gz`、`summary.json`、`native-audit.json` 和扫描器归档的 Native RawIngress。配置记录扫描器源码基线 `656a1ed7` 及 worker SHA-256 `6959250de0d1233ea426a772e20ce9d4ad91601931affd7ff6d0e5ac26414a57`。原帧日志保留公共订阅发送、应用收到的确认、盘口、连接事件和 HTTP 响应。逐点数据包含计划与实际时刻、三项覆盖分子分母、缺口、盘口来源、当点确认、限频及积压。离线复核按窗口起点和每一拍的采样时刻重算是否漏采，并从原帧重建订阅确认及首帧时序。
+
+用 06 留存的 worker 复跑。若需重建，只构建扫描器 worker。实测 Python WebSocket 依赖为 `websockets 15.0.1`。定向复查了两侧各两份 Native RawIngress 归档，四份均完整。
+
+```powershell
+python tools/zig-entry.py build-exe src/runtime/scanner_market_node.zig -O ReleaseSafe --stack 536870912 "-femit-bin=.scratch/build/scanner-shadow-worker.exe"
+$env:PYTHONPATH='.scratch/build/scanner-shadow-deps'
+python python/verify_scanner_snapshot_budget.py .scratch/build/scanner-budget-07/repeat-2 --worker .scratch/build/scanner-shadow-worker.exe --tier 2
+
+Expand-Archive .scratch/scanner-streaming-depth/07-live-snapshot-budget.zip .scratch/build/scanner-budget-07/offline
+python python/verify_scanner_snapshot_budget.py .scratch/build/scanner-budget-07/offline
+```

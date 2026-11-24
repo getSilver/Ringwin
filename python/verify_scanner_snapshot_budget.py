@@ -12,6 +12,7 @@ import threading
 import time
 from unittest.mock import patch
 
+from opportunity_scanner.scanner_assets import AssetBindings
 from opportunity_scanner.scanner_runtime import (
     ACTIVE_BOOKS, QUOTE_PRIORITY_ROUTES, VENUE_CONCURRENCY,
     NativeScannerAdapter, PublicTransport, ScannerRuntime,
@@ -31,9 +32,15 @@ def registry(coins):
     for asset, coin in enumerate(["USDT", "USDC", *coins], 1):
         for venue in (1, 21):
             rows.append(dict(asset=str(asset), atomic_scale=8, version="1", barrier="1",
-                             source_identity="1", source_digest=digest, source_kind="venue_economic_fields",
+                             source_identity="1", source_digest=digest, source_kind="test_fixture",
                              venue=str(venue), environment="production", code=coin))
     return dict(schema=1, bindings=rows)
+
+
+def subscription_command(venue, frame):
+    if venue == 1:
+        return frame["op"], frame["args"][0]["instId"]
+    return frame["method"], frame["subscription"]["coin"]
 
 
 def write(log, row):
@@ -97,8 +104,7 @@ class RecordedSocket:
         self.socket.send(payload)
         self.capture.record(kind="send", payload=payload, **self.labels)
         frame = json.loads(payload)
-        method, symbol = ((frame["op"], frame["args"][0]["instId"]) if self.labels["venue"] == 1
-                          else (frame["method"], frame["subscription"]["coin"]))
+        method, symbol = subscription_command(self.labels["venue"], frame)
         key = self.labels["venue"], symbol
         with self.capture.lock:
             if method == "subscribe":
@@ -144,12 +150,9 @@ def sample(runtime, start, scheduled_ms):
     time.sleep(max(0, (deadline - runtime.clock()) / 1e9))
     with runtime.console.lock, runtime.source.lock, runtime.lock:
         now = runtime.clock()
-        row = sustained_sample(runtime, start, scheduled_ms, now=now)
+        row, coverage, routes = sustained_sample(runtime, start, scheduled_ms, now=now)
         row["observed_ns"] = now
         row["priority_routes"] = count_coverage(row["priority_routes"]["covered"], len(runtime.focus_coins))
-        _, _, focus = runtime._quote_priorities(now)
-        coverage, routes = runtime._coverage(now, {}, focus)
-        route_rows = {pair: (state, books, mode) for pair, _, state, books, mode in routes}
         transport = runtime.transport
         with transport.lock:
             confirmations = [[venue, symbol, at, transport.first.get((venue, symbol)), transport.sent[venue, symbol]]
@@ -158,10 +161,10 @@ def sample(runtime, start, scheduled_ms):
         confirmed = {(venue, symbol) for venue, symbol, _, _, _ in confirmations}
         row.update(backlog=coverage["backlog"], pending=coverage["active"], limited=limited,
                    confirmations=confirmations, failures=list(runtime.failures.values()),
-                   routes=[dict(coin=runtime.bindings[pair[1]]["symbol"], state=route_rows[pair][0],
-                                book_times_ns=route_rows[pair][1], mode=route_rows[pair][2],
+                   routes=[dict(coin=runtime.bindings[pair[1]]["symbol"], state=state,
+                                book_times_ns=books, mode=mode,
                                 confirmed=all((i[0], runtime.bindings[i]["symbol"]) in confirmed for i in pair))
-                           for pair in focus])
+                           for pair, _, state, books, mode in routes])
     row["in_slot"] = 0 <= row["observed_ms"] - scheduled_ms < 500
     row["passed"] = (row["in_slot"] and row["priority_routes"]["covered"] == len(runtime.focus_coins))
     return row
@@ -175,6 +178,7 @@ def window(runtime, log, name, seconds, trigger=None):
     for scheduled_ms in range(0, seconds * 1000, 500):
         write(log, dict(window=name, **sample(runtime, started, scheduled_ms)))
         log.flush()
+    time.sleep(max(0, (started + seconds * 10**9 - runtime.clock()) / 1e9))
 
 
 def configure(runtime, coins):
@@ -205,7 +209,9 @@ def collect(root, worker, tier, seconds, warmup, recovery):
     (root / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     with (gzip.open(root / "public.jsonl.gz", "xt", encoding="utf-8") as capture,
           (root / "samples.jsonl").open("x", encoding="utf-8") as log,
-          patch.object(NativeScannerAdapter, "executable", worker)):
+          patch.object(NativeScannerAdapter, "executable", worker),
+          patch("opportunity_scanner.scanner_runtime.AssetBindings",
+                lambda value, **_: AssetBindings(value, allow_fixture=True))):
         transport = Capture(capture)
         runtime = FixedFocusRuntime(root / "runtime", transport=transport, focus=focus,
                                     asset_provider=lambda: config["registry"], depth_subscriptions_per_source=tier)
@@ -271,8 +277,7 @@ def raw_observations(root, windows):
             if kind == "send":
                 venue = row["venue"]
                 frame = json.loads(row["payload"])
-                method, symbol = ((frame["op"], frame["args"][0]["instId"]) if venue == 1
-                                  else (frame["method"], frame["subscription"]["coin"]))
+                method, symbol = subscription_command(venue, frame)
                 if method == "subscribe":
                     key = row["connection"], venue, symbol
                     sessions.setdefault(key, []).append(dict(sent_ns=at, ack_ns=None, first_ns=None))
@@ -308,22 +313,23 @@ def recovery_timeline(name, header, samples, previous_samples, events, sessions)
     def elapsed(at):
         return round((at - trigger) / 1e6, 3) if at is not None else None
 
-    before = previous_samples[-1]["routes"] if previous_samples else []
+    before = next((row["routes"] for row in reversed(previous_samples) if row["in_slot"]), [])
     previously_fresh = {r["coin"] for r in before if r["state"] == "fresh"}
-    affected = set(header["focus"]) if name == "disconnect" else (
-        {r["coin"] for r in before} - set(header["focus"]))
-    withdrawals = {}
+    previous_focus = {hl for _, hl in previous_samples[-1]["priority_markets"]} if previous_samples else set()
+    focus_removed = previous_focus - set(header["focus"])
+    affected = set(header["focus"]) if name == "disconnect" else focus_removed
+    uncovered = {}
     qualified = {}
     for row in samples:
         if not row["in_slot"]:
             continue
         elapsed_ms = elapsed(row["observed_ns"])
         routes = {r["coin"]: r for r in row["routes"]}
-        for coin in affected:
-            if coin not in routes or routes[coin]["state"] != "fresh":
-                withdrawals.setdefault(coin, elapsed_ms)
-        for coin, route in routes.items():
-            if route["state"] == "fresh" and (coin not in affected or coin in withdrawals):
+        for coin in affected & routes.keys():
+            if routes[coin]["state"] != "fresh":
+                uncovered.setdefault(coin, elapsed_ms)
+        for coin in routes.keys() & set(header["focus"]):
+            if routes[coin]["state"] == "fresh" and (coin not in affected or coin in uncovered):
                 qualified.setdefault(coin, elapsed_ms)
     end = header["started_ns"] + header["seconds"] * 10**9
     connections = [
@@ -334,8 +340,9 @@ def recovery_timeline(name, header, samples, previous_samples, events, sessions)
         if trigger <= attempt["sent_ns"] < end and (name != "disconnect" or venue == 21)
     ]
     return dict(trigger_ns=trigger, affected=sorted(affected), previously_fresh=sorted(previously_fresh),
-                first_observed_uncovered_ms=withdrawals,
-                first_observed_withdrawal_ms={coin: at for coin, at in withdrawals.items()
+                focus_removed=sorted(focus_removed) if name == "switch" else [],
+                first_observed_uncovered_ms=uncovered,
+                first_observed_withdrawal_ms={coin: at for coin, at in uncovered.items()
                                               if coin in previously_fresh},
                 first_observed_qualified_ms=qualified, subscriptions=connections)
 
@@ -372,6 +379,8 @@ def summarize(root):
                                            sum(r[field]["total"] for r in on_time.values()))
         counts = {field: dict(sum((Counter(row[field]) for row in on_time.values()), Counter()))
                   for field in ("quote_gaps", "priority_gaps", "route_gaps", "fresh_depth_modes")}
+        skews = [abs(times[0] - times[1]) / 1e6 for row in on_time.values()
+                 for route in row["routes"] if (times := route["book_times_ns"]) is not None]
         result[name] = dict(points=count_coverage(sum(passes), planned), missed=planned-len(on_time),
                             pass_99=bool(planned and sum(passes)*100 >= planned*99),
                             longest_uncovered_ms=longest*500, focus=header["focus"], **totals, **counts,
@@ -384,6 +393,7 @@ def summarize(root):
                             websocket_errors=dict(errors.get(name, {})),
                             max_confirmed_both=max((sum(r["confirmed"] for r in row["routes"])
                                                     for row in samples), default=0),
+                            max_observed_leg_skew_ms=max(skews, default=None),
                             max_backlog=max((row["backlog"] for row in samples), default=0),
                             max_pending=max((row["pending"] for row in samples), default=0),
                             http_429={venue: max((r["limited"].get(venue, 0) for r in samples), default=0)
@@ -404,6 +414,8 @@ def main():
     parser.add_argument("--recovery", type=int, default=20)
     args = parser.parse_args()
     if args.worker:
+        if args.tier is None:
+            parser.error("--worker requires --tier")
         collect(args.directory, args.worker.resolve(), args.tier, args.seconds, args.warmup, args.recovery)
     print(json.dumps(summarize(args.directory), ensure_ascii=False, indent=2))
 

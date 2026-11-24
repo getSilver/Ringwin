@@ -288,7 +288,7 @@ def sustained_sample(runtime, started_ns, scheduled_ms, *, now=None):
             missing[reason] += 1
             if pair in focus_set:
                 missing_focus[reason] += 1
-        return dict(
+        point = dict(
             scheduled_ms=scheduled_ms, observed_ms=(now - started_ns) // 1_000_000,
             quotes=count_coverage(len(selected) - sum(quotes.values()), len(selected)),
             priority_routes=count_coverage(len(focus) - sum(missing_focus.values()), len(focus)),
@@ -297,6 +297,7 @@ def sustained_sample(runtime, started_ns, scheduled_ms, *, now=None):
             fresh_depth_modes=dict(depth_modes),
             priority_markets=[[runtime.bindings[i]["symbol"] for i in pair] for pair in focus],
         )
+        return point, coverage, routes
 
 
 def measure_sustained(selected, seconds, worker_executable, *, streaming):
@@ -317,7 +318,8 @@ def measure_sustained(selected, seconds, worker_executable, *, streaming):
             for scheduled_ms in range(500, seconds * 1000 + 1, 500):
                 deadline = started_ns + scheduled_ms * 1_000_000
                 time.sleep(max(0, (deadline - runtime.clock()) / 1e9))
-                samples.append(sustained_sample(runtime, started_ns, scheduled_ms))
+                point, _, _ = sustained_sample(runtime, started_ns, scheduled_ms)
+                samples.append(point)
             faults = runtime.status()["capture_storage"]["faults"]
             if faults:
                 raise ValueError(faults)

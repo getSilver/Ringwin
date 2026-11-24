@@ -8,7 +8,7 @@ Status: closed
 
 ## Definition of done
 
-六张票均有验收证据，小组公共行情采集已验证重连、缺口恢复与重放，三档对照可分别解释报价、重点路线和全路线的持续覆盖。
+小组公共行情与三档离线覆盖已有验收证据。快照订阅预算以真实公共行情测量为准，短筛未达标时记录缺口。
 
 ## Rules
 
@@ -25,6 +25,7 @@ Status: closed
 | [04 按优先级持续订阅双腿深度](issues/04-stream-priority-routes.md) | [01 用批量报价更新重点路线](issues/01-batch-quote-priority.md)、[03 验证失同步撤回、恢复与重放](issues/03-recover-and-replay.md) |
 | [05 用有上限的轮询补足订阅容量](issues/05-bounded-polling.md) | [04 按优先级持续订阅双腿深度](issues/04-stream-priority-routes.md) |
 | [06 对照测量三档持续覆盖](issues/06-measure-sustained-coverage.md) | [05 用有上限的轮询补足订阅容量](issues/05-bounded-polling.md) |
+| [07 实测快照订阅预算](issues/07-live-snapshot-budget.md) | [06](issues/06-measure-sustained-coverage.md) |
 
 ## Frontier
 
@@ -45,6 +46,8 @@ Status: closed
 [05 用有上限的轮询补足订阅容量](issues/05-bounded-polling.md) 已完成。每个公共深度连接按重点路线排名分配名额，剩余腿由有并发和速率上限的轮询补采。离线协议验收在每来源 1 个名额下验证流式、混合、轮询和 429 后缺深度的路线，以及退避后恢复。
 
 [06 对照测量三档持续覆盖](issues/06-measure-sustained-coverage.md) 已完成。16、64、256 盘口离线对照共记录 720 个采样点。64 和 256 盘口的覆盖增量集中于重点集合，16 盘口的轮询组在该窗口覆盖更高。公共行情旁路证据适用于 BTC、ETH 两条实测路线。
+
+[07 实测快照订阅预算](issues/07-live-snapshot-budget.md) 已记录结论。每来源 2 个市场的 10 分钟配对筛选为 0/1,200，按规则停止升档。订阅预算待定，恢复窗口未取得合格双腿基线。
 
 ## Not yet specified
 
