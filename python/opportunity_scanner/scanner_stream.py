@@ -14,7 +14,6 @@ class Subscription:
     row: dict
     worker: Optional[tuple] = None
     preparing: Optional[Future] = None
-    barrier: str = ""
     acknowledged: bool = False
     sent_at: float = 0
     retry_at: float = 0
@@ -96,29 +95,18 @@ class DepthStream:
         if future.exception() is None:
             self.runtime._close_worker(future.result())
 
-    def _start_preparing(self, market, barrier):
-        market.barrier = barrier
-        market.preparing = self.runtime.executor.submit(self._prepare, market)
-
-    def _activate(self, market):
-        future, market.preparing = market.preparing, None
-        market.worker = future.result()
+    def _activate(self, market, barrier):
         self.epoch += 1
         market.worker[2]["epoch"] = self.epoch
-        result = self.runtime._input(market.worker, "subscribe", market.barrier)
+        result = self.runtime._input(market.worker, "subscribe", barrier)
         if result["failure"]:
             raise ValueError(result["failure"])
 
     def _ingest(self, market, operation, payload, received=None):
         runtime = self.runtime
         try:
-            if operation == "rotate":
-                self._retire(market, "capture_rotated")
-                self._start_preparing(market, json.dumps(dict(event="continued_subscription")))
-            elif operation == "subscribe":
-                self._start_preparing(market, payload)
-            elif operation == "activate":
-                self._activate(market)
+            if operation == "subscribe":
+                self._activate(market, payload)
             else:
                 result = runtime._input(market.worker, "book", payload, received=received)
                 market.worker[2]["sampled"] |= result["healthy"]
@@ -140,16 +128,27 @@ class DepthStream:
         while self.targets and not self.runtime.closing.is_set():
             targets = self.targets
             for symbol, market in tuple(active.items()):
+                if market.preparing is not None:
+                    if targets.get(symbol) is not market:
+                        del active[symbol]
+                        self._retire(market, "unsubscribed")
+                    elif market.preparing.done():
+                        future, market.preparing = market.preparing, None
+                        try:
+                            market.worker = future.result()
+                        except Exception as error:
+                            self.runtime._stream_result(market, error=error)
+                            market.retry_at = time.monotonic() + 1
+                            del active[symbol]
+                            continue
+                        self._send(socket, "subscribe", symbol)
+                        market.sent_at = last_message = time.monotonic()
+                    continue
                 if not market.acknowledged:
                     continue
-                if targets.get(symbol) is market and market.preparing is not None:
-                    if market.preparing.done():
-                        self._ingest(market, "activate", "")
-                    continue
-                if targets.get(symbol) is market and market.worker is not None:
-                    if (self.runtime._needs_rotation(market.worker)
-                            or self.runtime.clock() >= market.worker[2]["next_metadata_ns"]):
-                        self._ingest(market, "rotate", "")
+                if (targets.get(symbol) is market and market.worker is not None
+                        and not self.runtime._needs_rotation(market.worker)
+                        and self.runtime.clock() < market.worker[2]["next_metadata_ns"]):
                     continue
                 self._send(socket, "unsubscribe", symbol)
                 del active[symbol]
@@ -159,16 +158,15 @@ class DepthStream:
                     break
                 if symbol in active or time.monotonic() < market.retry_at:
                     continue
-                self._send(socket, "subscribe", symbol)
+                market.preparing = self.runtime.executor.submit(self._prepare, market)
                 active[symbol] = market
                 market.acknowledged = False
-                market.sent_at = time.monotonic()
-            if any(not m.acknowledged and time.monotonic() - m.sent_at >= 5 for m in active.values()):
+            if any(m.preparing is None and not m.acknowledged and time.monotonic() - m.sent_at >= 5 for m in active.values()):
                 raise TimeoutError("public depth subscription acknowledgement timed out")
             try:
                 payload = socket.recv(timeout=.25)
             except TimeoutError:
-                if time.monotonic() - last_message >= 15:
+                if any(m.preparing is None for m in active.values()) and time.monotonic() - last_message >= 15:
                     raise TimeoutError("public depth connection idle")
                 continue
             received = self.runtime.clock(), self.runtime.utc_clock()
@@ -181,7 +179,7 @@ class DepthStream:
                 market.acknowledged = True
                 if self.targets.get(symbol) is market:
                     self._ingest(market, operation, payload)
-            elif operation == "book" and market.worker is not None and self.targets.get(symbol) is market:
+            elif operation == "book" and market.acknowledged and market.worker is not None and self.targets.get(symbol) is market:
                 self._ingest(market, operation, payload, received)
 
     def _run(self):
