@@ -122,14 +122,23 @@ fn exercise(init: std.process.Init, python: []const u8, executable_gateway: ?[]c
     defer if (remote) |*process| process.close(init.io);
 
     try store.dir.rename("fees-2.json", store.dir, "manual-fees.json", io);
-    for (1..4) |step| {
-        if (step == 3) try store.dir.rename("fees-3.json", store.dir, "manual-fees.json", io);
+    for (1..6) |step| {
+        const approval_path = "approved-evaluations/98765.json";
+        switch (step) {
+            2 => try store.dir.rename("evaluation-expired.json", store.dir, approval_path, io),
+            3 => try store.dir.rename("evaluation-old-fees.json", store.dir, approval_path, io),
+            5 => {
+                try store.dir.rename("fees-3.json", store.dir, "manual-fees.json", io);
+                try store.dir.rename("evaluation-current.json", store.dir, approval_path, io);
+            },
+            else => {},
+        }
         const before = owner.shard.authoritativeBarrier();
         try publishTrade(owner, host, step);
-        if (step < 3) try std.testing.expectEqual(before + 1, owner.shard.authoritativeBarrier());
-        if (step == 3 and owner.shard.oms.order_count != 2)
+        if (step < 5) try std.testing.expectEqual(before + 1, owner.shard.authoritativeBarrier());
+        if (step == 5 and owner.shard.oms.order_count != 2)
             std.debug.print("opening rejected: {s}\n", .{@tagName(owner.shard.last_reject_reason)});
-        try std.testing.expectEqual(@as(u16, if (step == 3) 2 else 0), owner.shard.oms.order_count);
+        try std.testing.expectEqual(@as(u16, if (step == 5) 2 else 0), owner.shard.oms.order_count);
     }
     const first_sequence = 7;
     try std.testing.expect(owner.shard.cycles.find(9, first_sequence) != null);
@@ -160,7 +169,8 @@ fn exercise(init: std.process.Init, python: []const u8, executable_gateway: ?[]c
         // dispatch outcomes and partial execution before terminal reports.
         try owner.checkpoint();
     } else try fillPair(gpa, owner, gateway, &adapters, approved.request.legs, false);
-    try publishTrade(owner, host, 4);
+    try store.dir.rename("evaluation-waiting.json", store.dir, "approved-evaluations/98765.json", io);
+    try publishTrade(owner, host, 6);
     try std.testing.expectEqual(@as(u16, 4), owner.shard.oms.order_count);
     if (builtin.os.tag == .linux and remote != null)
         try remote.?.fillPair(gpa, owner, approved.request.legs, true)

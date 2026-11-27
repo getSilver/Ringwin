@@ -26,6 +26,8 @@ from test_arbitrage_evaluation import T
 
 class ConsoleTests(unittest.TestCase):
     def test_authenticated_approval_maps_only_the_selected_demo_testnet_route(self):
+        from opportunity_scanner.approved_evaluation import read_approved_evaluation
+        from opportunity_scanner.scanner_event_history import DAY_MS
         from verify_production_strategy_web import child, relay_strategy_reads
         from verify_scanner_console import canonical_fixture, PASSPHRASE, ROOT
         from strategy_host import encode_depth_snapshot
@@ -54,8 +56,11 @@ class ConsoleTests(unittest.TestCase):
             other = replace(a, rules=replace(a.rules, instrument=105), book=encode_depth_snapshot(book))
             observation_rows = observations + (other,)
             now = [T]
-            console = c.ScannerConsole(c.CanonicalSource(observation_rows), c.History(clock=lambda: 1000),
-                clock=lambda: now[0], wall_clock=lambda: 1000)
+            wall_ms = [time.time_ns() // 1_000_000 - 3*DAY_MS]
+            wall_clock = lambda: wall_ms[0]
+            history = c.History(clock=wall_clock, event_path=Path(directory, "scanner-history.sqlite3"))
+            console = c.ScannerConsole(c.CanonicalSource(observation_rows), history,
+                clock=lambda: now[0], wall_clock=wall_clock)
             self.addCleanup(console.close)
             commands = control_plane.CommandServer(b"s"*32)
             self.addCleanup(commands.close)
@@ -110,6 +115,7 @@ class ConsoleTests(unittest.TestCase):
 
             worker = threading.Thread(target=relay, daemon=True)
             worker.start()
+            restarted = None
             try:
                 self.assertTrue(ready.wait(30), errors)
                 self.assertEqual(post("approval_targets", headers={})[0], 401)
@@ -131,10 +137,29 @@ class ConsoleTests(unittest.TestCase):
                 self.assertTrue(any(row["pair"][0][-1] == "105" for row in candidates))
                 mapping = Path(directory, "scanner-trading-instruments.json")
                 mapping.write_text(json.dumps({"1:demo:201": {"instrument": "103", "account": "20"}}))
-                selection = dict(identity="100", candidate_id=candidate["id"], strategy_identity="9",
+                live_selection = dict(identity="102", candidate_id=candidate["id"], strategy_identity="9",
                     portfolio_identity="10", expected_config_version="1", expected_core_version=None, enabled=True,
                     evaluation=dict(session=run["session"], **{key: candidate[key] for key in
                         ("scenario_digest", "data_cutoff_ns", "valid_until_ns")}))
+                initial_page = post("history", dict(window_ms=DAY_MS, limit=1))[1]["result"]
+                recorded, = initial_page["rows"]
+                self.assertEqual(recorded["payload"]["candidate"]["id"], candidate["id"])
+                self.assertFalse(initial_page["coverage_complete"])
+                self.assertIsNone(initial_page["next_cursor"])
+
+                console.publish(run["session"], 2, observation_rows, (plan,), at_ns=T, input_versions=versions)
+                status, result = post("approve", live_selection)
+                self.assertEqual(status, 400)
+                self.assertIn("evaluation changed", result["error"])
+                now[0] = T+5
+                status, result = post("approve", live_selection)
+                self.assertEqual(status, 400)
+                self.assertIn("expired", result["error"])
+                self.assertEqual(post("stop")[0], 200)
+                self.assertEqual(console.view()["snapshot"]["candidates"], [])
+
+                selection = {key: value for key, value in live_selection.items() if key not in ("candidate_id", "evaluation")}
+                selection.update(identity="100", event_identity=recorded["identity"])
                 self.assertEqual(post("approve", selection, headers={"Cookie": headers["Cookie"]})[0], 403)
                 status, result = post("approve", selection)
                 self.assertEqual(status, 200, result)
@@ -147,18 +172,29 @@ class ConsoleTests(unittest.TestCase):
                 self.assertEqual(post("approval_status", "100")[1]["result"], receipt)
                 mapping.unlink()
                 self.assertEqual(post("approve", dict(selection, identity="101"))[1]["result"]["reason"], "UnmappedPairFirstLeg")
-                console.publish(run["session"], 2, observation_rows, (plan,), at_ns=T, input_versions=versions)
-                status, result = post("approve", dict(selection, identity="102"))
-                self.assertEqual(status, 400)
-                self.assertIn("evaluation changed", result["error"])
-                now[0] = T+5
-                replacement, = [row for row in console.view()["snapshot"]["candidates"] if row["status"] == "evaluated"]
-                self.assertEqual(replacement["id"], candidate["id"])
-                status, result = post("approve", dict(selection, identity="103"))
-                self.assertEqual(status, 400)
-                self.assertIn("expired", result["error"])
+
+                delivery = Path(directory, "approved-evaluations", "100.json")
+                current = lambda: read_approved_evaluation(delivery, strategy_identity=9, clock=lambda: now[0])
+                self.assertIsNone(current())
+                now[0] = T
+                run = post("start")[1]["result"]
+                wall_ms[0] += 2*DAY_MS
+                console.publish(run["session"], 1, observation_rows, (plan,), at_ns=T, input_versions=versions)
+                portfolio, evaluation, approved_pair = current()
+                self.assertEqual((portfolio, approved_pair), (10, pair))
+                self.assertNotEqual(evaluation["valid_until_ns"], candidate["valid_until_ns"])
+                page = post("history", dict(window_ms=15*DAY_MS, limit=1))[1]["result"]
+                self.assertIsNotNone(page["next_cursor"])
+                first, = page["rows"]
+                now[0] = int(evaluation["valid_until_ns"])
+                self.assertIsNone(current())
                 self.assertEqual(post("stop")[0], 200)
-                self.assertEqual(console.view()["snapshot"]["candidates"], [])
+                second = post("history", dict(cursor=page["next_cursor"], limit=1))[1]["result"]
+                self.assertEqual(second["window_end_wall_ms"], page["window_end_wall_ms"])
+                self.assertIsNone(second["next_cursor"])
+                self.assertIsNone(second["rows"][0]["ended_ns"])
+                self.assertNotEqual(first["identity"], second["rows"][0]["identity"])
+                console.close()
 
                 server.shutdown()
                 server.server_close()
@@ -166,7 +202,6 @@ class ConsoleTests(unittest.TestCase):
                 restarted_at = int(time.time()) + owner_session.TOTP_STEP
                 restarted = control_plane_web.ControlPlaneApp(directory, commands,
                     engine_strategy_authority=authority, clock=lambda: restarted_at)
-                self.addCleanup(restarted.scanner_runtime.close)
                 server = control_plane_web.serve(restarted)
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
@@ -174,6 +209,13 @@ class ConsoleTests(unittest.TestCase):
                     owner_session.totp_at(restarted.totp.read_secret(), restarted_at), "offline-restart")
                 self.assertEqual(status, 200)
                 headers = {"Cookie": "owner_session=" + session["session_token"], "X-Owner-CSRF": session["csrf_token"]}
+                restored = post("history", dict(window_ms=15*DAY_MS), headers=headers)[1]["result"]
+                self.assertIn(first["identity"], [row["identity"] for row in restored["rows"]])
+                self.assertEqual(post("history", dict(window_ms=DAY_MS), headers=headers)[1]["result"]["rows"], [])
+                restarted.scanner_runtime.utc_clock = lambda: (wall_ms[0] + 16*DAY_MS)*1_000_000
+                expired = post("history", dict(window_ms=15*DAY_MS), headers=headers)[1]["result"]
+                self.assertEqual(expired["rows"], [])
+                self.assertIsNone(current())
                 client = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
                 try:
                     client.request("GET", "/api/strategy-instances", headers=headers)
@@ -207,6 +249,9 @@ class ConsoleTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+                if restarted is not None:
+                    restarted.scanner_runtime.close()
+                console.close()
                 web.close()
                 worker.join(timeout=5)
 

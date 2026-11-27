@@ -9,7 +9,7 @@ import time
 import control_plane
 import control_plane_web
 import owner_session
-from test_scanner_integration import ProtocolTransport, DynamicOkxTransport, DynamicHyperliquidTransport, RefreshTransport
+from test_scanner_integration import ProtocolTransport, DynamicOkxTransport, DynamicHyperliquidTransport, RefreshTransport, registered_assets
 from opportunity_scanner.scanner_runtime import DEFAULT_SCANNER_ADAPTERS, OkxScannerAdapter
 from unittest.mock import patch
 
@@ -69,7 +69,8 @@ def main():
         owner_time=int(time.time())
         def assemble():
             with patch("opportunity_scanner.scanner_runtime.PublicTransport", return_value=transport):
-                application=control_plane_web.ControlPlaneApp(directory,channel,ui_path=args.ui,clock=lambda:owner_time,scanner_adapters=adapters)
+                application=control_plane_web.ControlPlaneApp(directory,channel,ui_path=args.ui,clock=lambda:owner_time,
+                    scanner_adapters=adapters,asset_provider=registered_assets)
             feeds=application.scanner_runtime
             feeds.closing.set()
             feeds.thread.join(timeout=15)

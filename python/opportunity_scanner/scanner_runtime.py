@@ -518,7 +518,9 @@ class ScannerRuntime:
         self.completed_rounds = 0
         self.executor = ThreadPoolExecutor(max_workers=ACTIVE_BOOKS, thread_name_prefix="scanner-market")
         self.cursor = self.dispatch = 0
-        self.console = ScannerConsole(self.source, History(), clock=clock,
+        wall_clock = lambda: self.utc_clock() // 1_000_000
+        history = History(clock=wall_clock, event_path=self.directory/"scanner-history.sqlite3")
+        self.console = ScannerConsole(self.source, history, clock=clock, wall_clock=wall_clock,
             config_path=self.directory/"scanner-config.json")
         self.console.fee_schedules = self.fees
         self.closing = threading.Event()
@@ -1694,6 +1696,9 @@ class ScannerRuntime:
     def _publish(self):
         # Scope changes and publication serialize on the console lock.
         with self.console.lock:
+            if self.console.shutdown.is_set():
+                return
+            self.console.history.maintain()
             if self.console.desired == "running" and not self.console.settings_pending:
                 session = self.console.session
                 selected_ids = self.console._selected()

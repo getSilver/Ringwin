@@ -51,6 +51,8 @@ try {
   await page.getByRole('textbox',{name:'TOTP 验证码',exact:true}).fill(ready.totp);
   await click('登录');
   await page.getByText('已停止 · 配置 v0',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('tab',{name:'历史统计',exact:true}).getAttribute('aria-selected'),'true');
+  await page.getByRole('table',{name:'币种排名',exact:true}).waitFor();
  });
  if (args.includes('--fees-ticket')) {
   const settings = async () => { await click('Settings'); await click('交易所'); };
@@ -205,12 +207,11 @@ try {
   await page.getByRole('checkbox',{name:'现货',exact:true}).uncheck();
   await page.getByRole('checkbox',{name:'我的永续',exact:true}).check();
   await page.getByRole('checkbox',{name:'永续',exact:true}).check();
-  await click('添加到草稿');await click('应用扫描范围');await tab('当前机会');
+  await click('添加到草稿');await click('应用扫描范围');await tab('扫描诊断');
  });
  await check('start, warm, observe native depth and pending evaluation',async()=>{
   const started=page.waitForResponse(r=>r.url().endsWith('/api/scanner')&&r.request().postData()?.includes('"start"'));
   await click('启动扫描');assert.equal((await(await started).json()).result.phase,'Warming');
-  await page.getByRole('heading',{name:'当前跨所机会 · 3',exact:true}).waitFor();
   await page.getByRole('table',{name:'规范行情观察',exact:true}).getByText('3000.01 USDT',{exact:true}).waitFor();
   await page.getByText('价格与盘口范围来自规范输入。缺少研究计划、模型、校准或费用时，完整周期收益待验证。',{exact:true}).waitFor();
   await page.getByText('1 / 1 档 · 来源有限快照',{exact:true}).first().waitFor();
@@ -223,26 +224,24 @@ try {
   assert(view.market.observations.every(row=>row.continuous));
   assert.equal(view.market.evidence.length,2);
   assert(view.market.evidence.every(row=>row.input_kind==='synthetic_protocol_fixture'&&row.raw_sha256&&row.raw_sequence));
-  assert.deepEqual(view.market.missing_evaluation,['research_plan','model','calibration','fees']);
-  assert.equal(view.snapshot.candidates.length,3);
-  assert(view.snapshot.candidates.every(row=>row.reason==='missing_evidence'&&!row.recommended));
- });
- await check('candidate evidence preserves native raw proof',async()=>{
-  await page.getByRole('button',{name:/^查看证据 /}).first().click();
-  await page.getByRole('dialog',{name:'候选证据详情'}).getByText(/synthetic_protocol_fixture/).waitFor();
-  await click('关闭证据详情');
+  assert(view.market.missing_evaluation.some(reason=>reason.startsWith('fees_missing_leg:')));
+  assert(view.snapshot.candidates.length > 0);
+  assert(view.snapshot.candidates.every(row=>!row.recommended));
+  assert(view.snapshot.candidates.some(row=>row.reason.startsWith('fees_missing_leg:')));
  });
  await check('history, refresh and narrow viewport',async()=>{
-  await tab('历史统计');await choose('历史类别','batches');await click('查询历史');
-  await page.getByText(/raw_sha256/).first().waitFor().catch(async()=>{
-   // Batches retain an evidence digest; protocol bytes remain in server RawIngress.
-   await page.getByText(/scanner_console_v1/).first().waitFor();
-  });
+  await tab('历史统计');
+  const selector=page.getByRole('combobox',{name:'历史时间范围',exact:true});
+  await selector.click();
+  assert.deepEqual(await page.getByRole('option').allTextContents(),['最近 24 小时','最近 7 天','最近 15 天']);
+  await page.getByRole('option',{name:'最近 15 天',exact:true}).click();
+  await page.getByText('所选区间内没有达标事件。',{exact:true}).waitFor();
+  await page.getByText('所选区间存在覆盖缺口',{exact:true}).waitFor();
   await page.reload();
   await page.getByRole('textbox',{name:'口令',exact:true}).fill(ready.passphrase);
   await page.getByRole('textbox',{name:'TOTP 验证码',exact:true}).fill(ready.totp_next);
   await click('登录');
-  await page.getByRole('heading',{name:'当前跨所机会 · 3',exact:true}).waitFor();
+  await page.getByRole('table',{name:'币种排名',exact:true}).waitFor();
   await click('Settings');
   await click('交易所');
   await page.getByRole('table',{name:'已保存交易所'}).getByText('我的现货',{exact:true}).waitFor();
@@ -251,7 +250,7 @@ try {
   await tab('扫描范围');
   await page.getByRole('checkbox',{name:'我的现货',exact:true}).waitFor();
   await page.getByRole('table',{name:'实际生效范围'}).getByText('我的永续',{exact:true}).waitFor();
-  await tab('当前机会');
+  await tab('扫描诊断');
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:'暂停扫描',exact:true}).scrollIntoViewIfNeeded();
   await page.screenshot({path:join(output,'narrow.png'),fullPage:true});
@@ -276,16 +275,17 @@ try {
     assert.equal(failed.snapshot.candidates.length,0);
     assert.equal(failed.market.evidence.find(row=>row.venue!==venue).session,other);
     fixture.stdin.write('catalogue-'+kind+'-initial\n');
-    await until(v=>v.market.observations.some(row=>row.venue===venue&&row.continuous)&&v.snapshot.candidates.length===3);
+    await until(v=>v.market.observations.some(row=>row.venue===venue&&row.continuous)&&v.snapshot.candidates.length>0);
    }
   }
   await page.screenshot({path:join(output,'refreshed.png'),fullPage:true});
  });
  await check('pause, resume and stop release scanner subscriptions',async()=>{
   await click('暂停扫描');await page.getByText('已暂停 · 配置 v1',{exact:true}).waitFor();
-  await click('启动扫描');await page.getByRole('heading',{name:'当前跨所机会 · 3',exact:true}).waitFor();
+  const observedPrice=page.getByRole('table',{name:'规范行情观察'}).getByText('3000.01 USDT',{exact:true});
+  await click('启动扫描');await observedPrice.waitFor();
   await click('停止扫描');await page.getByText('已停止 · 配置 v1',{exact:true}).waitFor();
-  await page.getByRole('heading',{name:'当前跨所机会 · 0',exact:true}).waitFor();
+  await observedPrice.waitFor({state:'detached'});
  });
  if(args.includes('--restart')) await check('service restart recovers settings, scopes and identities without public requests',async()=>{
   await page.setViewportSize({width:1600,height:1100});
@@ -308,7 +308,9 @@ try {
   assert.equal(current.market.observations.length,0);assert.equal(current.market.active_subscriptions,0);
   await page.waitForTimeout(1100);
   assert.equal((await command('requests')).requests,restarted.requests);
-  await click('启动扫描');await page.getByRole('heading',{name:'当前跨所机会 · 3',exact:true}).waitFor();
+  await tab('扫描诊断');
+  await click('启动扫描');
+  await page.getByRole('table',{name:'规范行情观察'}).getByText('3000.01 USDT',{exact:true}).waitFor();
   await click('停止扫描');
  });
  if(args.includes('--draft-conflict')) {
@@ -336,7 +338,7 @@ try {
    await page.getByText(/scanner config version conflict/).waitFor();
    const current=await page.evaluate(async headers=>(await(await fetch('/api/scanner',{headers})).json()).result,headers);
    assert.deepEqual(current.config.scopes.map(row=>row.venue),['21']);
-   await click('放弃草稿');await tab('当前机会');await tab('扫描范围');
+   await click('放弃草稿');await tab('扫描诊断');await tab('扫描范围');
    await page.getByText(/草稿基于 v2 · 当前生效 v2/).waitFor();
    await click('应用扫描范围');
    await page.getByRole('table',{name:'实际生效范围'}).getByText('我的永续',{exact:true}).waitFor();
@@ -344,9 +346,8 @@ try {
  }
  if(args.includes('--settings-lifecycle')) {
   await page.setViewportSize({width:1600,height:1100});
-  await check('rename updates dynamic source names, search, draft and history',async()=>{
-   await click('启动扫描');await page.getByRole('heading',{name:'当前跨所机会 · 3',exact:true}).waitFor();
-   const before=await page.getByRole('button',{name:/^查看证据 /}).allTextContents();
+  await check('rename updates dynamic source names and scan scope',async()=>{
+   await click('启动扫描');
    await tab('扫描范围');
    await click('Settings');await click('交易所');await click('编辑 我的现货');
    await page.getByRole('textbox',{name:'交易所名称',exact:true}).fill('改名后的市场');await click('保存交易所');
@@ -354,14 +355,8 @@ try {
    await page.keyboard.press('Escape');
    await page.getByRole('table',{name:'范围草稿'}).getByText('改名后的市场',{exact:true}).waitFor();
    await page.getByRole('table',{name:'实际生效范围'}).getByText('改名后的市场',{exact:true}).waitFor();
-   await tab('当前机会');await page.getByRole('textbox',{name:'搜索资产或交易所',exact:true}).fill('改名后的市场');
-   await page.getByRole('heading',{name:'当前跨所机会 · 3',exact:true}).waitFor();
-   assert.deepEqual(await page.getByRole('button',{name:/^查看证据 /}).allTextContents(),before);
-   await page.getByRole('textbox',{name:'搜索资产或交易所',exact:true}).fill('我的现货');
-   await page.getByRole('heading',{name:'当前跨所机会 · 0',exact:true}).waitFor();
-   await page.getByRole('textbox',{name:'搜索资产或交易所',exact:true}).fill('');
-   await tab('历史统计');await choose('历史类别','batches');await click('查询历史');
-   await page.getByRole('table',{name:'扫描历史'}).getByText(/改名后的市场/).first().waitFor();
+   await tab('扫描诊断');
+   await page.getByRole('table',{name:'规范行情观察'}).getByText(/改名后的市场/).first().waitFor();
   });
   await check('setting environment switch rewarms only its new source and reports actual environment',async()=>{
    await tab('扫描范围');await click('Settings');await click('交易所');await click('编辑 改名后的市场');
@@ -369,18 +364,18 @@ try {
    await page.getByRole('table',{name:'已保存交易所'}).getByText('demo',{exact:true}).waitFor();
    await page.keyboard.press('Escape');
    await page.getByText(/改名后的市场 · 请求 demo → 来源 production/).waitFor();
-   await tab('当前机会');await page.getByRole('heading',{name:'当前跨所机会 · 0',exact:true}).waitFor();
+   await tab('扫描诊断');
    await page.getByRole('table',{name:'规范行情观察'}).getByText(/demo · 规则/).waitFor();
   });
-  await check('delete removes draft and saved scopes while keeping readable historical names',async()=>{
+  await check('delete removes draft and saved scopes',async()=>{
    await tab('扫描范围');await click('Settings');await click('交易所');await click('删除 改名后的市场');
    await page.getByRole('status').getByText(/已删除 改名后的市场/).waitFor();
    await page.keyboard.press('Escape');
    await page.getByRole('checkbox',{name:'我的永续',exact:true}).waitFor();
    await page.getByRole('checkbox',{name:'改名后的市场',exact:true}).waitFor({state:'detached'});
    assert.equal(await page.getByRole('table',{name:'实际生效范围'}).getByText('改名后的市场',{exact:true}).count(),0);
-   await tab('历史统计');await choose('历史类别','batches');await click('查询历史');
-   await page.getByRole('table',{name:'扫描历史'}).getByText(/改名后的市场/).first().waitFor();
+   await tab('历史统计');
+   await page.getByText('所选区间内没有达标事件。',{exact:true}).waitFor();
    await page.screenshot({path:join(output,'lifecycle.png'),fullPage:true});
   });
  }

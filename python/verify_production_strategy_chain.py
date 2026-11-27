@@ -31,6 +31,7 @@ def approve_dual_ioc(state):
     import control_plane_node
     import control_plane_web
     from opportunity_scanner.scanner_console import CanonicalSource, History, ScannerConsole
+    from opportunity_scanner.scanner_event_history import DAY_MS
     from test_arbitrage_evaluation import T
     from verify_scanner_console import canonical_fixture
 
@@ -49,7 +50,8 @@ def approve_dual_ioc(state):
         worker = threading.Thread(target=relay_strategy_reads, args=(relay, WriterPipe()),
                                   kwargs={"pair_approval": True}, daemon=True)
         worker.start()
-        console = ScannerConsole(CanonicalSource(observations), History(clock=lambda: 1000), clock=lambda: T)
+        history = History(event_path=state / "scanner-history.sqlite3")
+        console = ScannerConsole(CanonicalSource(observations), history, clock=lambda: T)
         commands = control_plane.CommandServer(b"offline" * 8)
         try:
             adapters = tuple(SimpleNamespace(settings=lambda venue=venue: dict(
@@ -95,11 +97,10 @@ def approve_dual_ioc(state):
                 versioned_plan = replace(plan, fee_version="1")
                 console.publish(session, 1, observations, (versioned_plan,), at_ns=T,
                     input_versions={plan.policy.scope: {str(plan.policy.original_base): {"fees": "1"}}})
-                row, = [row for row in console.view()["snapshot"]["candidates"] if row["status"] == "evaluated"]
-                receipt = scan("approve", dict(identity="98765", candidate_id=row["id"], strategy_identity="9",
-                    portfolio_identity="10", expected_config_version="1", expected_core_version=None, enabled=True,
-                    evaluation=dict(session=session, **{key: row[key] for key in
-                        ("scenario_digest", "data_cutoff_ns", "valid_until_ns")})))
+                scan("stop")
+                event, = scan("history", dict(window_ms=DAY_MS))["rows"]
+                receipt = scan("approve", dict(identity="98765", event_identity=event["identity"], strategy_identity="9",
+                    portfolio_identity="10", expected_config_version="1", expected_core_version=None, enabled=True))
                 assert receipt["status"] == "accepted", receipt
                 assert [int(leg["account"], 16) for leg in receipt["pair"]["legs"]] == [20, 30], receipt
                 print(f"dual_ioc_web: identity={receipt['identity']} writer_barrier={receipt['barrier']}", file=sys.stderr)
@@ -215,6 +216,7 @@ from strategy_api import OrderQuery
 from opportunity_scanner.approved_evaluation import read_approved_evaluation
 from strategies.cross_venue.arbitrage_cycle import Action, Cycle, Intent
 from test_arbitrage_cycle import with_price_units
+from test_arbitrage_evaluation import T
 from test_strategy_cycle_recovery import CORE_UTC, core_plan
 
 
@@ -224,18 +226,14 @@ def validate_config(config):
 
 def create(context, config):
     paths = json.loads(config)
-    approved = read_approved_evaluation(paths["approval"], strategy_identity=int(context.strategy_identity, 16))
-    refreshed = json.loads(Path(paths["refreshed"]).read_bytes())
-    assert refreshed["id"] == approved[1]["id"] and refreshed["status"] == "evaluated"
-    return Strategy(*approved, refreshed)
+    return Strategy(paths["approval"], int(context.strategy_identity, 16), paths["portfolio"])
 
 
 class Strategy:
-    def __init__(self, portfolio, evaluated, pair, refreshed):
+    def __init__(self, approval, strategy, portfolio):
+        self.approval = approval
+        self.strategy = strategy
         self.portfolio = portfolio
-        self.evaluated = evaluated
-        self.pair = pair
-        self.refreshed = refreshed
 
     def validate(self):
         assert self.next_intent_sequence >= 7
@@ -244,9 +242,13 @@ class Strategy:
         saved = json.loads(state)
         self.next_intent_sequence = saved["next"]
         self.step = saved.get("step", 0)
+        self.opening = saved.get("opening")
 
     def snapshot(self):
-        return json.dumps({"next": self.next_intent_sequence, "step": self.step}, separators=(",", ":")).encode()
+        state = {"next": self.next_intent_sequence, "step": self.step}
+        if self.opening is not None:
+            state["opening"] = self.opening
+        return json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
 
     def on_event(self, event):
         if event.event_type == 9:
@@ -257,16 +259,24 @@ class Strategy:
             return tuple(OrderQuery(cycle["first_sequence"], order["intent_sequence"])
                          for order in cycle["orders"] if order["state"] == "unknown")
         assert event.event_type == 8
-        self.step += 1
         trigger = decode_market_trade(event.payload_bytes)["trade_identity"]
-        reducing = trigger == 4
+        reducing = trigger == 6
+        if reducing:
+            evaluation, pair = self.opening
+        else:
+            current = read_approved_evaluation(self.approval, strategy_identity=self.strategy, clock=lambda: T+5)
+            if current is None:
+                return ()
+            portfolio, evaluation, pair = current
+            assert portfolio == self.portfolio
+            self.opening = [{key: evaluation[key] for key in ("model_hash", "target_atoms")}, pair]
+        self.step += 1
         assert self.step == (2 if reducing else 1), "fee rejection advanced private state"
         plan = core_plan()
-        evaluation = self.refreshed if trigger >= 3 else self.evaluated
-        direction = self.pair["direction"]
+        direction = pair["direction"]
         legs = tuple(replace(leg, account=int(bound["account"], 16), direction=direction if index == 0 else -direction,
             rules=replace(leg.rules, instrument=int(bound["instrument"], 16), version=2))
-            for index, (leg, bound) in enumerate(zip(plan.legs, self.pair["legs"])))
+            for index, (leg, bound) in enumerate(zip(plan.legs, pair["legs"])))
         plan = replace(plan, portfolio=self.portfolio, legs=legs, first_sequence=self.next_intent_sequence,
             policy=replace(plan.policy, direction=direction, model_hash=evaluation["model_hash"]),
             entry_limits=(100, 100), target_atoms=int(evaluation["target_atoms"]))
@@ -277,8 +287,8 @@ class Strategy:
         else:
             action = Cycle(plan).start(cursor=event.sequence, at_ns=CORE_UTC)
         self.next_intent_sequence += len(action.intents)
-        version = "2" if trigger == 2 else evaluation["input_versions"]["fees"]
-        return (with_price_units(action, base_scale=4).package_output(fee_version=None if reducing else version),)
+        version = None if reducing else "2" if trigger == 4 else evaluation["input_versions"]["fees"]
+        return (with_price_units(action, base_scale=4).package_output(fee_version=version),)
 '''
 
 
@@ -375,8 +385,7 @@ def configure_host(core, root, cursor, *, bad_ack=False, dual_ioc=False, order_q
                    scopes=[dict(exchange_account=f"{20:032x}", instrument=f"{101:032x}")])
     if dual_ioc:
         binding["scopes"].append(dict(exchange_account=f"{30:032x}", instrument=f"{102:032x}"))
-        config = strategy_package.canonical(dict(approval=str(root / "approved-evaluations" / "98765.json"),
-                                                 refreshed=str(root / "refreshed-evaluation.json")))
+        config = strategy_package.canonical(dict(approval=str(root / "approved-evaluations" / "98765.json"), portfolio=10))
         binding.update(config_json=config.decode("ascii"), config_sha256=hashlib.sha256(config).hexdigest())
     manifest = dict(entrypoint="acceptance_strategy:create",
                     compatibility=dict(python_abi=strategy_host.PYTHON_ABI,
@@ -463,22 +472,32 @@ host.run(sys.argv[3], tuple(map(int, sys.argv[5:])))
         for index, revision in enumerate((rows[:1], rows), 1):
             fees.save(dict(expected_version=str(index), rows=revision))
             shutil.copyfile(path, root / f"fees-{index + 1}.json")
-        from opportunity_scanner.arbitrage_scanner import scan
+        from opportunity_scanner.scanner_console import CanonicalSource, History, ScannerConsole
         from test_arbitrage_evaluation import T
         from verify_scanner_console import canonical_fixture
 
         observations, plan = canonical_fixture(environments=("simulation", "simulation"), mixed_stablecoins=True)
         assert fees.view()["version"] == "3"
-        # The complete revision restores the two no-fee schedules used by the
-        # offline evaluation. Verify both before re-evaluating its economics.
         current_rules = [fees.rule(observation) for observation in observations]
         assert all(rule.maker_ppm == rule.taker_ppm == 0 for rule in current_rules)
-        plan = replace(plan, fee_version="3")
-        result = scan(observations, (plan,), at_ns=T, cursor=2, max_age_ns=1000,
-                      max_skew_ns=1000, input_versions={plan.policy.scope:
-                          {str(plan.policy.original_base): {"fees": "3"}}})
-        evaluated, = [row for row in result["candidates"] if row["status"] == "evaluated"]
-        (root / "refreshed-evaluation.json").write_bytes(strategy_package.canonical(evaluated))
+        approval = root / "approved-evaluations" / "98765.json"
+        console = ScannerConsole(CanonicalSource(observations), History(), clock=lambda: T,
+                                 config_path=root / "scanner-config.json")
+        try:
+            for filename, fee, valid_until in (
+                ("evaluation-expired.json", "1", T+5),
+                ("evaluation-old-fees.json", "1", plan.valid_until_ns),
+                ("evaluation-current.json", "3", plan.valid_until_ns),
+            ):
+                session = console.start()["session"]
+                console.publish(session, 1, observations, (replace(plan, fee_version=fee, valid_until_ns=valid_until),),
+                                at_ns=T, input_versions={plan.policy.scope: {str(plan.policy.original_base): {"fees": fee}}})
+                assert json.loads(approval.read_bytes())["evaluation"] is not None
+                shutil.copyfile(approval, root / filename)
+                console.stop()
+        finally:
+            console.close()
+        shutil.copyfile(approval, root / "evaluation-waiting.json")
         shutil.copyfile(root / "fees-1.json", path)
     config_path.write_bytes(strategy_package.canonical(config))
 

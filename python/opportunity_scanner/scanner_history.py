@@ -1,8 +1,4 @@
-"""Bounded rolling 24-hour scanner projections in process memory.
-
-Restart clears these derived records. Core trading facts and approvals still
-belong to DurableStore. Batch/replay caches may be shorter than event history.
-"""
+"""Scanner history with durable events and bounded diagnostic caches."""
 from collections import OrderedDict
 import hashlib
 import json
@@ -10,7 +6,7 @@ import secrets
 from threading import RLock
 import time
 
-WINDOW_MS = 86_400_000
+from opportunity_scanner.scanner_event_history import DAY_MS as WINDOW_MS, EventHistory, RETENTION_MS
 
 
 def encoded(value):
@@ -24,7 +20,7 @@ def detached(value):
 class History:
     def __init__(self, *, clock=lambda: time.time_ns()//1_000_000, max_records=50_000,
                  max_bytes=64*1024*1024, max_batches=2048, max_evidence_bytes=16*1024*1024,
-                 max_requests=1024):
+                 max_requests=1024, event_path=None):
         for value in (max_records, max_bytes, max_batches, max_evidence_bytes, max_requests):
             if type(value) is not int or value < 1:
                 raise ValueError("history memory capacity")
@@ -42,6 +38,7 @@ class History:
         self.config, self.gaps = None, []
         self.healthy, self.error, self.closed = True, "", False
         self.names = OrderedDict()
+        self.event_store = EventHistory(event_path) if event_path is not None else None
 
     def remember_names(self, settings):
         with self.lock:
@@ -83,7 +80,10 @@ class History:
 
     def _gap(self, now, reason):
         if not self.gaps or self.gaps[-1] != dict(wall_ms=now, reason=reason):
-            self.gaps.append(dict(wall_ms=now, reason=reason))
+            gap = dict(wall_ms=now, reason=reason)
+            if self.event_store is not None:
+                self.event_store.gap(gap)
+            self.gaps.append(gap)
         self.gaps = self.gaps[-64:]
 
     def _put(self, table, kind, identity, row):
@@ -106,7 +106,15 @@ class History:
             return
         self.last_pruned = now
         cutoff = now-WINDOW_MS
+        if self.event_store is not None:
+            self.event_store.prune(now)
         for table, kind in ((self.records, "records"), (self.batches, "batches"), (self.events, "events")):
+            if kind == "events" and self.event_store is not None:
+                for identity, row in list(table.items()):
+                    if row["last_wall_ms"] < now-RETENTION_MS:
+                        table.pop(identity)
+                        self.open_events.pop((row["session"], row["candidate"]))
+                continue
             for identity, row in list(table.items()):
                 if row.get("last_wall_ms", row["wall_ms"]) < cutoff:
                     self._drop(table, kind, identity)
@@ -120,13 +128,14 @@ class History:
         # Evict batch/replay material before losing event statistics.
         while len(self.batches) > self.max_batches:
             self._drop(self.batches, "batches", next(iter(self.batches)))
-        while self.bytes > self.max_bytes or len(self.records)+len(self.events)+len(self.batches) > self.max_records:
+        while self.bytes > self.max_bytes or len(self.records)+len(self.batches)+(len(self.events) if self.event_store is None else 0) > self.max_records:
             if self.batches:
                 self._drop(self.batches, "batches", next(iter(self.batches)))
             elif self.records:
                 self._drop(self.records, "records", next(iter(self.records)))
-                self._gap(now, "history_memory_capacity")
-            elif self.events:
+                if self.event_store is None:
+                    self._gap(now, "history_memory_capacity")
+            elif self.events and self.event_store is None:
                 self._drop(self.events, "events", next(iter(self.events)))
                 self._gap(now, "history_memory_capacity")
             else:
@@ -135,7 +144,8 @@ class History:
             self._drop_artifact(next(iter(self.artifacts)))
         while len(self.batch_heads) > self.max_records:
             self.batch_heads.pop(next(iter(self.batch_heads)))
-            self._gap(now, "history_memory_capacity")
+            if self.event_store is None:
+                self._gap(now, "history_memory_capacity")
 
     def _drop_artifact(self, digest):
         content, _ = self.artifacts.pop(digest)
@@ -156,6 +166,8 @@ class History:
                        wall_ms=now if wall_ms is None else wall_ms, payload=payload)
             if sources is not None:
                 row["sources"] = detached(sources)
+            if kind == "gaps" and self.event_store is not None:
+                self.event_store.gap(dict(payload, wall_ms=row["wall_ms"]))
             self._put(self.records, "records", key, row)
             if kind == "config":
                 self.config = payload
@@ -167,7 +179,7 @@ class History:
             self._now()
             return detached(self.config)
 
-    def batch(self, envelope, *, wall_ms, threshold, evidence):
+    def batch(self, envelope, *, wall_ms, threshold, evidence, observed=True, coverage=True):
         envelope, threshold, evidence = detached(envelope), detached(threshold), detached(evidence)
         for digest, content in evidence.items():
             if hashlib.sha256(content.encode()).hexdigest() != digest:
@@ -198,13 +210,15 @@ class History:
                 if sequence == head[0] and fingerprint == head[1]:
                     return
                 raise ValueError("history batch sequence conflict")
-            for (event_session, key), event_id in list(self.open_events.items()):
+            changed = {}
+            for (event_session, key), event_id in self.open_events.items():
                 if event_session != session:
                     continue
-                event = self.events[event_id]
+                event = dict(self.events[event_id])
                 if key in active:
-                    event["last_ns"], event["last_wall_ms"] = envelope["snapshot"]["at_ns"], wall_ms
-                    self._put(self.events, "events", event_id, event)
+                    if observed:
+                        event["last_ns"], event["last_wall_ms"] = envelope["snapshot"]["at_ns"], wall_ms
+                        changed[event_id] = event
                     active.pop(key)
                 else:
                     candidate = next((r for r in rows if r["id"] == event["payload"]["candidate"]["id"]), None)
@@ -212,17 +226,17 @@ class History:
                     natural = reason == "below_threshold"
                     event.update(ended_ns=envelope["snapshot"]["at_ns"] if natural else event["last_ns"],
                         last_wall_ms=wall_ms if natural else event["last_wall_ms"], end_reason=reason)
-                    self.open_events.pop((session, key))
-                    self._put(self.events, "events", event_id, event)
-            for key, row in active.items():
+                    changed[event_id] = event
+            for key, row in (active.items() if observed else ()):
                 event_id = hashlib.sha256((identity+key).encode()).hexdigest()
                 event = dict(identity=event_id, session=session, candidate=key,
                     started_ns=envelope["snapshot"]["at_ns"], last_ns=envelope["snapshot"]["at_ns"],
                     ended_ns=None, wall_ms=wall_ms, last_wall_ms=wall_ms, end_reason=None,
                     payload=dict(candidate=row, sources=envelope.get("sources", {}), threshold=threshold, representative="first_evaluation",
                                  config_version=envelope["config_version"], evidence=list(evidence)))
-                self._put(self.events, "events", event_id, event)
-                self.open_events[session, key] = event_id
+                changed[event_id] = event
+            self._commit_events(changed, observed_at=wall_ms if observed and coverage else None,
+                                interrupt=observed and not coverage)
             self._put(self.batches, "batches", identity, dict(kind="batches", identity=identity, session=session,
                 sequence=sequence, wall_ms=wall_ms, payload=envelope, threshold=threshold))
             self.batch_heads[session] = sequence, fingerprint, wall_ms
@@ -233,17 +247,69 @@ class History:
                 self.evidence_bytes += len(content.encode())
             self._trim(now)
 
+    def _commit_events(self, changed, *, observed_at=None, interrupt=True):
+        if self.event_store is not None:
+            store = self.event_store
+            with store.write():
+                for event in changed.values():
+                    store.save_event(event)
+                head = store.observe(observed_at) if observed_at is not None else store.coverage_head
+            store.coverage_head = None if interrupt else head
+            store.count += sum(identity not in self.events for identity in changed)
+        for identity, event in changed.items():
+            selector = event["session"], event["candidate"]
+            if event["ended_ns"] is None:
+                self.open_events[selector] = identity
+            else:
+                self.open_events.pop(selector, None)
+            if self.event_store is None:
+                self._put(self.events, "events", identity, event)
+            elif event["ended_ns"] is None:
+                self.events[identity] = event
+            else:
+                self.events.pop(identity, None)
+
     def interrupt(self, session, reason):
         with self.lock:
             now = self._now()
             self._prune(now)
-            for (event_session, key), event_id in list(self.open_events.items()):
+            changed = {}
+            for (event_session, _), event_id in self.open_events.items():
                 if event_session == session:
                     event = self.events[event_id]
-                    event.update(ended_ns=event["last_ns"], end_reason=reason)
-                    self._put(self.events, "events", event_id, event)
-                    self.open_events.pop((session, key))
+                    changed[event_id] = dict(event, ended_ns=event["last_ns"], end_reason=reason)
+            self._commit_events(changed)
             self._trim(now)
+
+    def maintain(self):
+        with self.lock:
+            self._prune(self._now())
+
+    def event(self, identity):
+        with self.lock:
+            now = self._now()
+            self._prune(now, force=True)
+            if self.event_store is not None:
+                return self.event_store.event(identity, now)
+            return detached(self.events.get(identity))
+
+    def cancel_page(self, cursor):
+        with self.lock:
+            if not isinstance(cursor, str):
+                raise ValueError("history cursor")
+            if self.event_store is not None:
+                self.event_store.cancel(cursor)
+
+    def page(self, **request):
+        with self.lock:
+            now = self._now()
+            self._prune(now)
+            if self.event_store is None:
+                raise OSError("persistent scanner history unavailable")
+            page = self.event_store.page(now, **request)
+            cutoff = page["window_start_wall_ms"]
+            page["rows"] = [self._event_view(row, cutoff) for row in page["rows"]]
+            return page
 
     def request(self, identity, request=None, response=None):
         # Keep operational idempotency state until restart; never evict pending
@@ -275,9 +341,10 @@ class History:
             for row in reversed(list(self.requests.values())):
                 request = row["request"]
                 original = request.get("selection", {})
-                if all(original.get(field) == selection.get(field) for field in
-                       ("candidate_id", "strategy_identity", "portfolio_identity")) and request.get("candidate"):
-                    return detached(request["candidate"])
+                candidate = request.get("candidate")
+                if candidate and candidate["id"] == selection["candidate_id"] and all(
+                        original.get(field) == selection.get(field) for field in ("strategy_identity", "portfolio_identity")):
+                    return detached(candidate)
             return None
 
     def artifact(self, digest):
@@ -290,7 +357,8 @@ class History:
         duration = max(0, int(row["ended_ns"] or row["last_ns"])-int(row["started_ns"]))
         item.update(right_censored=row["end_reason"] != "below_threshold", duration_ns=str(duration),
             started_before_window=row["wall_ms"] < cutoff,
-            window_duration_ns=str(min(duration, max(0, row["last_wall_ms"]-cutoff)*1_000_000)),
+            window_duration_ns=str(duration if row["wall_ms"] >= cutoff else
+                                   min(duration, max(0, row["last_wall_ms"]-cutoff)*1_000_000)),
             replayable=bool(row["payload"]["evidence"]) and all(d in self.artifacts for d in row["payload"]["evidence"]))
         return item
 
@@ -310,7 +378,7 @@ class History:
         with self.lock:
             now = self._now()
             self._prune(now, force=True)
-            source = self.events.values() if kind == "events" else self.batches.values() if kind == "batches" else (
+            source = self._event_rows(now) if kind == "events" else self.batches.values() if kind == "batches" else (
                 row for row in self.records.values() if row["kind"] == kind)
             if kind == "summaries":
                 source = [dict(kind=kind, identity="current", session="", sequence=0, wall_ms=now, payload=self.summarize())]
@@ -318,6 +386,7 @@ class History:
                 source = list(source)+[dict(kind=kind, identity="memory:"+encoded(gap), session="", sequence=0,
                     wall_ms=gap["wall_ms"], payload=gap) for gap in self.gaps]
             selected = []
+            ordered = kind == "events" and self.event_store is not None
             for row in source:
                 if session is not None and row["session"] != session:
                     continue
@@ -335,21 +404,39 @@ class History:
                     if end_reason is not None and row["end_reason"] != end_reason:
                         continue
                 selected.append(row)
-            selected.sort(key=lambda row: (row["wall_ms"], row["identity"]))
-            return [self._event_view(row, now-WINDOW_MS) if kind == "events" else detached(row)
+                if ordered and len(selected) == offset+limit:
+                    break
+            if not ordered:
+                selected.sort(key=lambda row: (row["wall_ms"], row["identity"]))
+            return [self._event_view(row, now-self.event_window) if kind == "events" else detached(row)
                     for row in selected[offset:offset+limit]]
+
+    @property
+    def event_window(self):
+        return RETENTION_MS if self.event_store is not None else WINDOW_MS
+
+    def _event_rows(self, now):
+        return self.event_store.rows(now) if self.event_store is not None else self.events.values()
 
     def status(self):
         with self.lock:
             now = self._now()
             self._prune(now, force=True)
             gaps = self.gaps+[row["payload"] for row in self.records.values() if row["kind"] == "gaps"]
-            return detached(dict(storage="memory", instance_id=self.instance_id, window_ms=str(WINDOW_MS), window_start_wall_ms=str(max(0, now-WINDOW_MS)),
-                window_end_wall_ms=str(now), coverage_from_wall_ms=str(max(self.started_ms, now-WINDOW_MS)),
-                coverage_complete=self.started_ms <= now-WINDOW_MS and not gaps, gaps=gaps,
+            start = max(0, now-self.event_window)
+            coverage = dict(coverage_from_wall_ms=max(self.started_ms, start),
+                            coverage_complete=self.started_ms <= now-WINDOW_MS and not gaps, gaps=gaps)
+            count = len(self.events)
+            if self.event_store is not None:
+                coverage = self.event_store.coverage(self.event_store.db, start, now)
+                count = self.event_store.count
+            coverage["coverage_from_wall_ms"] = str(coverage["coverage_from_wall_ms"])
+            return detached(dict(storage="sqlite" if self.event_store is not None else "memory",
+                instance_id=self.instance_id, window_ms=str(self.event_window), window_start_wall_ms=str(start),
+                window_end_wall_ms=str(now), **coverage,
                 payload_bytes=self.bytes, evidence_bytes=self.evidence_bytes, request_bytes=self.request_bytes, max_payload_bytes=self.max_bytes,
                 max_evidence_bytes=self.max_evidence_bytes, retained_batches=len(self.batches),
-                retained_events=len(self.events), restart_clears_history=True))
+                retained_events=count, restart_clears_history=self.event_store is None))
 
     def summarize(self, *, timezone="UTC"):
         if timezone != "UTC":
@@ -358,7 +445,7 @@ class History:
             status = self.status()
             cutoff = int(status["window_start_wall_ms"])
             groups = {}
-            for event in self.events.values():
+            for event in self._event_rows(int(status["window_end_wall_ms"])):
                 payload = event["payload"]
                 candidate, profit = payload["candidate"], int(payload["candidate"]["plan_atoms"])
                 key = encoded([max(cutoff, event["wall_ms"])//WINDOW_MS, candidate["quote_asset"], candidate["mode"],
@@ -373,11 +460,15 @@ class History:
             return dict(schema="scanner_summary_v1", timezone=timezone, weighting="event", representative="first_evaluation",
                 groups=groups, coverage_complete=status["coverage_complete"], window_start_wall_ms=status["window_start_wall_ms"],
                 window_end_wall_ms=status["window_end_wall_ms"], coverage_from_wall_ms=status["coverage_from_wall_ms"],
-                storage="memory", gaps=status["gaps"])
+                storage=status["storage"], gaps=status["gaps"])
 
     def close(self):
         with self.lock:
+            if self.closed:
+                return
             self.closed = True
+            if self.event_store is not None:
+                self.event_store.close()
             for table in (self.records, self.events, self.batches, self.artifacts, self.requests, self.open_events,
                           self.batch_heads, self.weights):
                 table.clear()

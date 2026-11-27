@@ -453,6 +453,8 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                 route_legs.append(dict(venue=str(leg.venue), account=str(leg.account),
                     instrument=str(leg.rules.instrument), product=leg.kind, side="buy" if i == buy else "sell",
                     requested_environment=leg.environment, actual_environment=actual,
+                    base_asset=str(leg.rules.base_asset),
+                    settlement_asset=str(leg.rules.settlement[0] if leg.rules.settlement else leg.rules.quote_asset),
                     market_endpoint=endpoint, market_input_kind=input_kind, issues=issues,
                     **({"market_age_ns": str(at_ns-books[i]["visible_at_ns"]) if books[i] is not None else None}
                        if evaluation_details else {})))
@@ -469,6 +471,7 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                                        for x in legs])
             rows.append({"id": candidate, "pair": [[str(n) for n in x] for x in pair],
                 "base_asset": str(a.rules.base_asset),
+                **({"asset_identity": str(plan.policy.base_asset)} if plan and not legacy else {}),
                 "quote_asset": str(plan.policy.quote_asset if plan else a.rules.quote_asset),
                 "direction": direction, "mode": mode, "maker_leg": maker,
                 "products": [x.kind for x in legs],

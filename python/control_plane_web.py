@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import mimetypes
 import secrets
+import sqlite3
 import struct
 import threading
 import time
@@ -640,7 +641,15 @@ class ControlPlaneApp:
                 elif operation == "configure":
                     result = console.configure(request["payload"])
                 elif operation == "history":
-                    result = {"rows": console.history_rows(**request["payload"])}
+                    payload = request["payload"]
+                    if type(payload) is not dict:
+                        raise ValueError("history payload")
+                    if payload.keys() == {"cancel_cursor"}:
+                        result = console.history.cancel_page(payload["cancel_cursor"])
+                    elif "window_ms" in payload or "cursor" in payload:
+                        result = console.history.page(**payload)
+                    else:
+                        result = {"rows": console.history_rows(**payload)}
                 elif operation == "summary":
                     result = console.history.summarize()
                 elif operation == "approve":
@@ -656,7 +665,7 @@ class ControlPlaneApp:
             return 200, {"ok": True, "result": result}
         except (ValueError, KeyError, TypeError) as error:
             return 409 if "conflict" in str(error) else 400, {"ok": False, "error": str(error)}
-        except OSError as error:
+        except (OSError, sqlite3.Error) as error:
             return 503, {"ok": False, "error": str(error)}
 
     def strategy_instances(self, headers, binding=None):
@@ -723,7 +732,10 @@ class ControlPlaneApp:
                 raise ValueError("unknown pair operation")
             if submit is None:
                 raise OSError("核心名单权威连接不可用")
-            return 200, {"ok": True, "result": submit(command)}
+            result = submit(command)
+            if operation in ("revoke_pair", "pair_revocation_status") and result["status"] == "accepted":
+                self.scanner_console.revoke_delivery(command["identity"])
+            return 200, {"ok": True, "result": result}
         except ValueError as error:
             return 400, {"ok": False, "error": str(error)}
         except OSError as error:

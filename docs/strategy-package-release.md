@@ -349,11 +349,15 @@ would otherwise regenerate an actionable output. Reduce-only intents continue th
 the normal admission path. Exact limit prices carry price ticks, the
 InstrumentRules version and the scale-18 decimal tick coefficient.
 
-The Web scanner writes `approved-evaluations/<approval-id>.json` under
-its state directory after checking the committed Writer receipt. A deployed
-dual IOC package can scope its plan to that evaluation and resolved pair using
-`read_approved_evaluation`. The Writer still checks current pair authority at
-order admission.
+For a historical pair approval, the Web scanner writes the committed Writer
+receipt and the route selector to `approved-evaluations/<approval-id>.json`.
+While scanning, matching current evaluations replace the runtime input in
+that file. A package using `read_approved_evaluation` reads it again before
+each opening decision. It returns `None` while the matching evaluation is
+missing or expired. Keep waiting in that case and use the package's existing
+entry conditions for each fresh input. The Writer checks current pair
+authority at order admission. Existing v1 files retain their original read
+contract.
 
 For an offline simulation deployment, the independent execution role reads
 `gateway.json` from its own state directory. It accepts `environment` set to

@@ -1,0 +1,192 @@
+"""SQLite retention and snapshot pagination for scanner event history."""
+from contextlib import contextmanager
+import json
+import secrets
+import sqlite3
+import time
+from typing import NamedTuple
+
+DAY_MS = 86_400_000
+RETENTION_MS = 15 * DAY_MS
+WINDOWS = (DAY_MS, 7 * DAY_MS, RETENTION_MS)
+PAGE_TTL = 300
+PAGE_SESSIONS = 16
+
+
+class PageCursor(NamedTuple):
+    expires: float
+    db: sqlite3.Connection
+    start: int
+    end: int
+    after: tuple
+    coverage: dict
+
+
+class EventHistory:
+    def __init__(self, path):
+        self.path = path
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS events (
+                identity TEXT PRIMARY KEY, started INTEGER NOT NULL, last INTEGER NOT NULL,
+                is_open INTEGER NOT NULL, body TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS event_order ON events(started, identity);
+            CREATE INDEX IF NOT EXISTS event_retention ON events(last);
+            CREATE INDEX IF NOT EXISTS event_open ON events(is_open) WHERE is_open = 1;
+            CREATE TABLE IF NOT EXISTS coverage (
+                id INTEGER PRIMARY KEY, started INTEGER NOT NULL, last INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS coverage_retention ON coverage(last);
+            CREATE TABLE IF NOT EXISTS gaps (wall_ms INTEGER NOT NULL, body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS gap_retention ON gaps(wall_ms);
+        """)
+        self.pages = {}
+        self.coverage_head = None
+        self.last_pruned = None
+        self.count, = self.db.execute("SELECT count(*) FROM events").fetchone()
+        with self.write():
+            for (body,) in self.db.execute("SELECT body FROM events WHERE is_open = 1").fetchall():
+                event = json.loads(body)
+                event.update(ended_ns=event["last_ns"], end_reason="restart")
+                self.save_event(event)
+
+    @contextmanager
+    def write(self):
+        try:
+            with self.db:
+                yield
+        except sqlite3.Error as error:
+            raise OSError(f"scanner history: {error}") from error
+
+    def save_event(self, row):
+        self.db.execute("""
+            INSERT INTO events VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(identity) DO UPDATE SET last=excluded.last, is_open=excluded.is_open, body=excluded.body
+        """, (row["identity"], row["wall_ms"], row["last_wall_ms"], row["ended_ns"] is None,
+              json.dumps(row, separators=(",", ":"))))
+
+    def observe(self, wall_ms):
+        if self.coverage_head is None:
+            head = self.db.execute("INSERT INTO coverage(started, last) VALUES (?, ?)",
+                                   (wall_ms, wall_ms)).lastrowid
+        else:
+            head = self.coverage_head
+            self.db.execute("UPDATE coverage SET last = ? WHERE id = ?", (wall_ms, head))
+        return head
+
+    def gap(self, row):
+        with self.write():
+            self.db.execute("INSERT INTO gaps VALUES (?, ?)", (row["wall_ms"], json.dumps(row)))
+        self.coverage_head = None
+
+    def prune(self, now):
+        self.expire_pages()
+        if self.last_pruned is not None and now - self.last_pruned < 60_000:
+            return
+        cutoff = now - RETENTION_MS
+        with self.write():
+            dropped = self.db.execute("DELETE FROM events WHERE last < ?", (cutoff,)).rowcount
+            self.db.execute("DELETE FROM gaps WHERE wall_ms < ?", (cutoff,))
+            self.db.execute("DELETE FROM coverage WHERE last < ?", (cutoff,))
+        if self.coverage_head is not None and self.db.execute(
+                "SELECT 1 FROM coverage WHERE id = ?", (self.coverage_head,)).fetchone() is None:
+            self.coverage_head = None
+        self.count -= dropped
+        self.last_pruned = now
+
+    def event(self, identity, now):
+        found = self.db.execute("SELECT body FROM events WHERE identity = ? AND last >= ?",
+                                (identity, now - RETENTION_MS)).fetchone()
+        return json.loads(found[0]) if found else None
+
+    def rows(self, now):
+        return (json.loads(body) for (body,) in self.db.execute("""
+            SELECT body FROM events WHERE last >= ? ORDER BY started, identity
+        """, (now - RETENTION_MS,)))
+
+    def coverage(self, db, start, end):
+        covered_until = start
+        gaps = []
+        observed = 0
+        first = end
+        for left, right in db.execute("""
+            SELECT started, last FROM coverage WHERE last >= ? AND started <= ? ORDER BY started
+        """, (start, end)):
+            left, right = max(start, left), min(end, right)
+            first = min(first, left)
+            if left > covered_until:
+                gaps.append(dict(from_wall_ms=covered_until, to_wall_ms=left, reason="not_observed"))
+            observed += max(0, right - max(covered_until, left))
+            covered_until = max(covered_until, right)
+        if covered_until < end:
+            gaps.append(dict(from_wall_ms=covered_until, to_wall_ms=end, reason="not_observed"))
+        gaps.extend(json.loads(body) for (body,) in db.execute(
+            "SELECT body FROM gaps WHERE wall_ms BETWEEN ? AND ? ORDER BY wall_ms", (start, end)))
+        return dict(coverage_complete=not gaps, gaps=gaps, coverage_from_wall_ms=first, observed_wall_ms=observed)
+
+    def expire_pages(self):
+        now = time.monotonic()
+        for token, query in list(self.pages.items()):
+            if query.expires <= now:
+                del self.pages[token]
+                query.db.close()
+
+    def cancel(self, cursor):
+        state = self.pages.pop(cursor, None)
+        if state is not None:
+            state.db.close()
+
+    def page(self, now, *, window_ms=None, cursor=None, limit=100):
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("history pagination")
+        self.expire_pages()
+        if cursor is None:
+            if window_ms not in WINDOWS:
+                raise ValueError("history window")
+            if len(self.pages) >= PAGE_SESSIONS:
+                raise OSError("too many history queries; retry shortly")
+            start, end = max(0, now-window_ms), now
+            db = sqlite3.connect(self.path, check_same_thread=False)
+            db.execute("BEGIN")
+            expires = time.monotonic() + PAGE_TTL
+            after = (-1, "")
+        else:
+            if window_ms is not None or not isinstance(cursor, str):
+                raise ValueError("history cursor")
+            state = self.pages.pop(cursor, None)
+            if state is None:
+                raise ValueError("history query conflict; refresh history")
+            expires, db, start, end, after, coverage = state
+        keep = False
+        try:
+            if cursor is None:
+                coverage = self.coverage(db, start, end)
+            elif start < now - RETENTION_MS and db.execute("""
+                SELECT 1 FROM events WHERE last >= ? AND last < ? AND started <= ? LIMIT 1
+            """, (start, now-RETENTION_MS, end)).fetchone():
+                raise ValueError("history retention conflict; refresh history")
+            rows = db.execute("""
+                SELECT started, identity, body FROM events
+                WHERE (started, identity) > (?, ?) AND started <= ? AND last >= ?
+                ORDER BY started, identity LIMIT ?
+            """, (*after, end, start, limit+1)).fetchall()
+            next_cursor = None
+            if len(rows) > limit:
+                next_cursor = secrets.token_hex(16)
+                self.pages[next_cursor] = PageCursor(expires, db, start, end, rows[limit-1][:2], coverage)
+                keep = True
+            return dict(rows=[json.loads(body) for _, _, body in rows[:limit]], next_cursor=next_cursor,
+                        window_start_wall_ms=start, window_end_wall_ms=end, **coverage)
+        except sqlite3.Error as error:
+            raise OSError(f"scanner history: {error}") from error
+        finally:
+            if not keep:
+                db.close()
+
+    def close(self):
+        for query in self.pages.values():
+            query.db.close()
+        self.pages.clear()
+        self.db.close()

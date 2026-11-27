@@ -17,7 +17,7 @@ from opportunity_scanner import arbitrage_scanner as scanner
 from opportunity_scanner.scanner_archive import freeze, load, MAX_BYTES
 from opportunity_scanner.scanner_history import History, encoded
 from opportunity_scanner.scanner_config import ConfigStore, atomic_json, uint_text
-from opportunity_scanner.approved_evaluation import MAX_BYTES as MAX_APPROVED_EVALUATION_BYTES
+from opportunity_scanner.approved_evaluation import MAX_BYTES as MAX_APPROVED_EVALUATION_BYTES, evaluation_route, pair_mode
 
 MAX_CORE_ID = (1 << 128) - 1
 MAX_CORE_VERSION = (1 << 64) - 1
@@ -138,6 +138,7 @@ class ScannerConsole:
         self.config = history.latest_config() or dict(version="0", scopes=[], registered=[],
             statistics=dict(version="1", min_profit_atoms="0", min_probability_ppm=0))
         self.config_store = None
+        self.historical_approvals = {}
         self.exchange_settings = None
         self.fee_schedules = None
         self.settings_pending = False
@@ -171,6 +172,11 @@ class ScannerConsole:
             elif self.config["version"] != "0":
                 store.save(self.config)
             self.config_store = store
+            for approval in (store.path.parent / "approved-evaluations").glob("*.json"):
+                document = json.loads(approval.read_bytes())
+                if document["schema"] == "approved_evaluation_v2" and not document.get("revoked"):
+                    self.historical_approvals[approval] = document
+            self._deliver_current_evaluations(())
 
     def _enqueue(self, cursor, observations, plans, at_ns):
         with self.lock:
@@ -185,6 +191,7 @@ class ScannerConsole:
                 self.source.listeners.pop(self.session, None)
                 self.source.release(self.session)
                 self.history.interrupt(self.session, "input_overflow")
+                self._deliver_current_evaluations(())
 
     def _run(self):
         while not self.shutdown.is_set():
@@ -205,10 +212,7 @@ class ScannerConsole:
                     self.publish(session, cursor, observations, plans, at_ns=at_ns)
                 except Exception as error:
                     self.errors.append(str(error))
-                    self.snapshot = self._empty()
-                    self.desired, self.phase = "stopped", "Faulted"
-                    self.source.listeners.pop(self.session, None)
-                    self.source.release(self.session)
+                    self._halt("faulted")
 
     def _empty(self):
         return dict(schema=scanner.SCHEMA, at_ns=str(self.clock()), cursor="0", replacement=True, candidates=[])
@@ -310,6 +314,7 @@ class ScannerConsole:
                     self.warming.update(selected - before)
                     self.phase = "Warming" if self.warming or not selected else "Running"
                 self.history.interrupt(self.session, "settings_changed")
+                self._deliver_current_evaluations(())
                 self._record("operations", secrets.token_hex(16), dict(action="settings_changed"))
             except Exception:
                 self.settings_pending = True
@@ -415,6 +420,7 @@ class ScannerConsole:
                 self.snapshot["scope"] = self._scope().display()
                 self.sequence += 1
                 self.history.interrupt(self.session, "config_changed")
+                self._deliver_current_evaluations(())
                 self.phase = "Warming" if self.warming or self.config.get("pending_catalogues") else "Running"
             self._record("operations", secrets.token_hex(16), dict(action="configure", config_version=candidate["version"]))
             return self.view()
@@ -456,16 +462,19 @@ class ScannerConsole:
         with self.lock:
             if self.desired == reason:
                 return self.view()
-            self.desired, self.phase = reason, "Stopping"
+            self.desired, self.phase = ("stopped" if reason == "faulted" else reason), "Stopping"
             self.source.listeners.pop(self.session, None)
             self.sequence += 1
             self.snapshot = self._empty()  # Revoke before releasing shared subscriptions.
             try:
-                self.history.interrupt(self.session, reason)
+                try:
+                    self.history.interrupt(self.session, reason)
+                finally:
+                    self._deliver_current_evaluations(())
                 self._record("operations", secrets.token_hex(16), dict(action="pause" if reason == "paused" else "stop"))
             finally:
                 self.source.release(self.session)
-                self.phase = "Paused" if reason == "paused" else "Stopped"
+                self.phase = {"paused": "Paused", "faulted": "Faulted", "stopped": "Stopped"}[reason]
             return self.view()
 
     def publish(self, session, cursor, observations, plans=(), *, at_ns, evidence=None,
@@ -511,6 +520,7 @@ class ScannerConsole:
                 self.desired = "stopped"
                 self.source.release(self.session)
                 self.history.interrupt(self.session, "computation_failed")
+                self._deliver_current_evaluations(())
                 self.errors.append(str(error))
                 raise
             if self.cursor and cursor != self.cursor + 1:
@@ -537,12 +547,15 @@ class ScannerConsole:
             self.last_evidence = {evidence_digest: material}
             try:
                 if self.pending_gap is not None:
+                    self.history.interrupt(self.session, "input_gap")
                     self.history.record("gaps", secrets.token_hex(16), self.pending_gap,
                                         session=self.session, wall_ms=self.wall_clock())
                     self.pending_gap = None
                 self.history.batch(envelope, wall_ms=self.wall_clock(), threshold=self.config["statistics"],
-                                   evidence={evidence_digest: material})
+                                   evidence={evidence_digest: material},
+                                   coverage=any(row["status"] in ("evaluated", "rejected") for row in snapshot["candidates"]))
                 self.committed = self.sequence
+                self._deliver_current_evaluations(snapshot["candidates"])
             except (OSError, ValueError) as error:
                 self._gap(str(error))
             if return_view:
@@ -564,12 +577,41 @@ class ScannerConsole:
         warming = self.warming or self.config.get("pending_catalogues") or any(state in ("loading", "unloaded") for state in states)
         self.phase = "Degraded" if bad or self.pending_gap else "Warming" if warming else "Running"
 
+    def _deliver_current_evaluations(self, candidates):
+        if not self.historical_approvals:
+            return
+        now = self.clock()
+        current = {row["id"]: row for row in candidates if row["status"] == "evaluated"
+                   and int(row["data_cutoff_ns"]) <= now < int(row["valid_until_ns"])}
+        for path, delivery in self.historical_approvals.items():
+            row = current.get(delivery["candidate_id"])
+            if row is not None and evaluation_route(row) != delivery["route"]:
+                row = None
+            if row == delivery["evaluation"]:
+                continue
+            atomic_json(path, dict(delivery, evaluation=row), MAX_APPROVED_EVALUATION_BYTES)
+            delivery["evaluation"] = row
+
+    def revoke_delivery(self, identity):
+        with self.lock:
+            if self.config_store is None:
+                return
+            path = self.config_store.path.parent / "approved-evaluations" / (identity + ".json")
+            delivery = self.historical_approvals.get(path)
+            if delivery is not None:
+                atomic_json(path, dict(delivery, evaluation=None, revoked=True), MAX_APPROVED_EVALUATION_BYTES)
+                del self.historical_approvals[path]
+
     def request_approval(self, selection):
         """Retain identity in process memory before invoking the core bridge."""
         with self.lock:
-            fields = {"identity", "candidate_id", "strategy_identity", "portfolio_identity",
+            fields = {"identity", "strategy_identity", "portfolio_identity",
                       "expected_config_version", "expected_core_version", "enabled"}
-            if type(selection) is not dict or set(selection) - {"evaluation"} != fields or type(selection["enabled"]) is not bool:
+            if type(selection) is not dict:
+                raise ValueError("scanner approval fields")
+            historical = "event_identity" in selection
+            expected = fields | ({"event_identity"} if historical else {"candidate_id"})
+            if set(selection) - (set() if historical else {"evaluation"}) != expected or type(selection["enabled"]) is not bool:
                 raise ValueError("scanner approval fields")
             uint_text(selection["identity"], minimum=1)
             uint_text(selection["strategy_identity"], minimum=1, maximum=MAX_CORE_ID)
@@ -587,29 +629,37 @@ class ScannerConsole:
                 return previous["response"]
             if selection["expected_config_version"] != self.config["version"]:
                 raise ValueError("scanner config version conflict")
-            self.view()  # Refresh TTL on the server before using a candidate.
-            row = next((x for x in self.snapshot["candidates"] if x["id"] == selection["candidate_id"]), None)
-            if selection["enabled"] and (row is None or row["status"] != "evaluated"):
-                reason = row["reason"] if row else "candidate_unavailable"
-                raise ValueError(f"current evaluated candidate required: {reason}")
-            if selection["enabled"] and (self.deployment_authority is not None or "evaluation" in selection):
-                self._require_displayed_evaluation(selection.get("evaluation"), row)
-            if selection["enabled"] and self.fee_schedules is not None:
-                self.fee_schedules.require_current(row.get("input_versions", {}).get("fees"))
+            if historical:
+                if not selection["enabled"] or not isinstance(selection["event_identity"], str):
+                    raise ValueError("history event approval fields")
+                event = self.history.event(selection["event_identity"])
+                if event is None:
+                    raise ValueError("history event unavailable")
+                row = event["payload"]["candidate"]
+            else:
+                self.view()
+                row = next((x for x in self.snapshot["candidates"] if x["id"] == selection["candidate_id"]), None)
+                if selection["enabled"] and (row is None or row["status"] != "evaluated"):
+                    reason = row["reason"] if row else "candidate_unavailable"
+                    raise ValueError(f"current evaluated candidate required: {reason}")
+                if selection["enabled"] and (self.deployment_authority is not None or "evaluation" in selection):
+                    self._require_displayed_evaluation(selection.get("evaluation"), row)
+                if selection["enabled"] and self.fee_schedules is not None:
+                    self.fee_schedules.require_current(row.get("input_versions", {}).get("fees"))
             resolved = dict(selection)
             if resolved["expected_core_version"] is None:
                 resolved["expected_core_version"] = self.core_version(selection["strategy_identity"])["core_version"]
             if self.deployment_authority is not None:
                 if not selection["enabled"]:
                     raise ValueError("deployed pair approval requires enabled=true")
-                binding = self._deployment_selection(resolved, row)
+                binding = self._deployment_selection(resolved, row, historical=historical)
             else:
                 if self.authority is None or self.resolve_selection is None:
                     raise ValueError("core pair authorization unavailable")
                 binding = self.resolve_selection(resolved, row)
-            if selection["enabled"] and self.source.require_current_books is not None:
+            if not historical and selection["enabled"] and self.source.require_current_books is not None:
                 self.source.require_current_books(row["pair"])
-            if selection["enabled"] and self.clock() >= int(row["valid_until_ns"]):
+            if not historical and selection["enabled"] and self.clock() >= int(row["valid_until_ns"]):
                 raise ValueError("current evaluated candidate required: expired")
             if type(binding) is not dict:
                 raise ValueError("core pair binding unavailable")
@@ -638,7 +688,7 @@ class ScannerConsole:
                  portfolio_identity=str(int(row["binding"]["portfolio_identity"], 16)))
             for row in self.deployment_authority.instances()], legacy_revoke=False)
 
-    def _deployment_selection(self, selection, row):
+    def _deployment_selection(self, selection, row, *, historical):
         path = self.config_store.path.with_name("scanner-trading-instruments.json")
         try:
             aliases = json.loads(path.read_text(encoding="utf-8"))
@@ -647,29 +697,32 @@ class ScannerConsole:
         if type(aliases) is not dict:
             raise ValueError("invalid scanner trading instrument mappings")
         legs = []
-        for identity in row["pair"]:
-            observed = self.source.registered.get(tuple(map(int, identity)))
-            if observed is None:
-                raise ValueError("pair observation removed")
-            key = f"{observed.venue}:{observed.environment}:{observed.rules.instrument}"
-            mapping = aliases.get(key, {"instrument": str(observed.rules.instrument)})
+        for index, identity in enumerate(row["pair"]):
+            if historical:
+                observed = row["legs"][index]
+                venue, environment, instrument, kind, base, settlement = (observed[field] for field in
+                    ("venue", "requested_environment", "instrument", "product", "base_asset", "settlement_asset"))
+            else:
+                observed = self.source.registered.get(tuple(map(int, identity)))
+                if observed is None:
+                    raise ValueError("pair observation removed")
+                rules = observed.rules
+                venue, environment, instrument, kind = observed.venue, observed.environment, rules.instrument, observed.kind
+                base = rules.base_asset
+                settlement = rules.settlement[0] if rules.settlement else rules.quote_asset
+            key = f"{venue}:{environment}:{instrument}"
+            mapping = aliases.get(key, {"instrument": str(instrument)})
             if type(mapping) is not dict or not {"instrument"} <= mapping.keys() <= {"instrument", "account"}:
                 raise ValueError(f"invalid trading instrument mapping: {key}")
             uint_text(mapping["instrument"], minimum=1, maximum=MAX_CORE_ID)
             if "account" in mapping:
                 uint_text(mapping["account"], minimum=1, maximum=MAX_CORE_ID)
-            rules = observed.rules
-            legs.append(dict(mapping, venue=observed.venue, environment=observed.environment,
-                             product="isolated_linear" if observed.kind == "linear" else observed.kind,
-                             base_asset=str(rules.base_asset),
-                             settlement_asset=str(rules.settlement[0] if rules.settlement else rules.quote_asset)))
+            legs.append(dict(mapping, venue=int(venue), environment=environment,
+                             product="isolated_linear" if kind == "linear" else kind,
+                             base_asset=str(base), settlement_asset=str(settlement)))
         return dict(operation="approve_pair", identity=selection["identity"], strategy=selection["strategy_identity"],
                     portfolio=selection["portfolio_identity"], expected_version=selection["expected_core_version"],
-                    legs=legs, direction=row["direction"], mode=self._pair_mode(row))
-
-    @staticmethod
-    def _pair_mode(row):
-        return "taker_taker" if row["mode"] == "taker_taker" else "maker_first" if row["maker_leg"] == 0 else "maker_second"
+                    legs=legs, direction=row["direction"], mode=pair_mode(row))
 
     def _resolve_selection(self, selection, row):
         binding = next((b for b in self.trading_bindings if b["strategy_identity"] == selection["strategy_identity"]
@@ -691,7 +744,7 @@ class ScannerConsole:
         return dict(identity=selection["identity"], strategy=selection["strategy_identity"], portfolio=selection["portfolio_identity"],
                     activation=binding["activation"], config_version=int(binding["config_version"]),
                     expected_version=int(selection["expected_core_version"]), legs=legs, direction=row["direction"],
-                    mode=self._pair_mode(row),
+                    mode=pair_mode(row),
                     enabled=selection["enabled"])
 
     def query_approval(self, identity):
@@ -746,13 +799,19 @@ class ScannerConsole:
                 response["observation_legs"] = request["candidate"].get("legs", [])
                 if self.config_store is not None:
                     path = self.config_store.path.parent / "approved-evaluations" / (identity + ".json")
-                    atomic_json(path, dict(schema="approved_evaluation_v1", selection=selection,
-                                           evaluation=request["candidate"], receipt=result), MAX_APPROVED_EVALUATION_BYTES)
+                    if "event_identity" in selection:
+                        delivery = dict(schema="approved_evaluation_v2", selection=selection, receipt=result,
+                                        candidate_id=request["candidate"]["id"], route=evaluation_route(request["candidate"]),
+                                        evaluation=None)
+                        atomic_json(path, delivery, MAX_APPROVED_EVALUATION_BYTES)
+                        self.historical_approvals[path] = delivery
+                    else:
+                        atomic_json(path, dict(schema="approved_evaluation_v1", selection=selection,
+                                               evaluation=request["candidate"], receipt=result), MAX_APPROVED_EVALUATION_BYTES)
         except (OSError, ValueError, KeyError, TypeError) as error:
             response = dict(identity=identity, status="unknown", reason=str(error), trading_qualified=False)
         if submit:
-            row = next((r for r in self.snapshot["candidates"] if r["id"] == request["selection"]["candidate_id"]), None)
-            self._record("requests", identity, dict(selection=request["selection"], candidate=row, core=request["core"]))
+            self._record("requests", identity, dict(selection=request["selection"], candidate=request["candidate"], core=request["core"]))
         self.history.request(identity, request, response)
         return response
 
@@ -800,8 +859,10 @@ class ScannerConsole:
                 try:
                     envelope = self._envelope()
                     envelope["evidence"] = list(self.last_evidence)
-                    self.history.batch(envelope, wall_ms=self.wall_clock(), threshold=self.config["statistics"], evidence=self.last_evidence)
+                    self.history.batch(envelope, wall_ms=self.wall_clock(), threshold=self.config["statistics"],
+                                       evidence=self.last_evidence, observed=False)
                     self.committed = self.sequence
+                    self._deliver_current_evaluations(refreshed["candidates"])
                 except (OSError, ValueError) as error:
                     self._gap(str(error))
 
