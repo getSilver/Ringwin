@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import secrets
+import sqlite3
 from threading import RLock
 from threading import Thread, Event
 from queue import Queue, Empty, Full
@@ -139,6 +140,7 @@ class ScannerConsole:
             statistics=dict(version="1", min_profit_atoms="0", min_probability_ppm=0))
         self.config_store = None
         self.historical_approvals = {}
+        self.pending_approvals = {}
         self.exchange_settings = None
         self.fee_schedules = None
         self.settings_pending = False
@@ -175,7 +177,10 @@ class ScannerConsole:
             for approval in (store.path.parent / "approved-evaluations").glob("*.json"):
                 document = json.loads(approval.read_bytes())
                 if document["schema"] == "approved_evaluation_v2" and not document.get("revoked"):
-                    self.historical_approvals[approval] = document
+                    if document["receipt"] is None:
+                        self.pending_approvals[document["selection"]["identity"]] = document["request"]
+                    else:
+                        self.historical_approvals[approval] = document
             self._deliver_current_evaluations(())
 
     def _enqueue(self, cursor, observations, plans, at_ns):
@@ -555,6 +560,9 @@ class ScannerConsole:
                                    evidence={evidence_digest: material},
                                    coverage=any(row["status"] in ("evaluated", "rejected") for row in snapshot["candidates"]))
                 self.committed = self.sequence
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self._gap(str(error))
+            try:
                 self._deliver_current_evaluations(snapshot["candidates"])
             except (OSError, ValueError) as error:
                 self._gap(str(error))
@@ -592,11 +600,17 @@ class ScannerConsole:
             atomic_json(path, dict(delivery, evaluation=row), MAX_APPROVED_EVALUATION_BYTES)
             delivery["evaluation"] = row
 
+    def approved_observation_pairs(self):
+        return {tuple(tuple(map(int, leg[:3])) for leg in delivery["route"][4])
+                for delivery in self.historical_approvals.values()}
+
     def revoke_delivery(self, identity):
         with self.lock:
             if self.config_store is None:
                 return
-            path = self.config_store.path.parent / "approved-evaluations" / (identity + ".json")
+            if identity in self.pending_approvals:
+                self.query_approval(identity)
+            path = self._approval_path(identity)
             delivery = self.historical_approvals.get(path)
             if delivery is not None:
                 atomic_json(path, dict(delivery, evaluation=None, revoked=True), MAX_APPROVED_EVALUATION_BYTES)
@@ -610,6 +624,8 @@ class ScannerConsole:
             if type(selection) is not dict:
                 raise ValueError("scanner approval fields")
             historical = "event_identity" in selection
+            if self.deployment_authority is not None and not historical:
+                raise ValueError("history event approval required")
             expected = fields | ({"event_identity"} if historical else {"candidate_id"})
             if set(selection) - (set() if historical else {"evaluation"}) != expected or type(selection["enabled"]) is not bool:
                 raise ValueError("scanner approval fields")
@@ -618,6 +634,16 @@ class ScannerConsole:
             uint_text(selection["portfolio_identity"], minimum=1, maximum=MAX_CORE_ID)
             if selection["expected_core_version"] is not None:
                 uint_text(selection["expected_core_version"], maximum=MAX_CORE_VERSION)
+            pending = self.pending_approvals.get(selection["identity"])
+            if pending is not None:
+                if pending["selection"] != selection:
+                    raise ValueError("scanner request identity conflict")
+                return self.query_approval(selection["identity"])
+            saved = self._saved_approval(selection["identity"])
+            if saved is not None:
+                if saved["selection"] != selection:
+                    raise ValueError("scanner request identity conflict")
+                return self._saved_receipt(saved)
             try:
                 previous = self.history.request(selection["identity"])
             except ValueError as error:
@@ -642,7 +668,7 @@ class ScannerConsole:
                 if selection["enabled"] and (row is None or row["status"] != "evaluated"):
                     reason = row["reason"] if row else "candidate_unavailable"
                     raise ValueError(f"current evaluated candidate required: {reason}")
-                if selection["enabled"] and (self.deployment_authority is not None or "evaluation" in selection):
+                if selection["enabled"] and "evaluation" in selection:
                     self._require_displayed_evaluation(selection.get("evaluation"), row)
                 if selection["enabled"] and self.fee_schedules is not None:
                     self.fee_schedules.require_current(row.get("input_versions", {}).get("fees"))
@@ -650,9 +676,7 @@ class ScannerConsole:
             if resolved["expected_core_version"] is None:
                 resolved["expected_core_version"] = self.core_version(selection["strategy_identity"])["core_version"]
             if self.deployment_authority is not None:
-                if not selection["enabled"]:
-                    raise ValueError("deployed pair approval requires enabled=true")
-                binding = self._deployment_selection(resolved, row, historical=historical)
+                binding = self._deployment_selection(resolved, row)
             else:
                 if self.authority is None or self.resolve_selection is None:
                     raise ValueError("core pair authorization unavailable")
@@ -688,7 +712,7 @@ class ScannerConsole:
                  portfolio_identity=str(int(row["binding"]["portfolio_identity"], 16)))
             for row in self.deployment_authority.instances()], legacy_revoke=False)
 
-    def _deployment_selection(self, selection, row, *, historical):
+    def _deployment_selection(self, selection, row):
         path = self.config_store.path.with_name("scanner-trading-instruments.json")
         try:
             aliases = json.loads(path.read_text(encoding="utf-8"))
@@ -697,19 +721,9 @@ class ScannerConsole:
         if type(aliases) is not dict:
             raise ValueError("invalid scanner trading instrument mappings")
         legs = []
-        for index, identity in enumerate(row["pair"]):
-            if historical:
-                observed = row["legs"][index]
-                venue, environment, instrument, kind, base, settlement = (observed[field] for field in
-                    ("venue", "requested_environment", "instrument", "product", "base_asset", "settlement_asset"))
-            else:
-                observed = self.source.registered.get(tuple(map(int, identity)))
-                if observed is None:
-                    raise ValueError("pair observation removed")
-                rules = observed.rules
-                venue, environment, instrument, kind = observed.venue, observed.environment, rules.instrument, observed.kind
-                base = rules.base_asset
-                settlement = rules.settlement[0] if rules.settlement else rules.quote_asset
+        for observed in row["legs"]:
+            venue, environment, instrument, kind, base, settlement = (observed[field] for field in
+                ("venue", "requested_environment", "instrument", "product", "base_asset", "settlement_asset"))
             key = f"{venue}:{environment}:{instrument}"
             mapping = aliases.get(key, {"instrument": str(instrument)})
             if type(mapping) is not dict or not {"instrument"} <= mapping.keys() <= {"instrument", "account"}:
@@ -750,10 +764,38 @@ class ScannerConsole:
     def query_approval(self, identity):
         with self.lock:
             uint_text(identity, minimum=1)
+            if identity in self.pending_approvals:
+                return self._query_or_submit(identity, self.pending_approvals[identity], submit=False)
+            saved = self._saved_approval(identity)
+            if saved is not None:
+                return self._saved_receipt(saved)
             previous = self.history.request(identity)
             if previous["response"]["status"] in ("accepted", "rejected"):
                 return previous["response"]
             return self._query_or_submit(identity, previous["request"], submit=False)
+
+    def _approval_path(self, identity):
+        return self.config_store.path.parent / "approved-evaluations" / (identity + ".json")
+
+    def _saved_approval(self, identity):
+        if self.deployment_authority is not None and self.config_store is not None:
+            try:
+                return json.loads(self._approval_path(identity).read_bytes())
+            except FileNotFoundError:
+                pass
+        return None
+
+    @staticmethod
+    def _saved_receipt(document):
+        legs = document["evaluation"].get("legs", []) if document["schema"] == "approved_evaluation_v1" \
+            else document.get("observation_legs", [])
+        return dict(document["receipt"], observation_legs=legs, trading_qualified=False)
+
+    def restore_pending_approvals(self):
+        with self.lock:
+            if self.deployment_authority is not None:
+                for identity in tuple(self.pending_approvals):
+                    self.query_approval(identity)
 
     def core_version(self, strategy):
         uint_text(strategy, minimum=1, maximum=MAX_CORE_ID)
@@ -778,7 +820,14 @@ class ScannerConsole:
         try:
             selection = request["selection"]
             strategy = format(int(selection["strategy_identity"]), "032x")
+            path = None
+            if self.deployment_authority is not None and self.config_store is not None:
+                path = self._approval_path(identity)
             if self.deployment_authority is not None:
+                if submit and path is not None:
+                    atomic_json(path, dict(schema="approved_evaluation_v2", selection=selection, receipt=None,
+                                           request=request, evaluation=None), MAX_APPROVED_EVALUATION_BYTES)
+                    self.pending_approvals[identity] = request
                 command = request["core"] if submit else dict(operation="pair_approval_status", identity=identity,
                     strategy_identity=strategy, portfolio=selection["portfolio_identity"])
                 result = self.deployment_authority.request(command)
@@ -797,17 +846,16 @@ class ScannerConsole:
                     raise ValueError("core pair confirmation version")
                 self._verify_deployed_receipt(result.get("pair"), request["core"])
                 response["observation_legs"] = request["candidate"].get("legs", [])
-                if self.config_store is not None:
-                    path = self.config_store.path.parent / "approved-evaluations" / (identity + ".json")
-                    if "event_identity" in selection:
-                        delivery = dict(schema="approved_evaluation_v2", selection=selection, receipt=result,
-                                        candidate_id=request["candidate"]["id"], route=evaluation_route(request["candidate"]),
-                                        evaluation=None)
-                        atomic_json(path, delivery, MAX_APPROVED_EVALUATION_BYTES)
-                        self.historical_approvals[path] = delivery
-                    else:
-                        atomic_json(path, dict(schema="approved_evaluation_v1", selection=selection,
-                                               evaluation=request["candidate"], receipt=result), MAX_APPROVED_EVALUATION_BYTES)
+                if path is not None:
+                    delivery = dict(schema="approved_evaluation_v2", selection=selection, receipt=result,
+                                    candidate_id=request["candidate"]["id"], route=evaluation_route(request["candidate"]),
+                                    observation_legs=response["observation_legs"], evaluation=None)
+                    atomic_json(path, delivery, MAX_APPROVED_EVALUATION_BYTES)
+                    self.historical_approvals[path] = delivery
+                    self.pending_approvals.pop(identity, None)
+            elif result["status"] == "rejected" and identity in self.pending_approvals:
+                path.unlink()
+                del self.pending_approvals[identity]
         except (OSError, ValueError, KeyError, TypeError) as error:
             response = dict(identity=identity, status="unknown", reason=str(error), trading_qualified=False)
         if submit:
@@ -862,6 +910,9 @@ class ScannerConsole:
                     self.history.batch(envelope, wall_ms=self.wall_clock(), threshold=self.config["statistics"],
                                        evidence=self.last_evidence, observed=False)
                     self.committed = self.sequence
+                except (OSError, ValueError, sqlite3.Error) as error:
+                    self._gap(str(error))
+                try:
                     self._deliver_current_evaluations(refreshed["candidates"])
                 except (OSError, ValueError) as error:
                     self._gap(str(error))

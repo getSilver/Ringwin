@@ -30,6 +30,8 @@ def read_approved_evaluation(path, *, strategy_identity, clock=time.monotonic_ns
     if document["schema"] not in ("approved_evaluation_v1", "approved_evaluation_v2"):
         raise ValueError("approved evaluation schema")
     selection, evaluation, receipt = (document[name] for name in ("selection", "evaluation", "receipt"))
+    if document["schema"] == "approved_evaluation_v2" and receipt is None:
+        return None
     binding = receipt["pair"]
     approval = uint_text(selection["identity"], minimum=1, maximum=(1 << 128) - 1)
     if (receipt["status"] != "accepted" or uint_text(receipt["identity"]) != approval

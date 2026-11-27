@@ -150,18 +150,20 @@ class ConsoleTests(unittest.TestCase):
                 console.publish(run["session"], 2, observation_rows, (plan,), at_ns=T, input_versions=versions)
                 status, result = post("approve", live_selection)
                 self.assertEqual(status, 400)
-                self.assertIn("evaluation changed", result["error"])
+                self.assertEqual(result["error"], "history event approval required")
                 now[0] = T+5
                 status, result = post("approve", live_selection)
                 self.assertEqual(status, 400)
-                self.assertIn("expired", result["error"])
+                self.assertEqual(result["error"], "history event approval required")
                 self.assertEqual(post("stop")[0], 200)
                 self.assertEqual(console.view()["snapshot"]["candidates"], [])
 
                 selection = {key: value for key, value in live_selection.items() if key not in ("candidate_id", "evaluation")}
                 selection.update(identity="100", event_identity=recorded["identity"])
                 self.assertEqual(post("approve", selection, headers={"Cookie": headers["Cookie"]})[0], 403)
-                status, result = post("approve", selection)
+                with patch.object(c, "atomic_json", wraps=c.atomic_json) as save_delivery:
+                    status, result = post("approve", selection)
+                pending_path, pending, capacity = save_delivery.call_args_list[0].args
                 self.assertEqual(status, 200, result)
                 receipt = result["result"]
                 self.assertEqual(receipt["pair"], pair)
@@ -199,6 +201,8 @@ class ConsoleTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+                # Recover the state left if Web stopped after the Writer commit.
+                c.atomic_json(pending_path, pending, capacity)
                 restarted_at = int(time.time()) + owner_session.TOTP_STEP
                 restarted = control_plane_web.ControlPlaneApp(directory, commands,
                     engine_strategy_authority=authority, clock=lambda: restarted_at)
@@ -209,6 +213,7 @@ class ConsoleTests(unittest.TestCase):
                     owner_session.totp_at(restarted.totp.read_secret(), restarted_at), "offline-restart")
                 self.assertEqual(status, 200)
                 headers = {"Cookie": "owner_session=" + session["session_token"], "X-Owner-CSRF": session["csrf_token"]}
+                self.assertEqual(post("approval_status", "100", headers=headers)[1]["result"], receipt)
                 restored = post("history", dict(window_ms=15*DAY_MS), headers=headers)[1]["result"]
                 self.assertIn(first["identity"], [row["identity"] for row in restored["rows"]])
                 self.assertEqual(post("history", dict(window_ms=DAY_MS), headers=headers)[1]["result"]["rows"], [])

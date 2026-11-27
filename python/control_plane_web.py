@@ -272,6 +272,7 @@ class ControlPlaneApp:
             scanner_console.bind_config(Path(directory)/"scanner-config.json")
         scanner_console.exchange_settings = self.exchange_settings_store
         scanner_console.reconcile_settings()
+        scanner_console.restore_pending_approvals()
         self.credential_packages = credential_packages.CredentialPackages(
             os.path.join(directory, "credential-packages"))
         self._command_results: dict[int, tuple[str, dict]] = {}

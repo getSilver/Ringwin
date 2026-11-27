@@ -349,10 +349,14 @@ would otherwise regenerate an actionable output. Reduce-only intents continue th
 the normal admission path. Exact limit prices carry price ticks, the
 InstrumentRules version and the scale-18 decimal tick coefficient.
 
-For a historical pair approval, the Web scanner writes the committed Writer
-receipt and the route selector to `approved-evaluations/<approval-id>.json`.
-While scanning, matching current evaluations replace the runtime input in
-that file. A package using `read_approved_evaluation` reads it again before
+For a historical pair approval, the Web scanner saves the request in
+`approved-evaluations/<approval-id>.json` before contacting the Writer. After
+confirmation it replaces the pending request with the committed receipt and
+the route selector. On restart it queries the Writer for any pending receipt
+using the original approval identity. While scanning, eligible approved pairs
+with fresh books rotate through the existing evaluation budget before other
+pairs. Matching current evaluations replace the runtime input in the file.
+A package using `read_approved_evaluation` reads it again before
 each opening decision. It returns `None` while the matching evaluation is
 missing or expired. Keep waiting in that case and use the package's existing
 entry conditions for each fresh input. The Writer checks current pair

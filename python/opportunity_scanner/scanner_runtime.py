@@ -1708,10 +1708,16 @@ class ScannerRuntime:
                     signals, reasons, focus = self._quote_priorities(at_ns)
                     self._sync_depth_streams(focus)
                     _, recent = self._coverage(at_ns, signals, focus, advance=True)
-                    pairs, ids, quote_candidates = [], set(), []
-                    for pair, _, state, _, _ in recent:
-                        if set(pair) <= selected_ids and len(ids.union(pair)) <= 64:
-                            pairs.append(pair)
+                    routes = [(pair, state) for pair, _, state, _, _ in recent]
+                    approved = sorted(pair for pair in self.console.approved_observation_pairs()
+                                      if set(pair) <= selected_ids and self._book_issue(pair, at_ns) is None)
+                    if approved:
+                        offset = self.cursor % len(approved)
+                        routes[:0] = [(pair, "fresh") for pair in approved[offset:] + approved[:offset]]
+                    pairs, ids, quote_candidates = {}, set(), []
+                    for pair, state in routes:
+                        if pair not in pairs and set(pair) <= selected_ids and len(ids.union(pair)) <= 64:
+                            pairs[pair] = None
                             ids.update(pair)
                             if state == "pending_depth":
                                 quote_candidates.append((pair, *signals[pair]))
