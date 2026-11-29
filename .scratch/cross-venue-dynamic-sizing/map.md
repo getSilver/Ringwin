@@ -32,11 +32,11 @@ Status: open
 
 [01](issues/01-route-funds.md) 已通过正式 StrategyHost 的双 IOC 及两种 Maker 腿序的离线定向验收。现货腿沿用买入开仓、卖出退出，Writer 核对退出库存并持有双腿准入与预留。
 
-02 与 03 可并行。03 使用已有固定档验证执行反馈，04 汇合两条路径。
+[02](issues/02-size-ladder.md) 已实现同一 StrategyCursor 的资金投影、双腿数量档、Admission 估值和周期手数绑定的共享入口。离线检查覆盖资金受限后选中合格小档。实际发布策略包的资金回调和 Writer 联测待完成。03 使用已有固定档验证执行反馈，04 汇合两条路径。
 
 ## Not yet specified
 
-数量档的具体取样方式由 02 在已有候选数上限内确定。
+多路线共享资金的逐笔重算由 04 定义。
 
 ## Out of scope
 

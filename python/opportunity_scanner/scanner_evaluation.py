@@ -12,6 +12,7 @@ from pathlib import Path
 from opportunity_scanner import arbitrage_scanner as s
 from opportunity_scanner.scanner_archive import freeze, thaw, MAX_BYTES
 from opportunity_scanner.scanner_config import atomic_json, _object
+from strategies.cross_venue import arbitrage_admission as admission
 from strategies.cross_venue import arbitrage_baseline as b
 from strategies.cross_venue import arbitrage_economics as e
 from strategies.cross_venue import arbitrage_evaluation as v
@@ -171,7 +172,36 @@ class EvaluationInputs:
             version=str(doc["version"]), digest=self.digest, missing=missing, plans=len(plans))
         return tuple(plans), failures, versions
 
-    def _plan(self, case, legs, at, max_age, max_skew, bindings, package_end, current_fees):
+    def propose_funded_route(self, selection, funds, route_identity, observations, approval, signal, facts, *,
+                             max_base, entry_limits, minimum_notionals, case_for_quantity, case_until_ns,
+                             occupancy_ns):
+        """Rebuild a package's quantity-specific research cases on the funded Host cutoff."""
+        self._remember(observations)
+        indexed = {o.identity: o for o in observations}
+        route = next((route for route in funds.routes if route.identity == route_identity), None)
+
+        def build_option(base, lots, fills, fees, version):
+            case = case_for_quantity(base, lots, fills)
+            if case is None:
+                return None
+            legs = tuple(indexed[identity] for identity in approval.key[0])
+            case = dict(case, entry_limits=entry_limits, entry_minimum_notionals=minimum_notionals,
+                        funds_available=tuple(leg.available_atoms for leg in route.legs))
+            if (case["key"] != approval.key or case["target_lots"] != lots
+                    or case["policy"].original_base != base):
+                raise b.Rejected("route_quantity_case")
+            account_atoms = {}
+            plan = self._plan(case, legs, facts.at_ns, selection.config.max_book_age_ns,
+                              selection.config.max_leg_skew_ns, {}, case_until_ns,
+                              fees if version is not None else None, account_atoms=account_atoms)
+            return admission.Option(replace(plan, fee_version=version), lots, tuple(account_atoms.items()),
+                                    occupancy_ns, approval.execution_hash)
+
+        return selection.propose_route(funds, route_identity, observations, approval, signal, facts,
+            max_base=max_base, entry_limits=entry_limits, minimum_notionals=minimum_notionals,
+            build_option=build_option)
+
+    def _plan(self, case, legs, at, max_age, max_skew, bindings, package_end, current_fees, *, account_atoms=None):
         components = {"policy": v.Policy, "estimator": v.Estimator, "calibration": p.Calibration,
                       "simulation_error": p.SimulationError, "limits": v.Limits, "bounds": v.RebaseBounds}
         for name, cls in components.items():
@@ -294,7 +324,11 @@ class EvaluationInputs:
                       +case["capital_buffers"][i]+funding_reserve)
             if needed > case["funds_available"][i]:
                 raise LegUnavailable(i, "insufficient_funds")
-            occupied += needed*e.quote_factor(rule, target)/rule.settlement_factor
+            converted = needed*e.quote_factor(rule, target)/rule.settlement_factor
+            if account_atoms is not None:
+                converted = max(1, e.ceil_atoms(converted))
+                account_atoms[o.account] = converted
+            occupied += converted
         scenarios = []
         for source in case["scenarios"]:
             entry = source.entry

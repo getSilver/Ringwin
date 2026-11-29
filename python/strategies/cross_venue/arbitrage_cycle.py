@@ -347,6 +347,16 @@ class Cycle:
         self.matched_base = None
 
     @classmethod
+    def from_sized_admission(cls, template, request, option, *, fees=None):
+        """Apply the selected quantity and protected prices to the execution configuration."""
+        if not request.route_identity:
+            raise b.Rejected("admission_binding")
+        plan = replace(template, request_ref=request.identity, policy=option.plan.policy,
+                       legs=tuple(replace(leg, target_lots=lots) for leg, lots in zip(template.legs, request.lots)),
+                       entry_limits=request.entry_limits, target_atoms=request.target_atoms)
+        return cls.from_admission(plan, request, option, fees=fees)
+
+    @classmethod
     def from_admission(cls, plan, request, option, *, fees=None):
         """Bind 08's recommendation; execution parameters must match certified execution_hash.
 
@@ -360,6 +370,11 @@ class Cycle:
                 or plan.execution_hash != option.execution_hash
                 or request.target_atoms != plan.target_atoms or request.key != option.plan.key
                 or request.lots != option.lots or plan.policy != option.plan.policy
+                or request.entry_limits != option.entry_limits
+                or request.entry_limits and request.entry_limits != plan.entry_limits
+                or request.route_identity != option.route_identity
+                or request.portfolio_identity != option.portfolio_identity
+                or request.route_identity and request.portfolio_identity != plan.portfolio
                 or tuple(x.target_lots for x in plan.legs) != option.lots
                 or tuple((x.account, x.rules.instrument) for x in plan.legs) != tuple((x[1], x[2]) for x in request.key[0])):
             raise b.Rejected("admission_binding")

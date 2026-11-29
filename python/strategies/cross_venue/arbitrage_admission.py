@@ -1,5 +1,5 @@
 """Offline whitelist/admission contract. Core facts and replies stay authoritative."""
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from fractions import Fraction
 import json
 
@@ -147,6 +147,9 @@ class Option:
     account_atoms: tuple
     occupancy_ns: int
     execution_hash: str
+    entry_limits: tuple = ()
+    route_identity: int = 0
+    portfolio_identity: int = 0
 
     def __post_init__(self):
         _tuples(self.lots, self.account_atoms, *self.account_atoms)
@@ -232,6 +235,9 @@ class Request:
     estimator_digest: str
     valid_until_ns: int
     score: Fraction
+    entry_limits: tuple = ()
+    route_identity: int = 0
+    portfolio_identity: int = 0
 
 
 @dataclass(frozen=True)
@@ -239,6 +245,92 @@ class Decision:
     request: object = None
     query_identity: object = None
     rejections: tuple = ()
+
+
+def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capacity, fees, at_ns, max_age_ns):
+    """Yield paired order lots and the entry fills used to build each scenario set."""
+    first, second = (Fraction(o.rules.base_atoms_per_lot) for o in legs)
+    ratio = second / first
+    steps = ratio.numerator, ratio.denominator
+    unit = first * steps[0]
+    a, z = route.legs
+    if (not e.compatible_exposure(legs[0].rules, legs[1].rules)
+            or Fraction(a.quantity_numerator, a.quantity_denominator) * steps[0]
+            != Fraction(z.quantity_numerator, z.quantity_denominator) * steps[1]):
+        raise b.Rejected("route_quantity_units")
+    low, high = 1, min(int(e.positive(max_base) // unit), *((2**63-1)//step for step in steps))
+    depth = []
+    for index, (leg, o, step, limit, fee) in enumerate(zip(route.legs, legs, steps, entry_limits, fees)):
+        rule = o.rules
+        if (leg.rules_version, leg.base_asset, leg.settlement_asset) != (
+                rule.version, rule.base_asset, rule.settlement[0] if rule.settlement else rule.quote_asset):
+            raise b.Rejected("route_rules")
+        if not o.continuous or not rule.valid_from_ns <= at_ns < rule.valid_until_ns:
+            return
+        side = "buy" if (index == 0) == (route.direction == 1) else "sell"
+        maker = route.mode == ("maker_first" if index == 0 else "maker_second")
+        book = scanner.decode_depth_snapshot(o.book)
+        if not 0 <= at_ns - book["visible_at_ns"] < max_age_ns:
+            return
+        min_notional = max(rule.min_notional_atoms, minimum_notionals[index])
+        low = max(low, e.ceil_atoms(Fraction(rule.min_lots, step)),
+                  e.ceil_atoms(Fraction(min_notional, rule.notional(limit, step))))
+        if high < low:
+            return
+        if maker:
+            opposite = book["asks" if side == "buy" else "bids"][0][0]
+            if (limit >= opposite if side == "buy" else limit <= opposite):
+                return
+            fills = ((limit, high * step),)
+        else:
+            sweep = e.sweep(book, rule, side, high * step, limit, now_ns=at_ns, max_age_ns=max_age_ns)
+            fills = sweep.fills
+            high = min(high, sweep.filled_lots // step)
+        depth.append(fills)
+        charge = None if fee is None else (fee.fee_asset, fee.maker_ppm if maker else fee.taker_ppm)
+        # At a fixed protected price the required cash is monotone. Reducing
+        # margin exemptions can only disappear as lots increase.
+        bottom, top = low - 1, high
+        while bottom < top:
+            middle = (bottom + top + 1) // 2
+            if leg.affords_at(middle * step, side, limit, charge):
+                bottom = middle
+            else:
+                top = middle - 1
+        high = min(high, bottom)
+        if high < low:
+            return
+    candidates = {high}
+    if capacity > 1:
+        candidates.add(low)
+    breaks = set()
+    for step, fills in zip(steps, depth):
+        cumulative = 0
+        for _, lots in fills:
+            cumulative += lots
+            breaks.add(cumulative // step)
+    for count in sorted(breaks, reverse=True):
+        if len(candidates) == capacity:
+            break
+        if low < count < high:
+            candidates.add(count)
+    count = high // 2
+    while len(candidates) < capacity and count > low:
+        candidates.add(count)
+        count //= 2
+    for count in sorted(candidates, reverse=True):
+        lots = tuple(count * step for step in steps)
+        fills_by_leg = []
+        for remaining, fills in zip(lots, depth):
+            selected = []
+            for ticks, available in fills:
+                take = min(remaining, available)
+                selected.append((ticks, take))
+                remaining -= take
+                if not remaining:
+                    break
+            fills_by_leg.append(tuple(selected))
+        yield count * unit, lots, tuple(fills_by_leg)
 
 
 class Admission:
@@ -260,6 +352,65 @@ class Admission:
         self.started_at_ns = None
         self.evaluated = {}
         self.reservation_revision = 0
+
+    def propose_route(self, funds, route_identity, observations, approval, signal, facts, *,
+                      max_base, entry_limits, build_option, minimum_notionals=(0, 0)):
+        """Size one approved route in a formal Host's funded callback.
+
+        build_option(base, lots, fills, fee_rules, fee_version) builds a fresh
+        Option from the route's scenario model. Return None for an invalid tier.
+        Fills describe full protected execution, with a hypothetical fill at
+        the quoted price on the Maker leg. Queue and partial-fill scenarios
+        remain inputs to the existing evaluator.
+        """
+        if funds.cursor != facts.cursor:
+            raise b.Rejected("route_funds_cursor")
+        route = next((route for route in funds.routes if route.identity == route_identity), None)
+        if self.pending or not facts.opening_allowed or route is None:
+            return self.propose(observations, (), (approval,), (signal,), facts), None
+        pair = tuple((leg.venue, leg.account, leg.instrument) for leg in route.legs)
+        maker = {"taker_taker": None, "maker_first": 0, "maker_second": 1}[route.mode]
+        key = pair, route.direction, "taker_taker" if maker is None else "maker_taker", maker
+        if approval.key != key:
+            raise b.Rejected("route_approval")
+        indexed = {o.identity: o for o in observations}
+        if any(identity not in indexed for identity in pair):
+            return self.propose(observations, (), (approval,), (signal,), facts), None
+        legs = tuple(indexed[identity] for identity in pair)
+        if tuple(o.kind for o in legs) != tuple("spot" if leg.product == "spot" else "linear" for leg in route.legs):
+            raise b.Rejected("route_product")
+        _tuples(entry_limits, minimum_notionals)
+        if len(entry_limits) != 2 or any(not 0 < e.integer(limit, 1) < 2**63 for limit in entry_limits):
+            raise b.Rejected("entry_limits")
+        if len(minimum_notionals) != 2:
+            raise b.Rejected("minimum_notionals")
+        for minimum in minimum_notionals:
+            e.integer(minimum)
+        try:
+            snapshot = self.fees.opening_snapshot() if self.fees is not None else None
+            version = snapshot.view()["version"] if snapshot is not None else None
+            fees = tuple(snapshot.rule(o, version=version) for o in legs) if snapshot is not None else (None, None)
+        except ValueError as error:
+            signal.invalidate()
+            return Decision(rejections=((scanner.candidate_id(*key), str(error)),)), None
+        cfg = self.config
+        options = []
+        for base, lots, fills in _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base,
+                min(cfg.max_quantity_candidates, cfg.max_batch_candidates), fees, facts.at_ns, cfg.max_book_age_ns):
+            try:
+                option = build_option(base, lots, fills, fees, version)
+            except b.Rejected:
+                continue
+            if option is None:
+                continue
+            if (option.plan.key != key or option.lots != lots or option.plan.policy.original_base != base
+                    or option.plan.fee_version != version):
+                raise b.Rejected("route_quantity_option")
+            options.append(replace(option, entry_limits=entry_limits, route_identity=route.identity,
+                                   portfolio_identity=route.portfolio))
+        decision = self.propose(legs, tuple(options), (approval,), (signal,), facts)
+        selected = next((option for option in options if decision.request and option.lots == decision.request.lots), None)
+        return decision, selected
 
     def propose(self, observations, options, approvals, signals, facts):
         cfg = self.config
@@ -395,12 +546,14 @@ class Admission:
         plan = option.plan
         scope = signal_scope(plan.pair, plan.policy.direction)
         state = states[scope]
+        scope_binding = (option.route_identity, option.portfolio_identity, option.entry_limits) if option.route_identity else ()
         identity = b.fingerprint("admission_request", (state.opportunity, state.evaluations_used,
-            cfg.content_hash, facts.cursor, row["id"], option.lots))
+            cfg.content_hash, facts.cursor, row["id"], option.lots, *scope_binding))
         until = min(state.deadline_ns, b.uint(facts.at_ns+cfg.recommendation_ttl_ns),
                     int(row["valid_until_ns"]), by_key[plan.key].valid_until_ns, cfg.valid_until_ns)
         request = Request(identity, scope, plan.key, option.lots, int(row["plan_atoms"]), int(row["target_atoms"]),
-            cfg.content_hash, facts.cursor, facts.fact_ref, row["scenario_digest"], row["estimator_digest"], until, score)
+            cfg.content_hash, facts.cursor, facts.fact_ref, row["scenario_digest"], row["estimator_digest"], until, score,
+            option.entry_limits, option.route_identity, option.portfolio_identity)
         self.pending, self.pending_signal = request, state
         state.pending = identity
         return Decision(request=request, rejections=tuple(sorted(rejected)))

@@ -195,9 +195,24 @@ validate/snapshot. A formal Host with manual opening fees delivers an immutable
 funds projection for approved cross-Venue routes to the optional
 `on_event_with_route_funds(event, funds)` callback. Its `funds.cursor` matches
 `event.sequence`. Packages using this callback budget for both payloads in
-`max_input_record_bytes`. A strategy can call `route.affords(members)` for each existing
-quantity tier using the intended two OrderIntent members, including both members
-of a Maker route. Existing packages keep their `on_event(event)` callback.
+`max_input_record_bytes`. A cross-Venue package can call
+`EvaluationInputs.propose_funded_route` from the funded callback with the approved
+route identity, current observations, configured maximum quantity in base atoms,
+both protected prices and any separately configured product minimum notionals.
+Admission derives
+the common lot step and bounds the ladder by product minimums, protected depth
+and both legs' available funds. It samples the feasible endpoints, visible depth
+breakpoints and successively smaller sizes within the configured candidate limit.
+The package supplies calibrated cases for the sampled quantities. The shared plan
+builder rebuilds each case against current depth, opening fees and Writer funds.
+A package with its own plan builder can use `Admission.propose_route` directly,
+which passes the paired lots, protected fills and current fees to the package.
+Admission scores the rebuilt options using the existing selection policy. Pass
+the returned request and option to
+`Cycle.from_sized_admission` for either execution mode. The cycle uses the chosen
+lots and protected prices with the approved execution configuration.
+Fixed-tier packages can call `route.affords(members)`, and event-only packages can
+keep their `on_event(event)` callback.
 The Host checks emitted fee-checked opening groups before publication. The Writer
 still owns joint admission and reservations.
 

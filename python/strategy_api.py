@@ -110,7 +110,10 @@ class LegFunds:
             ticks, remainder = divmod(price * 10**self.settlement_scale, self.tick_atoms * 10**6)
             if remainder:
                 return False
-        notional = _ceil(member.quantity * max(ticks, self.mark_ticks) * self.tick_atoms
+        return self.affords_at(member.quantity, member.side, ticks, fee)
+
+    def affords_at(self, lots, side, ticks, fee=None):
+        notional = _ceil(lots * max(ticks, self.mark_ticks) * self.tick_atoms
                          * self.quantity_numerator, self.quantity_denominator)
         quantum = self.rounding_atoms
         fee_atoms = _ceil(notional * self.fee_ppm, 1_000_000 * quantum) * quantum
@@ -118,13 +121,13 @@ class LegFunds:
             asset, rate = fee
             if asset == self.settlement_asset:
                 fee_atoms = max(fee_atoms, _ceil(notional * rate.numerator, 1_000_000 * rate.denominator))
-            elif rate and (self.product != "spot" or asset != self.base_asset or member.side != "buy"):
+            elif rate and (self.product != "spot" or asset != self.base_asset or side != "buy"):
                 return False
         if self.product == "spot":
-            if member.side == "sell":
-                return member.quantity <= self.sellable_lots and fee_atoms <= self.available_atoms
+            if side == "sell":
+                return lots <= self.sellable_lots and fee_atoms <= self.available_atoms
             return notional + fee_atoms <= self.available_atoms
-        delta = member.quantity if member.side == "buy" else -member.quantity
+        delta = lots if side == "buy" else -lots
         portfolio_reduces = self.portfolio_lots * delta < 0 and abs(delta) <= abs(self.portfolio_lots)
         exchange_reduces = self.exchange_lots * delta < 0 and abs(delta) <= abs(self.exchange_lots)
         rate = max(0 if portfolio_reduces else self.internal_margin_ppm,
