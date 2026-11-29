@@ -230,6 +230,8 @@ fn exerciseMaker(init: std.process.Init, path: []const u8, owner: *Owner, host: 
     try makerFill(owner, legs[maker], original, 3, 2000);
     try makerReport(owner, legs[maker], original, 4, .partially_filled, 2000, 8000);
     try host.pump(owner);
+    try publishTrade(owner, host, 4);
+    try std.testing.expectEqual(@as(u16, 2), owner.shard.oms.order_count);
     const cancel = owner.shard.oms.findCommand(2) orelse return error.MissingMakerCancel;
     try std.testing.expectEqual(.cancel, cancel.operation);
     try sendMakerCommand(owner, gateway, cancel);
@@ -289,7 +291,7 @@ fn exerciseMaker(init: std.process.Init, path: []const u8, owner: *Owner, host: 
 
     for (legs, 0..) |leg, index| try makerPosition(owner, leg, 11, if (index == 0) 10000 else -10000);
     try owner.checkpoint();
-    try publishTrade(owner, restarted, 4);
+    try publishTrade(owner, restarted, 5);
     for (legs, 0..) |leg, index| {
         const exit = try makerPlace(owner, gateway, &adapters[index], 13 + index, 10000, 100, .immediate_or_cancel);
         try std.testing.expect(exit.portfolio_reduce_only);

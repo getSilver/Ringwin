@@ -39,6 +39,7 @@ const Request = struct {
         compatibility: struct { python_abi: u32 },
         subscriptions: []const struct { event_type: bridge.EventType, schema_version: u16 },
         output_kinds: []const []const u8 = &.{},
+        opening_receipts: bool = false,
         limits: struct { max_output_frames_per_event: u8 },
     },
     recover: bool,
@@ -55,6 +56,7 @@ pub const Host = struct {
     delivered_events: u64 = 0,
     activation_ack: ?u64 = null,
     opening_fees_configured: bool = false,
+    opening_receipts: bool = false,
     order_queries_declared: bool = false,
     order_cancels_declared: bool = false,
     maker_intents_declared: bool = false,
@@ -156,6 +158,7 @@ pub const Host = struct {
             .gateway = gateway,
             .cursor = metadata.strategy_cursor,
             .opening_fees_configured = fee_scopes != null,
+            .opening_receipts = request.manifest.opening_receipts,
             .order_queries_declared = declares(request.manifest.output_kinds, "order_query"),
             .order_cancels_declared = declares(request.manifest.output_kinds, "order_cancel"),
             .maker_intents_declared = declares(request.manifest.output_kinds, "maker_intent"),
@@ -436,7 +439,7 @@ const Delivery = struct {
                         const shard = try self.owner.source();
                         const strategy = self.host.gateway.config.authorization.strategy_identity;
                         if (shard.pairTradingScopeBound(strategy) or shard.pair_authorizations.hasHistory(strategy)) {
-                            item.route_funds = try funds.encode(shard, strategy, record.sequence, &funds_storage);
+                            item.route_funds = try funds.encode(shard, strategy, record.sequence, self.host.opening_receipts, &funds_storage);
                         }
                     }
                 }

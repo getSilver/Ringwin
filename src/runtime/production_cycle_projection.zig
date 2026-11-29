@@ -13,6 +13,8 @@ pub const Order = struct {
     reported_lots: i64,
     applied_lots: i64,
     possible_lots: i64,
+    reserved_atoms: i128,
+    reservation_asset: trading.canonical.AssetIdentity,
     queryable: bool,
 };
 
@@ -35,6 +37,8 @@ pub fn orderView(shard: *const trading.TradingShard, order: trading.oms.Order) !
         .reported_lots = order.cumulative_quantity,
         .applied_lots = applied,
         .possible_lots = possible,
+        .reserved_atoms = if (order.reservation_active) order.reservation.atoms else 0,
+        .reservation_asset = order.reservation.asset,
         .queryable = if (terminal) applied != order.cumulative_quantity else order.state != .pending_submit,
     };
 }

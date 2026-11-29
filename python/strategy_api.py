@@ -98,6 +98,15 @@ class LegFunds:
     rounding_atoms: int
     available_atoms: int
     sellable_lots: int
+    portfolio_margin_atoms: int = 0
+    portfolio_reserved_atoms: int = 0
+    fills_pending: bool = False
+
+    def limit_price(self, ticks):
+        coefficient, remainder = divmod(self.tick_atoms * 10**18, 10**self.settlement_scale)
+        if not remainder:
+            return ExactLimitPrice(ticks, self.rules_version, coefficient)
+        return None
 
     def affords(self, member, fee=None):
         price = member.limit_price
@@ -143,10 +152,11 @@ class RouteFunds:
     direction: int
     mode: str
     legs: tuple
+    opening_allowed: bool = True
 
     def affords(self, members, fees=None):
         """Check one existing quantity tier with both proposed OrderIntent members."""
-        if len(members) != 2:
+        if not self.opening_allowed or len(members) != 2:
             return False
         orders = {(m.exchange_account_identity, m.instrument_identity): m for m in members}
         for index, leg in enumerate(self.legs):
@@ -162,9 +172,19 @@ class RouteFunds:
 
 
 @dataclass(frozen=True)
+class OpeningReceipt:
+    first_sequence: int
+    cursor: int
+    status: str
+    cycle_barrier: int | None = None
+
+
+@dataclass(frozen=True)
 class RouteFundsProjection:
     cursor: int
     routes: tuple
+    known_groups: frozenset = frozenset()
+    reserved_cycles: tuple = ()
 
     @classmethod
     def decode(cls, payload, cursor):
@@ -173,8 +193,18 @@ class RouteFundsProjection:
         view = json.loads(payload)
         if view["cursor"] != cursor:
             raise ValueError("route_funds_cursor")
-        return cls(cursor, tuple(RouteFunds(**{**route, "legs": tuple(LegFunds(**leg) for leg in route["legs"])})
-                                 for route in view["routes"]))
+        routes = tuple(RouteFunds(**{**route, "legs": tuple(LegFunds(**leg) for leg in route["legs"])})
+                       for route in view["routes"])
+        return cls(cursor, routes, frozenset(view.get("known_groups", ())),
+                   tuple((int(sequence), barrier) for sequence, barrier in view.get("reserved_cycles", {}).items()))
+
+    def opening_receipt(self, first_sequence):
+        """Look up this strategy's original opening group by its first IntentSequence."""
+        for sequence, barrier in self.reserved_cycles:
+            if sequence == first_sequence:
+                return OpeningReceipt(sequence, self.cursor, "reserved", barrier)
+        status = "rejected" if first_sequence in self.known_groups else "unknown"
+        return OpeningReceipt(first_sequence, self.cursor, status)
 
     def affords(self, members, fees=None):
         return any(route.affords(members, fees) for route in self.routes)
@@ -195,12 +225,12 @@ class RouteFundsProjection:
             if not lots or remainder:
                 continue
             # Price the peer at its committed mark until the actual hedge is submitted.
-            coefficient, remainder = divmod(peer.tick_atoms * 10**18, 10**peer.settlement_scale)
-            if remainder:
+            price = peer.limit_price(peer.mark_ticks)
+            if price is None:
                 continue
             hedge = OrderIntent(member.intent_sequence + 1, member.portfolio_identity, peer.account,
                                 peer.instrument, "sell" if member.side == "buy" else "buy", "ioc",
-                                False, lots, ExactLimitPrice(peer.mark_ticks, peer.rules_version, coefficient))
+                                False, lots, price)
             if route.affords((member, hedge), fees):
                 return True
         return False

@@ -366,7 +366,7 @@ class Admission:
         if funds.cursor != facts.cursor:
             raise b.Rejected("route_funds_cursor")
         route = next((route for route in funds.routes if route.identity == route_identity), None)
-        if self.pending or not facts.opening_allowed or route is None:
+        if self.pending or not facts.opening_allowed or route is None or not route.opening_allowed:
             return self.propose(observations, (), (approval,), (signal,), facts), None
         pair = tuple((leg.venue, leg.account, leg.instrument) for leg in route.legs)
         maker = {"taker_taker": None, "maker_first": 0, "maker_second": 1}[route.mode]

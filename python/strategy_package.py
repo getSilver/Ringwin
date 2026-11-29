@@ -293,7 +293,11 @@ def validate_bundle(data, policy, version=1):
         require(hashlib.sha256(manifest_bytes).hexdigest() == entry["package_manifest_sha256"],
                 "strategy manifest digest mismatch")
         manifest = parse_json(manifest_bytes)
-        fields(manifest, MANIFEST)
+        if type(manifest) is dict and "opening_receipts" in manifest:
+            fields(manifest, MANIFEST | {"opening_receipts"})
+            require(type(manifest["opening_receipts"]) is bool, "opening_receipts must be boolean")
+        else:
+            fields(manifest, MANIFEST)
         require(type(manifest["format_version"]) is int and manifest["format_version"] == 1
                 and type(manifest["strategy_api_version"]) is int
                 and manifest["strategy_api_version"] == 1, "unsupported strategy API or format")
@@ -346,6 +350,8 @@ def validate_bundle(data, policy, version=1):
         expected.update(prefix + name for name in names)
         record = {k: manifest[k] for k in ("definition_identity", "name", "runtime", "entrypoint",
                   "compatibility", "config_schema", "state_schema", "subscriptions", "output_kinds", "limits")}
+        if manifest.get("opening_receipts"):
+            record["opening_receipts"] = True
         record.update(manifest_path=manifest_path, package_manifest_sha256=entry["package_manifest_sha256"],
                       validation="passed", trading_authorized=False, qualifications=[])
         for kind in ("config_schema", "state_schema"):

@@ -2237,6 +2237,9 @@ pub const TradingShard = struct {
         exchange_lots: i64,
         fee_ppm: i64,
         rounding_atoms: i128,
+        portfolio_margin_atoms: i128,
+        portfolio_reserved_atoms: i128,
+        fills_pending: bool,
         available_atoms: i128,
         sellable_lots: i128,
     };
@@ -2258,6 +2261,10 @@ pub const TradingShard = struct {
         const exchange_cash = nativeRiskCash(&account.canonical_account, &account.instrument_registry, account.economic_fault_count, leg.account, leg.instrument, projection.exchange.settlement_balance_atoms) catch return null;
         const account_reserved = (try self.oms.reservationsForAccount(asset, leg.account)).atoms;
         const owned_reserved = (try self.oms.reservationsForPortfolio(leg.account, portfolio_id, asset)).atoms;
+        const fills_pending = for (self.oms.orders[0..self.oms.order_count]) |order| {
+            if (order.exchange_account == leg.account and order.cumulative_quantity > 0 and
+                order.cumulative_quantity > try projection.appliedCanonicalFillQuantity(order.id)) break true;
+        } else false;
         const slice = self.deployment.portfolioSliceLimit(leg.account, asset, portfolio_id) orelse return null;
         const owned_margin = portfolio.margin_atoms;
         var gross_margin = projection.portfolio.margin_atoms;
@@ -2301,6 +2308,9 @@ pub const TradingShard = struct {
             .exchange_lots = projection.exchange.positionForInstrument(leg.instrument).quantity,
             .fee_ppm = entry.margin.fee_ppm,
             .rounding_atoms = if (entry.margin.native) |native| native.margin_rounding_atoms else 1,
+            .portfolio_margin_atoms = owned_margin,
+            .portfolio_reserved_atoms = owned_reserved,
+            .fills_pending = fills_pending,
             .available_atoms = @min(
                 portfolio.settlement_balance_atoms - owned_margin - owned_reserved,
                 slice - owned_margin - owned_reserved,

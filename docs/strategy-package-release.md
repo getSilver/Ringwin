@@ -211,8 +211,27 @@ Admission scores the rebuilt options using the existing selection policy. Pass
 the returned request and option to
 `Cycle.from_sized_admission` for either execution mode. The cycle uses the chosen
 lots and protected prices with the approved execution configuration.
-Fixed-tier packages can call `route.affords(members)`, and event-only packages can
-keep their `on_event(event)` callback.
+Fixed-tier packages can call `route.affords(members)` and build native prices with
+`leg.limit_price(ticks)`. A route may carry current funds while
+`route.opening_allowed` is false if there is cycle occupancy, a Writer send
+hold or a reported fill still awaiting application to the economic projection.
+`portfolio_lots`, `portfolio_margin_atoms` and
+`portfolio_reserved_atoms` show the position and remaining order commitment in
+that leg's units. For a strategy subscribed to cycle projections, each order
+also reports its applied lots, possible outstanding lots and remaining
+reservation in its native asset.
+
+Set `opening_receipts: true` in the strategy package manifest to receive
+opening receipts. Include the Writer's retained group identities in the
+package's input budget. When a package emits a new opening group, save its
+first IntentSequence with the strategy's pending request. On subsequent funded callbacks, query
+`funds.opening_receipt(first_sequence)` using that sequence. Keep the pending
+identity on `unknown`. `reserved` carries the committed cycle barrier, and
+`rejected` indicates the Writer recorded the group without establishing a
+cycle. This lookup is for new opening groups, including a Maker cycle's first
+order. With a definitive receipt, evaluate the next opportunity against funds
+from the receipt's cursor or a later cursor. Event-only packages can continue
+using `on_event(event)`.
 The Host checks emitted fee-checked opening groups before publication. The Writer
 still owns joint admission and reservations.
 

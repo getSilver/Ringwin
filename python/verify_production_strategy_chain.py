@@ -294,74 +294,136 @@ class Strategy:
 
 MAKER = '''
 import json
-from dataclasses import replace
-from strategy_api import OrderQuery
+from dataclasses import asdict
+from strategy_api import IntentGroup, LegFunds, MakerIntent, OrderCancel, OrderIntent, OrderQuery, RouteFunds
 from strategy_host import decode_market_trade
-from strategies.cross_venue.arbitrage_cycle import Action, Intent
-from test_arbitrage_cycle import with_price_units
-from test_strategy_cycle_recovery import core_plan
 
 
 def validate_config(config):
-    assert json.loads(config)["maker"] in (0, 1)
+    assert json.loads(config)["route"] > 0
 
 
 def create(context, config):
-    return Strategy(json.loads(config)["maker"])
+    return Strategy(json.loads(config)["route"])
+
+
+def order_queries(cycle):
+    return tuple(OrderQuery(cycle["first_sequence"], order["intent_sequence"]) for order in cycle["orders"]
+                 if order["state"] == "unknown" or
+                 order["state"] == "canceled" and order["reported_lots"] != order["applied_lots"])
 
 
 class Strategy:
-    def __init__(self, maker):
-        self.maker = maker
+    def __init__(self, route):
+        self.route = route
 
     def validate(self):
         assert self.next_intent_sequence >= 7
 
     def restore(self, state):
-        self.next_intent_sequence, self.exiting = json.loads(state)
+        self.next_intent_sequence, self.exiting, self.pending, self.initial_reserved, binding = json.loads(state)
+        self.binding = (RouteFunds(**{**binding, "legs": tuple(LegFunds(**leg) for leg in binding["legs"])})
+                        if binding is not None else None)
 
     def snapshot(self):
-        return json.dumps([self.next_intent_sequence, self.exiting], separators=(",", ":")).encode()
+        return json.dumps([self.next_intent_sequence, self.exiting, self.pending, self.initial_reserved,
+                           None if self.binding is None else asdict(self.binding)],
+                          sort_keys=True, separators=(",", ":")).encode()
 
     def on_event(self, event):
-        maker, hedge = self.maker, 1 - self.maker
-        plan = core_plan(maker_mode=True)
-        plan = replace(plan, maker_leg=maker, first_sequence=7,
-                       legs=tuple(replace(leg, rules=replace(leg.rules, version=2)) for leg in plan.legs))
-        intents, cancels = (), ()
-        if event.event_type == 8:
-            if decode_market_trade(event.payload_bytes)["trade_identity"] == 3:
-                intents = ((maker, 10000, 100, False, "post-only"),)
-            else:
-                self.exiting = True
-                intents = ((0, 10000, 100, True, "ioc"), (1, 10000, 100, True, "ioc"))
-        else:
+        if event.event_type == 9:
+            return order_queries(json.loads(event.payload_bytes)["cycles"][0])
+        return ()
+
+    def on_event_with_route_funds(self, event, funds):
+        if self.pending is not None:
+            receipt = funds.opening_receipt(self.pending)
+            if receipt.status == "unknown":
+                return ()
+            if receipt.status == "reserved":
+                assert receipt.cycle_barrier <= funds.cursor, receipt
+            self.pending = None
+        if event.event_type == 9:
             projection = json.loads(event.payload_bytes)
             cycle, = projection["cycles"]
             orders = cycle["orders"]
             original = orders[0]
-            uncertain = tuple(OrderQuery(7, order["intent_sequence"]) for order in orders
-                              if order["state"] == "unknown" or
-                              order["state"] == "canceled" and order["reported_lots"] != order["applied_lots"])
+            uncertain = order_queries(cycle)
             if projection["recovery"] or uncertain:
+                if original["state"] == "canceled":
+                    assert original["possible_lots"] == original["reported_lots"] - original["applied_lots"], original
+                    assert not any(route.opening_allowed for route in funds.routes if route.identity == self.route)
                 return uncertain
             if self.exiting:
                 return ()
+        current = next((route for route in funds.routes if route.identity == self.route), None)
+        route = current if current is not None else self.binding
+        if route is None:
+            return ()
+        legs = route.legs
+        maker = 0 if route.mode == "maker_first" else 1
+        hedge = 1 - maker
+        targets = tuple(leg.quantity_denominator // leg.quantity_numerator for leg in legs)
+        intents, cancels = (), ()
+        if event.event_type == 8:
+            trigger = decode_market_trade(event.payload_bytes)["trade_identity"]
+            if trigger in (3, 4):
+                if trigger == 4:
+                    leg = legs[maker]
+                    target = targets[maker]
+                    position = abs(leg.portfolio_lots)
+                    assert not route.opening_allowed and 0 < position < target, route
+                    assert leg.portfolio_margin_atoms > 0, leg
+                    remaining = self.initial_reserved * (target - position)
+                    assert leg.portfolio_reserved_atoms == (remaining + target - 1) // target, leg
+                if current is None or not current.opening_allowed:
+                    return ()
+                assert funds.opening_receipt(self.next_intent_sequence).status == "unknown"
+                self.pending = self.next_intent_sequence
+                self.binding = current
+                intents = ((maker, targets[maker], legs[maker].mark_ticks, False, "post-only"),)
+            else:
+                self.exiting = True
+                intents = tuple((i, targets[i], leg.mark_ticks, True, "ioc") for i, leg in enumerate(legs))
+        else:
             assert self.next_intent_sequence == 7 + len(orders), "Maker admission failed"
-            quotes = [o for o in orders if o["account"] == original["account"]]
-            hedges = [o for o in orders if o["account"] != original["account"]]
+            positions = {(leg["account"], leg["instrument"]): leg["position_lots"] for leg in cycle["legs"]}
+            maker_leg, hedge_leg = legs[maker], legs[hedge]
+            if self.initial_reserved is None:
+                assert original["reserved_atoms"] > 0, original
+                self.initial_reserved = original["reserved_atoms"]
+            if original["state"] == "canceled":
+                assert original["reserved_atoms"] == 0 and (current is None or not current.opening_allowed), original
+                assert positions[maker_leg.account, maker_leg.instrument] != 0, cycle
+            quotes = [o for o in orders if (o["account"], o["instrument"]) == (original["account"], original["instrument"])]
+            hedges = [o for o in orders if o not in quotes]
             applied = sum(o["applied_lots"] for o in quotes)
             outstanding = sum(o["applied_lots"] + o["possible_lots"] for o in hedges)
+            hedge_target = (applied * maker_leg.quantity_numerator * hedge_leg.quantity_denominator
+                            // (maker_leg.quantity_denominator * hedge_leg.quantity_numerator))
             if original["state"] == "partially_filled":
+                assert original["applied_lots"] == applied and original["possible_lots"] == targets[maker] - applied, original
+                assert not route.opening_allowed and positions[hedge_leg.account, hedge_leg.instrument] == 0, cycle
                 cancels = (7,)
-            if applied > outstanding:
-                intents = ((hedge, applied - outstanding, 100, False, "ioc"),)
+            if hedge_target > outstanding:
+                intents = ((hedge, hedge_target - outstanding, hedge_leg.mark_ticks, False, "ioc"),)
             elif len(quotes) == 1 and original["state"] == "canceled" and all(o["state"] == "filled" for o in hedges):
-                intents = ((maker, 10000 - applied, 95 if maker == 0 else 105, False, "post-only"),)
-        action = Action(plan, event.sequence, "fixture", tuple(Intent(self.next_intent_sequence + i, *intent)
-                        for i, intent in enumerate(intents)), cancels=cancels)
+                offset = -5 if (maker == 0) == (route.direction == 1) else 5
+                intents = ((maker, targets[maker] - applied, maker_leg.mark_ticks + offset, False, "post-only"),)
+        outputs = tuple(OrderCancel(7, sequence) for sequence in cancels)
+        members = []
+        for sequence, (index, lots, ticks, reducing, tif) in enumerate(intents, self.next_intent_sequence):
+            leg = legs[index]
+            buy = ((index == 0) == (route.direction == 1)) != reducing
+            members.append(OrderIntent(sequence, route.portfolio, leg.account, leg.instrument,
+                                       "buy" if buy else "sell", tif, reducing, lots, leg.limit_price(ticks)))
         self.next_intent_sequence += len(intents)
-        return with_price_units(action, base_scale=4).package_outputs(fee_version=None if self.exiting else "1")
+        if len(members) == 2:
+            return outputs + (IntentGroup(tuple(members)),)
+        if members:
+            peer = legs[1 - intents[0][0]]
+            return outputs + (MakerIntent(members[0], 7, peer.account, peer.instrument, "1"),)
+        return outputs
 '''
 
 
@@ -408,14 +470,15 @@ def configure_host(core, root, cursor, *, bad_ack=False, dual_ioc=False, order_q
         checkpoint_path.write_bytes(checkpoint)
     if maker is not None:
         binding["scopes"].append(dict(exchange_account=f"{30:032x}", instrument=f"{102:032x}"))
-        config = strategy_package.canonical(dict(maker=maker))
+        config = strategy_package.canonical(dict(route=98765))
         binding.update(config_json=config.decode("ascii"), config_sha256=hashlib.sha256(config).hexdigest())
         manifest.update(subscriptions=[dict(event_type=i, schema_version=1) for i in (8, 9)],
-                        output_kinds=["maker_intent", "intent_group", "order_cancel", "order_query"])
-        manifest["limits"]["max_output_frames_per_event"] = 3
+                        output_kinds=["maker_intent", "intent_group", "order_cancel", "order_query"],
+                        opening_receipts=True)
+        manifest["limits"].update(max_output_frames_per_event=3, max_input_record_bytes=656 * 1024)
         checkpoint = strategy_host.encode_payload_checkpoint(dict(
             schema_registry=strategy_host.SCHEMA_REGISTRY, strategy=9, definition=42, state_schema=61,
-            state_schema_version=1, config_version=1, cursor=cursor, next_intent=7), b'[7,false]')
+            state_schema_version=1, config_version=1, cursor=cursor, next_intent=7), b'[7,false,null,null,null]')
         checkpoint_path.write_bytes(checkpoint)
     spec = dict(binding=binding, manifest=manifest, package_root=str(package_root), recover=True,
                 checkpoint_cursor=cursor, checkpoint=dict(cursor=cursor, sha256=hashlib.sha256(checkpoint).hexdigest()))
