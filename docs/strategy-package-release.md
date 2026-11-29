@@ -191,7 +191,17 @@ delivered offline. No credentials, sockets, activation identity or core capabili
 are passed to the Host.
 
 The fixed API calls validate_config/create, bounded on_event callbacks and final
-validate/snapshot. A fresh instance must restore the snapshot, agree on IntentSequence,
+validate/snapshot. A formal Host with manual opening fees delivers an immutable
+funds projection for approved cross-Venue routes to the optional
+`on_event_with_route_funds(event, funds)` callback. Its `funds.cursor` matches
+`event.sequence`. Packages using this callback budget for both payloads in
+`max_input_record_bytes`. A strategy can call `route.affords(members)` for each existing
+quantity tier using the intended two OrderIntent members, including both members
+of a Maker route. Existing packages keep their `on_event(event)` callback.
+The Host checks emitted fee-checked opening groups before publication. The Writer
+still owns joint admission and reservations.
+
+A fresh instance must restore the snapshot, agree on IntentSequence,
 reproduce the same canonical payload and pass validate before Ready. Zig then
 requests a checkpoint at that exact cursor, verifies its metadata, content identity,
 private-state digest and next IntentSequence, and publishes it through the existing

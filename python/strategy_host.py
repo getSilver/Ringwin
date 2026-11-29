@@ -659,6 +659,7 @@ class InputRecord(NamedTuple):
     monotonic_time_ns: int
     wall_time_utc_ns: int
     payload: bytes
+    route_funds: bytes = b""
 
 
 def decode_component_batch(batch, session, number, cursor):
@@ -679,10 +680,11 @@ def decode_component_batch(batch, session, number, cursor):
         if len(batch)-offset < 64:
             raise ValueError("short component record")
         length, size, kind, version, flags, sequence = struct.unpack_from("<IIHHIQ", batch, offset)
-        if (length < 64 or length % 8 or length > len(batch)-offset or size > length-64 or
+        funds_size, funds_version = struct.unpack_from("<II", batch, offset+56)
+        if (length < 64 or length % 8 or length > len(batch)-offset or size + funds_size > length-64 or
                 kind not in range(1, 10) or version != 1 or flags & ~0x1f or
-                any(batch[offset+56:offset+64]) or not previous < sequence <= last or
-                any(batch[offset+64+size:offset+length])):
+                funds_version != bool(funds_size) or not previous < sequence <= last or
+                any(batch[offset+64+size+funds_size:offset+length])):
             raise ValueError("invalid component record")
         payload = batch[offset+64:offset+64+size]
         if kind == 8:
@@ -692,7 +694,8 @@ def decode_component_batch(batch, session, number, cursor):
         if len(records) >= count:
             raise ValueError("component record count")
         times = struct.unpack_from("<qqqq", batch, offset+24)
-        records.append(InputRecord(kind, version, flags, sequence, *times, payload))
+        funds = batch[offset+64+size:offset+64+size+funds_size]
+        records.append(InputRecord(kind, version, flags, sequence, *times, payload, funds))
         previous = sequence
         offset += length
     if len(records) != count:

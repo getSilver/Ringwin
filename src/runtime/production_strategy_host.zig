@@ -8,10 +8,12 @@ const trading = @import("../trading/trading_shard.zig");
 const market = @import("../market/market_projection.zig");
 const Owner = @import("demo/demo_authority.zig").Owner;
 const cycles = @import("production_cycle_projection.zig");
+const funds = @import("production_route_funds.zig");
 const execution = @import("../execution/execution_gateway.zig");
 
 const checkpoint_limit = 8 * 1024 * 1024 + 192;
-const input_capacity = 16 * 1024;
+const event_capacity = 16 * 1024;
+const input_capacity = event_capacity + funds.capacity;
 const output_limit = 16;
 
 pub const Config = struct {
@@ -404,7 +406,7 @@ const Delivery = struct {
                 if (record.sequence > self.through) return;
                 if (record.sequence != self.seen + 1) return error.StrategyHostSequenceGap;
                 self.seen = record.sequence;
-                var payload: [input_capacity]u8 = undefined;
+                var payload: [event_capacity]u8 = undefined;
                 var event = try self.project(record, &payload);
                 if (record.sequence <= self.host.cursor) continue;
                 // The read view belongs only to the current committed cutoff.
@@ -425,6 +427,16 @@ const Delivery = struct {
                                 .wall_time_utc_ns = @intCast(std.Io.Clock.real.now(self.io).nanoseconds),
                                 .payload = projection_bytes,
                             };
+                        }
+                    }
+                }
+                var funds_storage: [funds.capacity]u8 = undefined;
+                if (!self.suppress and self.host.opening_fees_configured) {
+                    if (event) |*item| {
+                        const shard = try self.owner.source();
+                        const strategy = self.host.gateway.config.authorization.strategy_identity;
+                        if (shard.pairTradingScopeBound(strategy) or shard.pair_authorizations.hasHistory(strategy)) {
+                            item.route_funds = try funds.encode(shard, strategy, record.sequence, &funds_storage);
                         }
                     }
                 }

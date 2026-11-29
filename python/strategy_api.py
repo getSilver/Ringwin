@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import json
 from typing import NamedTuple
 
 from strategy_package import require, uint
@@ -67,6 +69,138 @@ class MakerIntent(NamedTuple):
     peer_account: int
     peer_instrument: int
     fee_version: str
+
+
+
+def _ceil(numerator, denominator):
+    return -(-numerator // denominator)
+
+
+@dataclass(frozen=True)
+class LegFunds:
+    venue: int
+    account: int
+    instrument: int
+    rules_version: int
+    product: str
+    base_asset: int
+    settlement_asset: int
+    settlement_scale: int
+    quantity_numerator: int
+    quantity_denominator: int
+    tick_atoms: int
+    mark_ticks: int
+    internal_margin_ppm: int
+    venue_margin_ppm: int
+    portfolio_lots: int
+    exchange_lots: int
+    fee_ppm: int
+    rounding_atoms: int
+    available_atoms: int
+    sellable_lots: int
+
+    def affords(self, member, fee=None):
+        price = member.limit_price
+        if isinstance(price, ExactLimitPrice):
+            if (price.rules_version != self.rules_version or
+                    price.tick_coefficient * 10**self.settlement_scale != self.tick_atoms * 10**18):
+                return False
+            ticks = price.ticks
+        else:
+            ticks, remainder = divmod(price * 10**self.settlement_scale, self.tick_atoms * 10**6)
+            if remainder:
+                return False
+        notional = _ceil(member.quantity * max(ticks, self.mark_ticks) * self.tick_atoms
+                         * self.quantity_numerator, self.quantity_denominator)
+        quantum = self.rounding_atoms
+        fee_atoms = _ceil(notional * self.fee_ppm, 1_000_000 * quantum) * quantum
+        if fee is not None:
+            asset, rate = fee
+            if asset == self.settlement_asset:
+                fee_atoms = max(fee_atoms, _ceil(notional * rate.numerator, 1_000_000 * rate.denominator))
+            elif rate and (self.product != "spot" or asset != self.base_asset or member.side != "buy"):
+                return False
+        if self.product == "spot":
+            if member.side == "sell":
+                return member.quantity <= self.sellable_lots and fee_atoms <= self.available_atoms
+            return notional + fee_atoms <= self.available_atoms
+        delta = member.quantity if member.side == "buy" else -member.quantity
+        portfolio_reduces = self.portfolio_lots * delta < 0 and abs(delta) <= abs(self.portfolio_lots)
+        exchange_reduces = self.exchange_lots * delta < 0 and abs(delta) <= abs(self.exchange_lots)
+        rate = max(0 if portfolio_reduces else self.internal_margin_ppm,
+                   0 if exchange_reduces else self.venue_margin_ppm)
+        margin = _ceil(notional * rate, 1_000_000 * quantum) * quantum
+        return margin + fee_atoms <= self.available_atoms
+
+
+@dataclass(frozen=True)
+class RouteFunds:
+    identity: int
+    portfolio: int
+    direction: int
+    mode: str
+    legs: tuple
+
+    def affords(self, members, fees=None):
+        """Check one existing quantity tier with both proposed OrderIntent members."""
+        if len(members) != 2:
+            return False
+        orders = {(m.exchange_account_identity, m.instrument_identity): m for m in members}
+        for index, leg in enumerate(self.legs):
+            member = orders.get((leg.account, leg.instrument))
+            buy = (index == 0) == (self.direction == 1)
+            maker = self.mode == ("maker_first" if index == 0 else "maker_second")
+            if (member is None or member.portfolio_identity != self.portfolio or member.portfolio_reduce_only
+                    or member.quantity <= 0 or member.side != ("buy" if buy else "sell")
+                    or member.time_in_force != ("post-only" if maker else "ioc")
+                    or not leg.affords(member, fees.get((leg.account, leg.instrument)) if fees else None)):
+                return False
+        return True
+
+
+@dataclass(frozen=True)
+class RouteFundsProjection:
+    cursor: int
+    routes: tuple
+
+    @classmethod
+    def decode(cls, payload, cursor):
+        if not payload:
+            return None
+        view = json.loads(payload)
+        if view["cursor"] != cursor:
+            raise ValueError("route_funds_cursor")
+        return cls(cursor, tuple(RouteFunds(**{**route, "legs": tuple(LegFunds(**leg) for leg in route["legs"])})
+                                 for route in view["routes"]))
+
+    def affords(self, members, fees=None):
+        return any(route.affords(members, fees) for route in self.routes)
+
+    def affords_maker_opening(self, output, fees):
+        member = output.member
+        scope = (member.exchange_account_identity, member.instrument_identity)
+        peer_scope = (output.peer_account, output.peer_instrument)
+        for route in self.routes:
+            if route.mode == "taker_taker":
+                continue
+            maker_index = 0 if route.mode == "maker_first" else 1
+            maker, peer = route.legs[maker_index], route.legs[1-maker_index]
+            if scope != (maker.account, maker.instrument) or peer_scope != (peer.account, peer.instrument):
+                continue
+            lots, remainder = divmod(member.quantity * maker.quantity_numerator * peer.quantity_denominator,
+                                     maker.quantity_denominator * peer.quantity_numerator)
+            if not lots or remainder:
+                continue
+            # Price the peer at its committed mark until the actual hedge is submitted.
+            coefficient, remainder = divmod(peer.tick_atoms * 10**18, 10**peer.settlement_scale)
+            if remainder:
+                continue
+            hedge = OrderIntent(member.intent_sequence + 1, member.portfolio_identity, peer.account,
+                                peer.instrument, "sell" if member.side == "buy" else "buy", "ioc",
+                                False, lots, ExactLimitPrice(peer.mark_ticks, peer.rules_version, coefficient))
+            if route.affords((member, hedge), fees):
+                return True
+        return False
 
 
 def validate_outputs(outputs, before, after, manifest, binding):

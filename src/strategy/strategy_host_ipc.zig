@@ -396,14 +396,16 @@ pub fn validateBatchAt(
         if (bytes.len - offset < event_header_len) return .{ .status = .protocol_error };
         const record_len = get(u32, bytes, offset);
         const payload_len = get(u32, bytes, offset + 4);
+        const funds_len = get(u32, bytes, offset + 56);
         if (record_len < event_header_len or record_len % 8 != 0 or
             record_len > bytes.len - offset or
             payload_len > record_len - event_header_len or
             get(u16, bytes, offset + 8) < 1 or get(u16, bytes, offset + 8) > 9 or
             get(u16, bytes, offset + 10) != 1 or
             get(u32, bytes, offset + 12) & ~@as(u32, 0x1f) != 0 or
-            get(u64, bytes, offset + 56) != 0 or
-            !allZero(bytes[offset + event_header_len + payload_len .. offset + record_len]))
+            funds_len > record_len - event_header_len - payload_len or
+            get(u32, bytes, offset + 60) != @as(u32, @intFromBool(funds_len != 0)) or
+            !allZero(bytes[offset + event_header_len + payload_len + funds_len .. offset + record_len]))
             return .{ .status = .protocol_error };
         if (get(u16, bytes, offset + 8) == 8) {
             _ = @import("../market/market_trade.zig").decode(bytes[offset + event_header_len ..][0..payload_len]) catch return .{ .status = .protocol_error };

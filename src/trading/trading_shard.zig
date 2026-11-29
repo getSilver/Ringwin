@@ -2218,6 +2218,152 @@ pub const TradingShard = struct {
             intent.order_type != target.order_type or intent.time_in_force != target.time_in_force;
     }
 
+    pub const RouteLegFunds = struct {
+        venue: u64,
+        account: u128,
+        instrument: u128,
+        rules_version: u32,
+        product: canonical.Product,
+        base_asset: u64,
+        settlement_asset: u64,
+        settlement_scale: u8,
+        quantity_numerator: i64,
+        quantity_denominator: i64,
+        tick_atoms: i128,
+        mark_ticks: i128,
+        internal_margin_ppm: i64,
+        venue_margin_ppm: i64,
+        portfolio_lots: i64,
+        exchange_lots: i64,
+        fee_ppm: i64,
+        rounding_atoms: i128,
+        available_atoms: i128,
+        sellable_lots: i128,
+    };
+
+    pub noinline fn routeLegFunds(self: *const TradingShard, strategy: u128, portfolio_id: u128, leg: @import("pair_trading_authorization.zig").Leg, side: oms.Side) !?RouteLegFunds {
+        const account = self.accountState(leg.account) orelse return null;
+        const projection = &account.economic_projection;
+        const portfolio = projection.portfolioLayer(portfolio_id) orelse return null;
+        const entry = account.instrument_registry.get(leg.instrument) orelse return null;
+        if (!entry.tradingAuthorization(strategy).enabled or account.risk_lease_allocation == null or
+            account.risk_lease_valid_through_barrier < self.authoritativeBarrier() or projection.reconciliation_break or
+            projection.settlement_asset != entry.rules.settlement_asset) return null;
+        const market = self.canonical_market.get(leg.instrument) orelse return null;
+        if (market.health != .healthy) return null;
+        const mark = market.mark orelse return null;
+        if (mark.rules_version != entry.rules.version) return null;
+        const asset = entry.rules.settlement_asset;
+        const settlement = self.asset_registry.get(asset) orelse return null;
+        const exchange_cash = nativeRiskCash(&account.canonical_account, &account.instrument_registry, account.economic_fault_count, leg.account, leg.instrument, projection.exchange.settlement_balance_atoms) catch return null;
+        const account_reserved = (try self.oms.reservationsForAccount(asset, leg.account)).atoms;
+        const owned_reserved = (try self.oms.reservationsForPortfolio(leg.account, portfolio_id, asset)).atoms;
+        const slice = self.deployment.portfolioSliceLimit(leg.account, asset, portfolio_id) orelse return null;
+        const owned_margin = portfolio.margin_atoms;
+        var gross_margin = projection.portfolio.margin_atoms;
+        for (projection.extra_portfolios[0..projection.extra_portfolio_count]) |extra|
+            gross_margin = try std.math.add(i128, gross_margin, extra.layer.margin_atoms);
+        var sellable_lots: i128 = 0;
+        if (entry.product == .spot and side == .sell) {
+            const unit = try self.baseAtomsPerLot(entry);
+            var exchange_frozen = try self.cycles.reservedAtoms(leg.account, projection.primary_portfolio_identity, unit.asset);
+            for (projection.extra_portfolios[0..projection.extra_portfolio_count]) |extra|
+                exchange_frozen = try std.math.add(i128, exchange_frozen, try self.cycles.reservedAtoms(leg.account, extra.identity, unit.asset));
+            const owned_frozen = try self.cycles.reservedAtoms(leg.account, portfolio_id, unit.asset);
+            const owned_sells = try self.spotSellCommitments(&account.instrument_registry, projection, leg.account, portfolio_id, leg.instrument, unit.asset, null);
+            const exchange_sells = try self.spotSellCommitments(&account.instrument_registry, projection, leg.account, 0, leg.instrument, unit.asset, null);
+            var sellable_atoms = @min(
+                portfolio.spotInventoryAtoms(unit.asset) - owned_frozen - owned_sells.atoms,
+                projection.exchange.spotInventoryAtoms(unit.asset) - exchange_frozen - exchange_sells.atoms,
+            );
+            if (account.canonical_account.bootstrap != null) {
+                const native = account.canonical_account.nativeAvailable(unit.asset) orelse return null;
+                sellable_atoms = @min(sellable_atoms, native.atoms);
+            }
+            sellable_lots = @divFloor(sellable_atoms, unit.atoms);
+        }
+        return .{
+            .venue = leg.venue,
+            .account = leg.account,
+            .instrument = leg.instrument,
+            .rules_version = entry.rules.version,
+            .product = entry.product,
+            .base_asset = entry.rules.base_asset,
+            .settlement_asset = asset,
+            .settlement_scale = settlement.definition.atomic_scale,
+            .quantity_numerator = entry.rules.quantity_numerator,
+            .quantity_denominator = entry.rules.quantity_denominator,
+            .tick_atoms = entry.margin.price_tick_atoms,
+            .mark_ticks = mark.ticks,
+            .internal_margin_ppm = entry.margin.internal_initial_margin_ppm,
+            .venue_margin_ppm = entry.margin.venue_initial_margin_ppm,
+            .portfolio_lots = portfolio.positionForInstrument(leg.instrument).quantity,
+            .exchange_lots = projection.exchange.positionForInstrument(leg.instrument).quantity,
+            .fee_ppm = entry.margin.fee_ppm,
+            .rounding_atoms = if (entry.margin.native) |native| native.margin_rounding_atoms else 1,
+            .available_atoms = @min(
+                portfolio.settlement_balance_atoms - owned_margin - owned_reserved,
+                slice - owned_margin - owned_reserved,
+                account.strategy_limit_atoms - owned_reserved,
+                projection.exchange.settlement_balance_atoms - projection.exchange.margin_atoms - account_reserved,
+                exchange_cash,
+                account.risk_lease_atoms - gross_margin - account_reserved,
+                @min(account.exchange_account_limit_atoms, account.global_limit_atoms) - account_reserved,
+            ),
+            .sellable_lots = sellable_lots,
+        };
+    }
+
+    fn spotSellCommitments(self: *const TradingShard, registry: *const instrument_registry.Registry, projection: *const economics_module.Projection, account: u128, portfolio_id: u128, instrument: u128, asset: u64, amending: ?oms.Intent) !struct { atoms: i128, instrument_lots: i64, amendment_lots: ?i64 } {
+        var amendment_lots: ?i64 = null;
+        var committed_sell_atoms: i128 = 0;
+        var committed_instrument_lots: i64 = 0;
+        for (self.oms.orders[0..self.oms.order_count]) |order| {
+            if (self.decision_domain_identity != 0 and order.exchange_account != account) continue;
+            if (portfolio_id != 0 and order.portfolio != portfolio_id and self.deployment.sealed) continue;
+            const ordered = registry.get(order.instrument) orelse return error.UnknownOmsInstrument;
+            if (ordered.product != .spot or ordered.rules.base_asset != asset or order.side != .sell) continue;
+            const order_unit = try self.baseAtomsPerLot(ordered);
+            // Reports describe executed lots; only unique applied fills
+            // have debited the native inventory backing those lots.
+            const applied = try projection.appliedCanonicalFillQuantity(order.id);
+            const obligation = if (order.reservation_active) @max(order.confirmed_quantity, @max(order.quantity, order.pending_basis_quantity)) else order.cumulative_quantity;
+            const remaining = @max(try std.math.sub(i64, obligation, applied), 0);
+            if (amending) |intent| if (order.id == intent.target_order_id) {
+                const prospective = try std.math.add(i64, intent.quantity, @max(try std.math.sub(i64, order.cumulative_quantity, applied), 0));
+                amendment_lots = @max(prospective, remaining);
+                continue;
+            };
+            if (order.instrument == instrument) committed_instrument_lots = try std.math.add(i64, committed_instrument_lots, remaining);
+            committed_sell_atoms = try std.math.add(i128, committed_sell_atoms, try std.math.mul(i128, remaining, order_unit.atoms));
+        }
+        for (self.oms.tombstones[0..self.oms.tombstone_count]) |archived| {
+            if (self.decision_domain_identity != 0 and archived.exchange_account != account) continue;
+            const archived_config = registry.get(archived.instrument) orelse return error.UnknownOmsInstrument;
+            if (archived_config.product != .spot or archived_config.rules.base_asset != asset) continue;
+            const archive_unit = try self.baseAtomsPerLot(archived_config);
+            const applied = try projection.appliedCanonicalFillQuantity(archived.order_id);
+            const remaining = @max(try std.math.sub(i64, archived.cumulative_quantity, applied), 0);
+            if (remaining == 0) continue;
+            var side: ?oms_module.Side = null;
+            var archived_portfolio: u128 = 0;
+            for (self.oms.command_history[0..self.oms.command_history_count]) |command| {
+                if (command.order_id == archived.order_id) {
+                    side = command.side;
+                    archived_portfolio = command.portfolio;
+                    break;
+                }
+            }
+            if (side == null) return error.IncompleteReconciliationEvidence;
+            if (portfolio_id != 0 and archived_portfolio != portfolio_id and self.deployment.sealed) continue;
+            if (side.? == .sell) {
+                if (archived.instrument == instrument) committed_instrument_lots = try std.math.add(i64, committed_instrument_lots, remaining);
+                committed_sell_atoms = try std.math.add(i128, committed_sell_atoms, try std.math.mul(i128, remaining, archive_unit.atoms));
+            }
+        }
+        return .{ .atoms = committed_sell_atoms, .instrument_lots = committed_instrument_lots, .amendment_lots = amendment_lots };
+    }
+
     fn qualifyOmsGroup(self: *TradingShard, group: oms_module.IntentGroup) !QualifiedIntentGroup {
         var qualified = group;
         var active: canonical.AssetAmount = .{ .asset = self.economic_projection.settlement_asset, .atoms = try self.activeReservationAtoms() };
@@ -2253,51 +2399,8 @@ pub const TradingShard = struct {
                     const gross = sell_layer.positionForInstrument(intent.instrument).quantity;
                     const unit = try self.baseAtomsPerLot(instrument_config);
                     var pending_lots: i64 = intent.quantity;
-                    var committed_sell_atoms: i128 = 0;
-                    var committed_instrument_lots: i64 = 0;
-                    for (self.oms.orders[0..self.oms.order_count]) |order| {
-                        if (self.decision_domain_identity != 0 and order.exchange_account != self.exchange_account_identity) continue;
-                        if (scope == 0 and order.portfolio != portfolio_id and self.deployment.sealed) continue;
-                        const ordered = self.instrumentEntry(order.instrument) orelse return error.UnknownOmsInstrument;
-                        if (ordered.product != .spot or ordered.rules.base_asset != unit.asset or order.side != .sell) continue;
-                        const order_unit = try self.baseAtomsPerLot(ordered);
-                        // Reports describe executed lots; only unique applied fills
-                        // have debited the native inventory backing those lots.
-                        const applied = try self.economic_projection.appliedCanonicalFillQuantity(order.id);
-                        const obligation = if (order.reservation_active) @max(order.confirmed_quantity, @max(order.quantity, order.pending_basis_quantity)) else order.cumulative_quantity;
-                        const remaining = @max(try std.math.sub(i64, obligation, applied), 0);
-                        if (intent.operation == .amend and order.id == intent.target_order_id) {
-                            const prospective = try std.math.add(i64, intent.quantity, @max(try std.math.sub(i64, order.cumulative_quantity, applied), 0));
-                            pending_lots = @max(prospective, remaining);
-                            continue;
-                        }
-                        if (order.instrument == intent.instrument) committed_instrument_lots = try std.math.add(i64, committed_instrument_lots, remaining);
-                        committed_sell_atoms = try std.math.add(i128, committed_sell_atoms, try std.math.mul(i128, remaining, order_unit.atoms));
-                    }
-                    for (self.oms.tombstones[0..self.oms.tombstone_count]) |archived| {
-                        if (self.decision_domain_identity != 0 and archived.exchange_account != self.exchange_account_identity) continue;
-                        const archived_config = self.instrumentEntry(archived.instrument) orelse return error.UnknownOmsInstrument;
-                        if (archived_config.product != .spot or archived_config.rules.base_asset != unit.asset) continue;
-                        const archive_unit = try self.baseAtomsPerLot(archived_config);
-                        const applied = try self.economic_projection.appliedCanonicalFillQuantity(archived.order_id);
-                        const remaining = @max(try std.math.sub(i64, archived.cumulative_quantity, applied), 0);
-                        if (remaining == 0) continue;
-                        var side: ?oms_module.Side = null;
-                        var archived_portfolio: u128 = 0;
-                        for (self.oms.command_history[0..self.oms.command_history_count]) |command| {
-                            if (command.order_id == archived.order_id) {
-                                side = command.side;
-                                archived_portfolio = command.portfolio;
-                                break;
-                            }
-                        }
-                        if (side == null) return error.IncompleteReconciliationEvidence;
-                        if (scope == 0 and archived_portfolio != portfolio_id and self.deployment.sealed) continue;
-                        if (side.? == .sell) {
-                            if (archived.instrument == intent.instrument) committed_instrument_lots = try std.math.add(i64, committed_instrument_lots, remaining);
-                            committed_sell_atoms = try std.math.add(i128, committed_sell_atoms, try std.math.mul(i128, remaining, archive_unit.atoms));
-                        }
-                    }
+                    const committed = try self.spotSellCommitments(&self.instrument_registry, &self.economic_projection, self.exchange_account_identity, if (scope == 0) portfolio_id else 0, intent.instrument, unit.asset, if (intent.operation == .amend) intent.* else null);
+                    pending_lots = committed.amendment_lots orelse pending_lots;
                     var group_sell_atoms: i128 = 0;
                     var group_instrument_lots: i64 = 0;
                     for (qualified.members[0..member_index]) |prior| {
@@ -2310,8 +2413,8 @@ pub const TradingShard = struct {
                         group_sell_atoms = try std.math.add(i128, group_sell_atoms, try std.math.mul(i128, prior.quantity, prior_unit.atoms));
                     }
                     group_sell_atoms = try std.math.add(i128, group_sell_atoms, try std.math.mul(i128, pending_lots, unit.atoms));
-                    const required = try std.math.add(i128, committed_sell_atoms, group_sell_atoms);
-                    try self.cycles.residual_lifecycle.checkSellCapacity(gross, pending_lots, committed_instrument_lots, group_instrument_lots);
+                    const required = try std.math.add(i128, committed.atoms, group_sell_atoms);
+                    try self.cycles.residual_lifecycle.checkSellCapacity(gross, pending_lots, committed.instrument_lots, group_instrument_lots);
                     var residual = try self.cycles.reservedAtoms(self.exchange_account_identity, if (scope == 0) portfolio_id else self.portfolio_identity, unit.asset);
                     if (scope == 1) for (self.economic_projection.extra_portfolios[0..self.economic_projection.extra_portfolio_count]) |entry| {
                         residual = try std.math.add(i128, residual, try self.cycles.reservedAtoms(self.exchange_account_identity, entry.identity, unit.asset));
@@ -4331,18 +4434,21 @@ pub const TradingShard = struct {
 
     /// The same current native evidence qualifies risk and authorizes dispatch.
     pub fn currentNativeRiskCash(self: *const TradingShard, instrument: canonical.InstrumentIdentity) !i128 {
-        if (self.economic_fault_count != 0) return error.ExchangeOpeningGateClosed;
-        const configured = self.instrumentEntry(instrument) orelse return error.UnknownOmsInstrument;
-        var observed_exchange_cash = self.exchangeCash();
-        if (self.canonical_account.bootstrap != null) {
-            const account = &self.canonical_account;
-            if (!account.valid or account.exchange_account != self.exchange_account_identity)
+        return nativeRiskCash(&self.canonical_account, &self.instrument_registry, self.economic_fault_count, self.exchange_account_identity, instrument, self.exchangeCash());
+    }
+
+    fn nativeRiskCash(account: *const account_projection.AccountProjection, registry: *const instrument_registry.Registry, faults: u64, identity: u128, instrument: u128, cash: i128) !i128 {
+        if (faults != 0) return error.ExchangeOpeningGateClosed;
+        const configured = registry.get(instrument) orelse return error.UnknownOmsInstrument;
+        var observed_exchange_cash = cash;
+        if (account.bootstrap != null) {
+            if (!account.valid or account.exchange_account != identity)
                 return error.ExchangeOpeningGateClosed;
             const available = account.nativeAvailable(configured.rules.settlement_asset) orelse return error.ExchangeOpeningGateClosed;
             for (account.balances[0..account.balance_count]) |balance|
                 if (account.nativeAvailable(balance.asset) == null) return error.ExchangeOpeningGateClosed;
             for (account.positions[0..account.position_count]) |position| {
-                const positioned = self.instrumentEntry(position.instrument) orelse return error.ExchangeOpeningGateClosed;
+                const positioned = registry.get(position.instrument) orelse return error.ExchangeOpeningGateClosed;
                 if (position.quantity.rules_version != positioned.rules.version) return error.ExchangeOpeningGateClosed;
                 if (positioned.product != .spot and position.quantity.lots != 0)
                     _ = account.nativeMarginEvidence(position.instrument, positioned.rules.settlement_asset) orelse return error.ExchangeOpeningGateClosed;

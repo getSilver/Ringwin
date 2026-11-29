@@ -79,6 +79,7 @@ pub const EventEnvelope = struct {
     monotonic_time_ns: i64,
     wall_time_utc_ns: i64,
     payload: []const u8,
+    route_funds: []const u8 = &.{},
 };
 
 pub const Subscription = struct {
@@ -425,7 +426,7 @@ pub const Gateway = struct {
             if (self.subscription_mask & eventBit(event.event_type) == 0) continue;
             if (event.event_type == .market_trade) _ = try @import("../market/market_trade.zig").decode(event.payload);
             if (event.event_type == .depth_snapshot) _ = try depth_snapshot.decode(event.payload);
-            const record_len = std.mem.alignForward(usize, event_header_len + event.payload.len, 8);
+            const record_len = std.mem.alignForward(usize, event_header_len + event.payload.len + event.route_funds.len, 8);
             if (destination.len -| offset < record_len) return error.BatchTooLarge;
             const record = destination[offset..][0..record_len];
             @memset(record, 0);
@@ -439,7 +440,11 @@ pub const Gateway = struct {
             put(i64, record, 32, event.receive_time_ns);
             put(i64, record, 40, event.monotonic_time_ns);
             put(i64, record, 48, event.wall_time_utc_ns);
+            // The optional funds attachment has its own schema version.
+            put(u32, record, 56, @intCast(event.route_funds.len));
+            put(u32, record, 60, @intFromBool(event.route_funds.len != 0));
             @memcpy(record[event_header_len..][0..event.payload.len], event.payload);
+            @memcpy(record[event_header_len + event.payload.len ..][0..event.route_funds.len], event.route_funds);
             offset += record_len;
             included += 1;
         }

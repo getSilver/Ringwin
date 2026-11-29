@@ -75,6 +75,7 @@ def check_opening_fees(outputs, source):
     if source is not None and sum(type(output) not in (api.OrderQuery, api.OrderCancel) for output in outputs) > 1:
         raise ValueError("multiple_order_groups")
     current = None
+    charges = {}
     for output in outputs:
         if type(output) in (api.OrderQuery, api.OrderCancel):
             continue
@@ -90,7 +91,7 @@ def check_opening_fees(outputs, source):
             raise ValueError("fees_version_missing")
         path, deployed_scopes = source
         if current is None:
-            from opportunity_scanner.fee_schedules import FeeSchedules
+            from opportunity_scanner.fee_schedules import FeeSchedules, percent_ppm
 
             current = FeeSchedules(path)
         scopes = tuple(deployed_scopes[(member.exchange_account_identity, member.instrument_identity)]
@@ -98,6 +99,14 @@ def check_opening_fees(outputs, source):
         if maker:
             scopes += (deployed_scopes[(output.peer_account, output.peer_instrument)],)
         current.require_opening(output.fee_version, scopes)
+        rows = {(int(row["venue"]), int(row["account"]), row["product"]): row
+                for row in current.view()["rows"]}
+        for index, ((venue, account, instrument), product) in enumerate(scopes):
+            row = rows[(venue, account, product)]
+            post_only = maker and index == 0 and output.member.time_in_force == "post-only"
+            rate = max(0, percent_ppm(row["maker_percent" if post_only else "taker_percent"]))
+            charges[(account, instrument)] = int(row["fee_asset"]), rate
+    return charges
 
 
 def instance_frames(request, *, engine_session=False, opening_fees=None):
@@ -272,8 +281,14 @@ def instance_frames(request, *, engine_session=False, opening_fees=None):
                 continue
             before = instance.next_intent_sequence
             previous = validated_snapshot(instance, manifest) if engine_session else None
-            outputs = instance.on_event(api.Event(record.shard_sequence, record.event_type,
-                                                  record.schema_version, record.payload))
+            event = api.Event(record.shard_sequence, record.event_type, record.schema_version, record.payload)
+            funds = api.RouteFundsProjection.decode(record.route_funds, record.shard_sequence)
+            funded_callback = getattr(instance, "on_event_with_route_funds", None)
+            if funds is not None and funded_callback is not None:
+                package.require(len(record.payload) + len(record.route_funds)
+                                <= manifest["limits"]["max_input_record_bytes"], "funded input capacity exceeded")
+            outputs = (funded_callback(event, funds) if funds is not None and funded_callback is not None
+                       else instance.on_event(event))
             api.validate_outputs(outputs, before, instance.next_intent_sequence, manifest, binding)
             if activation == 0 or record.shard_sequence < activation_barrier:
                 continue
@@ -281,13 +296,23 @@ def instance_frames(request, *, engine_session=False, opening_fees=None):
                 package.require(record.event_type == 9 and all(type(o) is api.OrderQuery for o in outputs),
                                 "activation cutoff is read-only")
             try:
-                check_opening_fees(outputs, opening_fees)
+                charges = check_opening_fees(outputs, opening_fees)
+                if funds is not None:
+                    for output in outputs:
+                        if (type(output) is api.FeeCheckedIntentGroup
+                                and not all(member.portfolio_reduce_only for member in output.members)
+                                and not funds.affords(output.members, charges)):
+                            raise ValueError("route_funds_insufficient")
+                        if (type(output) is api.MakerIntent
+                                and output.cycle_first_sequence == output.member.intent_sequence
+                                and not funds.affords_maker_opening(output, charges)):
+                            raise ValueError("route_funds_insufficient")
             except (KeyError, OSError, ValueError, RecursionError) as error:
                 # No frames from this callback have been published. Restore
                 # progress so the strategy can retry at a newer input.
                 package.require(previous is not None and instance.restore(previous) is None
                                 and instance.next_intent_sequence == before
-                                and validated_snapshot(instance, manifest) == previous, "fee rejection rollback")
+                                and validated_snapshot(instance, manifest) == previous, "opening rejection rollback")
                 print("strategy_opening_fees: " + str(error)[:256], file=sys.stderr, flush=True)
                 outputs = tuple(output for output in outputs if type(output) in (api.OrderCancel, api.OrderQuery))
             for output in outputs:
