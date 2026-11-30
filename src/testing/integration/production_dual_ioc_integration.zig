@@ -62,10 +62,10 @@ fn exercise(init: std.process.Init, python: []const u8, executable_gateway: ?[]c
         var book = fixture.canonicalAt(45, 2, .{ .l2_book_snapshot = .{
             .instrument = instrument,
             .sequence = 2,
-            .best_bid = .{ .instrument = instrument, .rules_version = 2, .ticks = 99 },
-            .best_ask = .{ .instrument = instrument, .rules_version = 2, .ticks = if (maker == null) 100 else 101 },
-            .best_bid_quantity = .{ .instrument = instrument, .rules_version = 2, .lots = 100000 },
-            .best_ask_quantity = .{ .instrument = instrument, .rules_version = 2, .lots = 100000 },
+            .best_bid = .{ .instrument = instrument, .rules_version = 2, .ticks = if (maker == null and instrument == 102) 100 else 99 },
+            .best_ask = .{ .instrument = instrument, .rules_version = 2, .ticks = if (maker == null and instrument == 101) 100 else 101 },
+            .best_bid_quantity = .{ .instrument = instrument, .rules_version = 2, .lots = if (maker == null) 10000 else 100000 },
+            .best_ask_quantity = .{ .instrument = instrument, .rules_version = 2, .lots = if (maker == null) 10000 else 100000 },
         } });
         scopeInstrument(&book, instrument, venue, @intCast(1000 + instrument));
         _ = try owner.apply(book);

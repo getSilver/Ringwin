@@ -54,11 +54,13 @@ def inputs(mode="taker_taker", maker=None):
     return observations, document
 
 
-def native_inputs(observations, at, clock_id, *, horizon_ns=2_000_000_000):
+def native_inputs(observations, at, clock_id, *, horizon_ns=2_000_000_000, quantity=None,
+                  closing_bid=None, forecast=None):
     """Synthetic research evidence bound to actual native-decoded rules and books."""
     legs = []
     books = tuple(s.decode_depth_snapshot(o.book) for o in observations)
-    quantity = 1600*observations[0].rules.base_atoms_per_lot
+    if quantity is None:
+        quantity = 1600*observations[0].rules.base_atoms_per_lot
     lots = tuple(int(quantity/o.rules.base_atoms_per_lot) for o in observations)
     for i, o in enumerate(observations):
         fee = e.FeeRule(o.rules.instrument, o.rules.version, o.rules.quote_asset, 0, 0, 0, END)
@@ -74,7 +76,7 @@ def native_inputs(observations, at, clock_id, *, horizon_ns=2_000_000_000):
         for i, o in enumerate(observations):
             book = dict(books[i], visible_at_ns=at+delay)
             if i == 1 and delay:
-                price = F(3000)/o.rules.tick_quote_atoms_per_base_atom
+                price = closing_bid if closing_bid is not None else F(3000)/o.rules.tick_quote_atoms_per_base_atom
                 book.update(bids=((int(price),100000),), asks=((int(price)+1,100000),))
             payloads.append(v.encode_depth_snapshot(book))
         frames.append(v.Market(at+delay, tuple(payloads), (F(1),F(1)), (0,0), (), True, False, False, False))
@@ -82,8 +84,9 @@ def native_inputs(observations, at, clock_id, *, horizon_ns=2_000_000_000):
                           ("filled","filled"), ("native-exit:0","native-exit:1"))
     pair = tuple(o.identity for o in observations)
     from test_arbitrage_evaluation import policy
+    if forecast is None:
+        forecast = b.AR1(1, 2_200_000_000, 0., .8, .01, 1e-12, 1e-15, 0.)
     training_end = 2_200_000_000
-    forecast = b.AR1(1, training_end, 0., .8, .01, 1e-12, 1e-15, 0.)
     plan_policy = policy(model_hash=forecast.content_hash, scope=s.candidate_id(pair,1,"taker_taker",None), at_ns=at,
         prediction_end_ns=at+horizon_ns, risk_deadline_ns=at+horizon_ns, reference_exit_ns=at+2_000_000_000,
         base_asset=legs[0].rules.exposure_asset, quote_asset=legs[0].rules.quote_asset,

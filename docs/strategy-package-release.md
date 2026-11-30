@@ -211,6 +211,12 @@ Admission scores the rebuilt options using the existing selection policy. Pass
 the returned request and option to
 `Cycle.from_sized_admission` for either execution mode. The cycle uses the chosen
 lots and protected prices with the approved execution configuration.
+The strategy source in `python/strategies/cross_venue/arbitrage_strategy.py`
+provides the `FundedOpening` callback. Include it in the definition's code
+inventory alongside the package entrypoint. The package supplies its opportunity
+and lifecycle state and checkpoints the selected cycle and pending admission.
+On a subsequent funded event the callback reads the Writer receipt for the
+cycle's first IntentSequence. An unknown receipt keeps the request pending.
 Fixed-tier packages can call `route.affords(members)` and build native prices with
 `leg.limit_price(ticks)`. A route may carry current funds while
 `route.opening_allowed` is false if there is cycle occupancy, a Writer send

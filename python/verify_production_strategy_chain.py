@@ -1,6 +1,7 @@
 """Exercise Web, Venue recovery and StrategyHost against one formal Writer."""
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -207,6 +208,71 @@ class Strategy:
         return (OrderIntent(sequence, 10, 20, 101, "buy", "ioc", False, 1, 100),)
 '''
 
+@lru_cache(maxsize=1)
+def calibrated_ioc_case(observations, now, base):
+    from test_arbitrage_evaluation import MODEL
+    from test_scanner_evaluation import native_inputs
+
+    document = native_inputs(observations, now, "formal-ioc", quantity=base, closing_bid=80, forecast=MODEL)
+    return document["cases"][0]
+
+
+def funded_ioc_opportunity(route, cursor, model_hash, fee_path):
+    """Build calibrated offline inputs for the approved Writer instruments."""
+    from fractions import Fraction
+    from opportunity_scanner import arbitrage_scanner as scanner
+    from opportunity_scanner.fee_schedules import FeeSchedules
+    from strategies.cross_venue import arbitrage_admission as a, arbitrage_baseline as b
+    from strategies.cross_venue import arbitrage_cycle as c, arbitrage_economics as e
+    from strategies.cross_venue.arbitrage_signals import Signal
+    from strategies.cross_venue.arbitrage_strategy import OpeningOpportunity
+    from test_arbitrage_admission import config
+    from test_arbitrage_cycle import plan
+    from test_arbitrage_evaluation import wire
+    from test_scanner_evaluation import END
+
+    now = 3_000_000_000
+    books = []
+    for i, leg in enumerate(route.legs):
+        base_scale = 4  # Registered base precision in initializeMixedStablecoinOwner.
+        unit = Fraction(10**base_scale * leg.quantity_numerator, leg.quantity_denominator)
+        rule = e.InstrumentRules(leg.instrument, leg.rules_version, leg.base_asset, leg.settlement_asset,
+            Fraction(leg.tick_atoms, 10**base_scale), unit, 1, 1, 0, END,
+            quote_unit=(("USDT", "USDC")[i], leg.settlement_scale), registered_base=(leg.base_asset, base_scale))
+        bid = leg.mark_ticks - (i == 0)
+        book = strategy_host.decode_depth_snapshot(wire(leg.instrument, now, bid, bid+1, 10000))
+        books.append(scanner.Observation(leg.venue, leg.account, "linear", rule,
+            strategy_host.encode_depth_snapshot(dict(book, rules_version=leg.rules_version)), True))
+    observations = tuple(books)
+    base = 10000 * observations[0].rules.base_atoms_per_lot
+    case = calibrated_ioc_case(observations, now, base)
+    case = dict(case, capital_factors=tuple(Fraction(max(leg.internal_margin_ppm, leg.venue_margin_ppm), 1000000)
+                                            for leg in route.legs))
+    policy = case["policy"]
+    assert model_hash == policy.model_hash
+    cfg = config(valid_until_ns=END)
+    pair = case["key"][0]
+    grant = a.Approval(case["key"], cfg.content_hash, 0, END, True, "web-activation", model_hash,
+        policy.version, case["calibration"].version, tuple(o.rules.version for o in observations), "b"*64, "c"*64)
+    signal = Signal(a.signal_scope(pair, route.direction), cfg.signal)
+    signal.activate(grant.activation_ref, 0)
+    signal.observe(1, now-1, 0, qualified=True)
+    signal.observe(2, now, 3, qualified=True)
+    keys = ["total", "pair:"+b.fingerprint("pair", pair), "base:"+str(policy.base_asset)]
+    for leg in route.legs:
+        keys.extend(("venue:"+str(leg.venue), "account:"+str(leg.account)))
+    facts = a.Facts(now, cursor, policy.quote_asset, cfg.content_hash, tuple((k, 1000000) for k in keys),
+                    (), True, "writer-"+str(cursor))
+    limits = tuple(leg.mark_ticks for leg in route.legs)
+    execution = plan(policy=policy, portfolio=route.portfolio, config_hash=cfg.content_hash,
+        legs=tuple(c.LegSpec(o.account, o.rules, o.kind, direction, lots) for o, direction, lots in
+                   zip(observations, (1, -1), case["target_lots"])), entry_limits=limits,
+        repair_deadline_ns=now+20, exit_deadline_ns=policy.deadline_ns+50)
+    return a.Admission(cfg, fees=FeeSchedules(fee_path)), OpeningOpportunity(route.identity, observations, grant,
+        signal, facts, base*2, limits, (1, 1), lambda size, lots, fills: case if size == base else None,
+        END, 20, execution)
+
+
 DUAL_IOC = '''
 import json
 from dataclasses import replace
@@ -214,10 +280,13 @@ from pathlib import Path
 from strategy_host import decode_market_trade
 from strategy_api import OrderQuery
 from opportunity_scanner.approved_evaluation import read_approved_evaluation
-from strategies.cross_venue.arbitrage_cycle import Action, Cycle, Intent
+from strategies.cross_venue.arbitrage_cycle import Action, Intent
 from test_arbitrage_cycle import with_price_units
 from test_arbitrage_evaluation import T
-from test_strategy_cycle_recovery import CORE_UTC, core_plan
+from test_strategy_cycle_recovery import core_plan
+from verify_production_strategy_chain import funded_ioc_opportunity
+from opportunity_scanner.scanner_evaluation import EvaluationInputs
+from arbitrage_strategy import FundedOpening
 
 
 def validate_config(config):
@@ -229,7 +298,7 @@ def create(context, config):
     return Strategy(paths["approval"], int(context.strategy_identity, 16), paths["portfolio"])
 
 
-class Strategy:
+class Strategy(FundedOpening):
     def __init__(self, approval, strategy, portfolio):
         self.approval = approval
         self.strategy = strategy
@@ -251,6 +320,12 @@ class Strategy:
         return json.dumps(state, sort_keys=True, separators=(",", ":")).encode()
 
     def on_event(self, event):
+        return self.handle_event(event, None)
+
+    def on_event_with_route_funds(self, event, funds):
+        return self.handle_event(event, funds)
+
+    def handle_event(self, event, funds):
         if event.event_type == 9:
             projection = json.loads(event.payload_bytes)
             assert projection["barrier"] == event.sequence
@@ -262,14 +337,30 @@ class Strategy:
         trigger = decode_market_trade(event.payload_bytes)["trade_identity"]
         reducing = trigger == 6
         if reducing:
-            evaluation, pair = self.opening
+            evaluation, pair, selected_lots = self.opening
         else:
             current = read_approved_evaluation(self.approval, strategy_identity=self.strategy, clock=lambda: T+5)
             if current is None:
                 return ()
             portfolio, evaluation, pair = current
             assert portfolio == self.portfolio
-            self.opening = [{key: evaluation[key] for key in ("model_hash", "target_atoms")}, pair]
+            if funds is None:
+                return ()
+            route = next((r for r in funds.routes if r.identity == int(pair["identity"], 16) and r.opening_allowed), None)
+            if route is None:
+                return ()
+            fee_path = Path(self.approval).parents[1] / "manual-fees.json"
+            self.admission, opportunity = funded_ioc_opportunity(route, event.sequence, evaluation["model_hash"], fee_path)
+            self.evaluation = EvaluationInputs(Path(self.approval), "formal-ioc")
+            outputs = self.open_funded(event, funds, opportunity)
+            if not outputs:
+                return ()
+            self.opening = [{key: evaluation[key] for key in ("model_hash", "target_atoms")}, pair,
+                            [leg.target_lots for leg in self.cycle.plan.legs]]
+            self.step += 1
+            # Exercise the existing stale-version rejection and rollback path.
+            version = "2" if trigger == 4 else evaluation["input_versions"]["fees"]
+            return (outputs[0]._replace(fee_version=version),)
         self.step += 1
         assert self.step == (2 if reducing else 1), "fee rejection advanced private state"
         plan = core_plan()
@@ -280,15 +371,11 @@ class Strategy:
         plan = replace(plan, portfolio=self.portfolio, legs=legs, first_sequence=self.next_intent_sequence,
             policy=replace(plan.policy, direction=direction, model_hash=evaluation["model_hash"]),
             entry_limits=(100, 100), target_atoms=int(evaluation["target_atoms"]))
-        if reducing:
-            action = Action(plan, event.sequence, "fixture_exit",
-                tuple(Intent(self.next_intent_sequence + index, index, 10_000, 100, True)
-                      for index in range(2)))
-        else:
-            action = Cycle(plan).start(cursor=event.sequence, at_ns=CORE_UTC)
+        action = Action(plan, event.sequence, "fixture_exit",
+            tuple(Intent(self.next_intent_sequence + index, index, lots, 100, True)
+                  for index, lots in enumerate(selected_lots)))
         self.next_intent_sequence += len(action.intents)
-        version = None if reducing else "2" if trigger == 4 else evaluation["input_versions"]["fees"]
-        return (with_price_units(action, base_scale=4).package_output(fee_version=version),)
+        return (with_price_units(action, base_scale=4).package_output(),)
 '''
 
 
@@ -433,6 +520,8 @@ def configure_host(core, root, cursor, *, bad_ack=False, dual_ioc=False, order_q
     code = package_root / "code"
     code.mkdir(parents=True, exist_ok=True)
     (code / "acceptance_strategy.py").write_text(MAKER if maker is not None else DUAL_IOC if dual_ioc else FIXTURE)
+    if dual_ioc:
+        shutil.copyfile(runtime / "strategies/cross_venue/arbitrage_strategy.py", code / "arbitrage_strategy.py")
     state_schema = f"{61:032x}"
     request_file = root / "host-request.json"
     checkpoint_path = root / "checkpoint.bin"

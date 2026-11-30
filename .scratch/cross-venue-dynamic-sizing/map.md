@@ -25,13 +25,13 @@ Status: open
 
 ## Frontier
 
-- [02 资金或深度受限时自动选择较小的双腿规模](issues/02-size-ladder.md)
+- [04 多个币种机会竞争共享资金并逐笔重算](issues/04-shared-capital.md)
 
 ## Decisions so far
 
 [01](issues/01-route-funds.md) 已通过正式 StrategyHost 的双 IOC 及两种 Maker 腿序的离线定向验收。现货腿沿用买入开仓、卖出退出，Writer 核对退出库存并持有双腿准入与预留。
 
-[02](issues/02-size-ladder.md) 已实现同一 StrategyCursor 的资金投影、双腿数量档、Admission 估值和周期手数绑定的共享入口。离线检查覆盖资金受限后选中合格小档。实际发布策略包的资金回调和 Writer 联测待完成。03 使用已有固定档验证执行反馈，04 汇合两条路径。
+[02](issues/02-size-ladder.md) 的策略包资金回调已通过离线正式 Host、Writer 和模拟 Gateway 双 IOC 联测。两腿按配对数量重新估值，开平仓沿用选中档。03 使用已有固定档验证执行反馈，04 汇合两条路径。
 
 [03](issues/03-execution-feedback.md) 已通过正式 StrategyHost 的两种 Maker 腿序离线定向验收。开仓组回执与资金投影使用同一 Writer 游标，后续机会读取当前资金及周期限制。部分成交、撤单迟到成交和未对冲周期继续由核心事实控制可开仓额度。
 

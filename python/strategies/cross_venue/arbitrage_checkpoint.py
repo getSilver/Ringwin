@@ -186,9 +186,16 @@ def key_decode(v):
             (v["mode"] == "maker_taker" and maker in (0, 1))):
         raise ValueError("request mode")
     return pair, v["direction"], v["mode"], maker
-REQUEST = structure(dict(identity=H, scope=H, key=(key_encode, key_decode), lots=sequence(I, 2),
+REQUEST_FIELDS = dict(identity=H, scope=H, key=(key_encode, key_decode), lots=sequence(I, 2),
     plan_atoms=scalar(s.atoms), target_atoms=I, config_hash=H, cursor=I, fact_ref=S,
-    scenario_digest=H, estimator_digest=H, valid_until_ns=U, score=Q), admission.Request)
+    scenario_digest=H, estimator_digest=H, valid_until_ns=U, score=Q)
+FIXED_REQUEST = structure(REQUEST_FIELDS, admission.Request)
+FUNDED_REQUEST = structure(dict(REQUEST_FIELDS, entry_limits=sequence(I, 2),
+    route_identity=scalar(s.identity), portfolio_identity=scalar(s.identity)), admission.Request)
+REQUEST = (
+    lambda request: (FUNDED_REQUEST if request.route_identity else FIXED_REQUEST)[0](request),
+    lambda state: (FUNDED_REQUEST if "route_identity" in state else FIXED_REQUEST)[1](state),
+)
 OPPORTUNITY_KEY = sequence(scalar(s.integer(-1, (1 << 128)-1)), 5)
 
 SPECS = {

@@ -247,6 +247,15 @@ class Decision:
     rejections: tuple = ()
 
 
+def _fill_prefix(fills, lots):
+    for ticks, available in fills:
+        if lots == 0:
+            break
+        take = min(lots, available)
+        yield ticks, take
+        lots -= take
+
+
 def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capacity, fees, at_ns, max_age_ns):
     """Yield paired order lots and the entry fills used to build each scenario set."""
     first, second = (Fraction(o.rules.base_atoms_per_lot) for o in legs)
@@ -258,8 +267,23 @@ def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capa
             or Fraction(a.quantity_numerator, a.quantity_denominator) * steps[0]
             != Fraction(z.quantity_numerator, z.quantity_denominator) * steps[1]):
         raise b.Rejected("route_quantity_units")
+    buy = 0 if route.direction == 1 else 1
+    fee = fees[buy]
+    base_rate = Fraction(0)
+    if legs[buy].kind == "spot" and fee and fee.fee_asset == legs[buy].rules.base_asset:
+        role = "maker_first" if buy == 0 else "maker_second"
+        base_rate = Fraction(fee.maker_ppm if route.mode == role else fee.taker_ppm, 1_000_000)
+    if base_rate:
+        if base_rate >= 1:
+            return
+        unit = legs[1-buy].rules.base_atoms_per_lot
+        steps = (1, 1)
     low, high = 1, min(int(e.positive(max_base) // unit), *((2**63-1)//step for step in steps))
     depth = []
+    def spot_net(lots):
+        atom_size = legs[buy].rules.base_atoms_per_lot
+        return sum(n * atom_size - e.ceil_atoms(n * atom_size * base_rate)
+                   for _, n in _fill_prefix(depth[buy], lots))
     for index, (leg, o, step, limit, fee) in enumerate(zip(route.legs, legs, steps, entry_limits, fees)):
         rule = o.rules
         if (leg.rules_version, leg.base_asset, leg.settlement_asset) != (
@@ -273,42 +297,54 @@ def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capa
         if not 0 <= at_ns - book["visible_at_ns"] < max_age_ns:
             return
         min_notional = max(rule.min_notional_atoms, minimum_notionals[index])
-        low = max(low, e.ceil_atoms(Fraction(rule.min_lots, step)),
-                  e.ceil_atoms(Fraction(min_notional, rule.notional(limit, step))))
-        if high < low:
+        minimum = max(rule.min_lots, e.ceil_atoms(Fraction(min_notional, rule.notional(limit, 1))))
+        maximum = high * step
+        net_spot = index == buy and bool(base_rate)
+        if net_spot:
+            # Each of the eight published levels can round its fee up by one atom.
+            maximum = min(2**63-1, e.ceil_atoms((high*unit+8) / ((1-base_rate)*rule.base_atoms_per_lot)))
+        if maximum < minimum:
             return
         if maker:
             opposite = book["asks" if side == "buy" else "bids"][0][0]
             if (limit >= opposite if side == "buy" else limit <= opposite):
                 return
-            fills = ((limit, high * step),)
+            fills = ((limit, maximum),)
         else:
-            sweep = e.sweep(book, rule, side, high * step, limit, now_ns=at_ns, max_age_ns=max_age_ns)
+            sweep = e.sweep(book, rule, side, maximum, limit, now_ns=at_ns, max_age_ns=max_age_ns)
             fills = sweep.fills
-            high = min(high, sweep.filled_lots // step)
+            maximum = sweep.filled_lots
         depth.append(fills)
         charge = None if fee is None else (fee.fee_asset, fee.maker_ppm if maker else fee.taker_ppm)
         # At a fixed protected price the required cash is monotone. Reducing
         # margin exemptions can only disappear as lots increase.
-        bottom, top = low - 1, high
+        bottom, top = 0, maximum
         while bottom < top:
             middle = (bottom + top + 1) // 2
-            if leg.affords_at(middle * step, side, limit, charge):
+            if leg.affords_at(middle, side, limit, charge):
                 bottom = middle
             else:
                 top = middle - 1
-        high = min(high, bottom)
+        if bottom < minimum:
+            return
+        if net_spot:
+            spot_min, spot_max = minimum, bottom
+            low = max(low, e.ceil_atoms(spot_net(minimum)/unit))
+            high = min(high, int(spot_net(bottom)//unit))
+        else:
+            low = max(low, (minimum+step-1)//step)
+            high = min(high, bottom//step)
         if high < low:
             return
     candidates = {high}
     if capacity > 1:
         candidates.add(low)
     breaks = set()
-    for step, fills in zip(steps, depth):
+    for index, (step, fills) in enumerate(zip(steps, depth)):
         cumulative = 0
         for _, lots in fills:
             cumulative += lots
-            breaks.add(cumulative // step)
+            breaks.add(int(spot_net(cumulative)//unit) if index == buy and base_rate else cumulative // step)
     for count in sorted(breaks, reverse=True):
         if len(candidates) == capacity:
             break
@@ -319,18 +355,19 @@ def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capa
         candidates.add(count)
         count //= 2
     for count in sorted(candidates, reverse=True):
-        lots = tuple(count * step for step in steps)
-        fills_by_leg = []
-        for remaining, fills in zip(lots, depth):
-            selected = []
-            for ticks, available in fills:
-                take = min(remaining, available)
-                selected.append((ticks, take))
-                remaining -= take
-                if not remaining:
-                    break
-            fills_by_leg.append(tuple(selected))
-        yield count * unit, lots, tuple(fills_by_leg)
+        lots = [count * step for step in steps]
+        if base_rate:
+            left, right = spot_min, spot_max
+            while left < right:
+                mid = (left+right)//2
+                if spot_net(mid) < count*unit:
+                    left = mid+1
+                else:
+                    right = mid
+            if spot_net(left) != count*unit:
+                continue
+            lots[buy] = left
+        yield count * unit, tuple(lots), tuple(tuple(_fill_prefix(f, n)) for f, n in zip(depth, lots))
 
 
 class Admission:
@@ -572,6 +609,15 @@ class Admission:
             self.reservation_revision += 1
             state.active = identity
             state.invalidate()
-        state.pending = None
         self.after_cursor = cursor
+        self._clear_pending()
+
+    def withdraw_unsubmitted(self, identity):
+        """Release a recommendation whose cycle produced no opening intent."""
+        if self.pending is None or self.pending.identity != identity:
+            raise b.Rejected("reservation_identity")
+        self._clear_pending()
+
+    def _clear_pending(self):
+        self.pending_signal.pending = None
         self.pending = self.pending_signal = None
