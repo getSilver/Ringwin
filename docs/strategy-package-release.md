@@ -217,6 +217,23 @@ inventory alongside the package entrypoint. The package supplies its opportunity
 and lifecycle state and checkpoints the selected cycle and pending admission.
 On a subsequent funded event the callback reads the Writer receipt for the
 cycle's first IntentSequence. An unknown receipt keeps the request pending.
+For shared capital, the package provides `cycles`, a mapping keyed by approved
+route identity, and `opening_opportunities(event, funds)`, which returns the
+still-valid opportunities at this cutoff. The opportunities share one `Facts`
+value with the current cursor, concentration limits and reporting asset. Supply
+all approved candidates for the current batch, including opportunities carried
+forward from an earlier cutoff. `FundedOpening` rebuilds their quantity tiers
+from the current Writer funds and sends one selected opening at a time. After a
+definitive receipt it can select again from the same projection. The package
+checkpoints the route-to-cycle mapping and the batch's Admission and Signal
+state, manages accepted cycles through `on_event`, and removes completed cycles.
+Use `apply_cycle(route_identity, facts, ...)` to apply lifecycle facts and issue
+any resulting intents from the strategy-wide IntentSequence. Each cycle keeps
+its original opening sequence and the sequences of its own later intents.
+While an opening receipt is unknown, `on_event` can still manage accepted cycles.
+The route in `admission.pending` remains pending until its receipt arrives.
+Set `max_batch_candidates` to cover the combined quantity tiers of the approved
+routes in one batch.
 Fixed-tier packages can call `route.affords(members)` and build native prices with
 `leg.limit_price(ticks)`. A route may carry current funds while
 `route.opening_allowed` is false if there is cycle occupancy, a Writer send

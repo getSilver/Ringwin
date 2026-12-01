@@ -314,6 +314,7 @@ def validate(state, cursor, strategy=None, next_intent=None):
         s.record(name=text, tag=s.choice(*SPECS), dependency=s.digest,
                  state=lambda v: None)(row)
     s.ordered_unique([x["name"] for x in state["components"]])
+    issued_sequences = set()
     for row in state["components"]:
         tag = row["tag"]
         values = component_codec(tag, row["state"])[1](row["state"])
@@ -376,12 +377,14 @@ def validate(state, cursor, strategy=None, next_intent=None):
         if tag in ("cycle", "maker_cycle"):
             intents = values["issued"]
             seqs = tuple(x.sequence for x in intents)
-            if seqs and (seqs != tuple(range(seqs[0], values["next_sequence"])) or
+            if seqs and (any(a >= z for a, z in zip(seqs, seqs[1:])) or
+                         seqs[-1] + 1 != values["next_sequence"] or issued_sequences.intersection(seqs) or
                          any(x >= 1 << 63 for i in intents for x in (i.lots, i.limit_ticks))):
                 raise ValueError("intent continuity")
+            issued_sequences.update(seqs)
             if (not set(values["pending"]) <= set(seqs) or len(set(values["pending"])) != len(values["pending"])):
                 raise ValueError("pending intents")
-            if values["cursor"] > cursor or (next_intent is not None and values["next_sequence"] != next_intent):
+            if values["cursor"] > cursor or (next_intent is not None and values["next_sequence"] > next_intent):
                 raise ValueError("cycle progress")
             if values["phase"] == "idle" and (intents or values["pending"] or values["cycle_ref"] is not None):
                 raise ValueError("idle cycle progress")
@@ -515,9 +518,10 @@ def validate_configured(obj, tag, values, metadata):
         if values["repair_used"] > p.repair_attempts or values["exit_used"] > p.exit_attempts:
             raise ValueError("cycle budget")
         intents = values["issued"]
-        if values["next_sequence"] != p.first_sequence+len(intents):
+        if (intents[0].sequence if intents else values["next_sequence"]) != p.first_sequence:
             raise ValueError("intent origin")
-        if tag == "cycle" and intents and (len(intents) < 2 or tuple((i.leg, i.lots, i.limit_ticks, i.reducing) for i in intents[:2]) !=
+        if tag == "cycle" and intents and (len(intents) < 2 or intents[1].sequence != p.first_sequence+1
+                or tuple((i.leg, i.lots, i.limit_ticks, i.reducing) for i in intents[:2]) !=
                         tuple((j, leg.target_lots, p.entry_limits[j], False) for j, leg in enumerate(p.legs))):
             raise ValueError("original entry group")
         if tag == "maker_cycle":
@@ -667,12 +671,9 @@ class ComponentRuntime:
             if action is not None and action.intents:
                 actions.append(action)
             self.metadata["cursor"] = cursor
-            sequences = {obj.next_sequence for obj in self.components.values()
-                         if type(obj) in (cycle.Cycle, maker.Cycle)}
-            if len(sequences) > 1:
-                raise ValueError("conflicting intent sequence owners")
-            if sequences:
-                self.metadata["next_intent"] = sequences.pop()
+            sequences = (obj.next_sequence for obj in self.components.values()
+                         if type(obj) in (cycle.Cycle, maker.Cycle))
+            self.metadata["next_intent"] = max((self.metadata["next_intent"], *sequences))
             # The same semantic/capacity checks apply while running and saving.
             snapshot(self.components, cursor, self.metadata["strategy"], self.metadata["next_intent"])
         self.metadata["cursor"] = last

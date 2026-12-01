@@ -1,6 +1,6 @@
 # 跨交易所套利动态资金分配
 
-Status: open
+Status: closed
 
 ## Destination
 
@@ -25,7 +25,7 @@ Status: open
 
 ## Frontier
 
-- [04 多个币种机会竞争共享资金并逐笔重算](issues/04-shared-capital.md)
+无。
 
 ## Decisions so far
 
@@ -35,9 +35,11 @@ Status: open
 
 [03](issues/03-execution-feedback.md) 已通过正式 StrategyHost 的两种 Maker 腿序离线定向验收。开仓组回执与资金投影使用同一 Writer 游标，后续机会读取当前资金及周期限制。部分成交、撤单迟到成交和未对冲周期继续由核心事实控制可开仓额度。
 
+[04](issues/04-shared-capital.md) 将同批已批准路线的数量档送入既有评分。策略一次提交一笔，明确回执到达后用 Writer 投影重建下一笔的数量档。离线定向回放覆盖跨标的共享账户的缩量、跳过和拒绝后续选。
+
 ## Not yet specified
 
-多路线共享资金的逐笔重算由 04 定义。
+无。
 
 ## Out of scope
 

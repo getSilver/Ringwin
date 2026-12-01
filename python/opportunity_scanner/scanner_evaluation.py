@@ -69,7 +69,7 @@ class EvaluationInputs:
         self.version, self.digest = doc["version"], digest
         return doc
 
-    def _remember(self, observations):
+    def remember_observations(self, observations):
         current = {o.identity for o in observations if o.continuous}
         self.books = {k:q for k,q in self.books.items() if k in current}
         for o in observations:
@@ -104,7 +104,7 @@ class EvaluationInputs:
 
     def build(self, observations, *, at_ns, max_age_ns, max_skew_ns, bindings, pairs=None):
         """Return plans AND concrete per-candidate admission failures for one cutoff."""
-        self._remember(observations)
+        self.remember_observations(observations)
         pairs = s.compatible_pairs(observations, selected_pairs=pairs)
         keys = [key for pair, legs in pairs.items() for key in s.pair_keys(pair, legs)]
         if len(keys) > 256:
@@ -176,7 +176,16 @@ class EvaluationInputs:
                              max_base, entry_limits, minimum_notionals, case_for_quantity, case_until_ns,
                              occupancy_ns):
         """Rebuild a package's quantity-specific research cases on the funded Host cutoff."""
-        self._remember(observations)
+        self.remember_observations(observations)
+        build_option = self.funded_option_builder(selection, funds, route_identity, observations, approval, facts,
+            entry_limits=entry_limits, minimum_notionals=minimum_notionals, case_for_quantity=case_for_quantity,
+            case_until_ns=case_until_ns, occupancy_ns=occupancy_ns)
+        return selection.propose_route(funds, route_identity, observations, approval, signal, facts,
+            max_base=max_base, entry_limits=entry_limits, minimum_notionals=minimum_notionals,
+            build_option=build_option)
+
+    def funded_option_builder(self, selection, funds, route_identity, observations, approval, facts, *,
+                              entry_limits, minimum_notionals, case_for_quantity, case_until_ns, occupancy_ns):
         indexed = {o.identity: o for o in observations}
         route = next((route for route in funds.routes if route.identity == route_identity), None)
 
@@ -197,9 +206,7 @@ class EvaluationInputs:
             return admission.Option(replace(plan, fee_version=version), lots, tuple(account_atoms.items()),
                                     occupancy_ns, approval.execution_hash)
 
-        return selection.propose_route(funds, route_identity, observations, approval, signal, facts,
-            max_base=max_base, entry_limits=entry_limits, minimum_notionals=minimum_notionals,
-            build_option=build_option)
+        return build_option
 
     def _plan(self, case, legs, at, max_age, max_skew, bindings, package_end, current_fees, *, account_atoms=None):
         components = {"policy": v.Policy, "estimator": v.Estimator, "calibration": p.Calibration,

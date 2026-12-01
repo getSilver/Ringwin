@@ -325,6 +325,9 @@ class Strategy(FundedOpening):
     def on_event_with_route_funds(self, event, funds):
         return self.handle_event(event, funds)
 
+    def opening_opportunities(self, event, funds):
+        return self.opportunities
+
     def handle_event(self, event, funds):
         if event.event_type == 9:
             projection = json.loads(event.payload_bytes)
@@ -339,24 +342,26 @@ class Strategy(FundedOpening):
         if reducing:
             evaluation, pair, selected_lots = self.opening
         else:
+            if funds is None:
+                return ()
             current = read_approved_evaluation(self.approval, strategy_identity=self.strategy, clock=lambda: T+5)
             if current is None:
                 return ()
             portfolio, evaluation, pair = current
             assert portfolio == self.portfolio
-            if funds is None:
-                return ()
             route = next((r for r in funds.routes if r.identity == int(pair["identity"], 16) and r.opening_allowed), None)
             if route is None:
                 return ()
             fee_path = Path(self.approval).parents[1] / "manual-fees.json"
             self.admission, opportunity = funded_ioc_opportunity(route, event.sequence, evaluation["model_hash"], fee_path)
             self.evaluation = EvaluationInputs(Path(self.approval), "formal-ioc")
-            outputs = self.open_funded(event, funds, opportunity)
+            self.cycles = {}
+            self.opportunities = (opportunity,)
+            outputs = super().on_event_with_route_funds(event, funds)
             if not outputs:
                 return ()
             self.opening = [{key: evaluation[key] for key in ("model_hash", "target_atoms")}, pair,
-                            [leg.target_lots for leg in self.cycle.plan.legs]]
+                            [leg.target_lots for leg in self.cycles[route.identity].plan.legs]]
             self.step += 1
             # Exercise the existing stale-version rejection and rollback path.
             version = "2" if trigger == 4 else evaluation["input_versions"]["fees"]

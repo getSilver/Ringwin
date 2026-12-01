@@ -400,11 +400,23 @@ class Admission:
         the quoted price on the Maker leg. Queue and partial-fill scenarios
         remain inputs to the existing evaluator.
         """
+        options, rejections = self.route_options(funds, route_identity, observations, approval, signal, facts,
+            max_base=max_base, entry_limits=entry_limits, build_option=build_option,
+            minimum_notionals=minimum_notionals)
+        if rejections:
+            return Decision(rejections=rejections), None
+        decision = self.propose(observations, options, (approval,), (signal,), facts)
+        selected = next((option for option in options if decision.request and option.lots == decision.request.lots), None)
+        return decision, selected
+
+    def route_options(self, funds, route_identity, observations, approval, signal, facts, *,
+                      max_base, entry_limits, build_option, minimum_notionals=(0, 0)):
+        """Build executable tiers at the current funds cursor without selecting one."""
         if funds.cursor != facts.cursor:
             raise b.Rejected("route_funds_cursor")
         route = next((route for route in funds.routes if route.identity == route_identity), None)
         if self.pending or not facts.opening_allowed or route is None or not route.opening_allowed:
-            return self.propose(observations, (), (approval,), (signal,), facts), None
+            return (), ()
         pair = tuple((leg.venue, leg.account, leg.instrument) for leg in route.legs)
         maker = {"taker_taker": None, "maker_first": 0, "maker_second": 1}[route.mode]
         key = pair, route.direction, "taker_taker" if maker is None else "maker_taker", maker
@@ -412,7 +424,7 @@ class Admission:
             raise b.Rejected("route_approval")
         indexed = {o.identity: o for o in observations}
         if any(identity not in indexed for identity in pair):
-            return self.propose(observations, (), (approval,), (signal,), facts), None
+            return (), ()
         legs = tuple(indexed[identity] for identity in pair)
         if tuple(o.kind for o in legs) != tuple("spot" if leg.product == "spot" else "linear" for leg in route.legs):
             raise b.Rejected("route_product")
@@ -429,7 +441,7 @@ class Admission:
             fees = tuple(snapshot.rule(o, version=version) for o in legs) if snapshot is not None else (None, None)
         except ValueError as error:
             signal.invalidate()
-            return Decision(rejections=((scanner.candidate_id(*key), str(error)),)), None
+            return (), ((scanner.candidate_id(*key), str(error)),)
         cfg = self.config
         options = []
         for base, lots, fills in _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base,
@@ -445,17 +457,16 @@ class Admission:
                 raise b.Rejected("route_quantity_option")
             options.append(replace(option, entry_limits=entry_limits, route_identity=route.identity,
                                    portfolio_identity=route.portfolio))
-        decision = self.propose(legs, tuple(options), (approval,), (signal,), facts)
-        selected = next((option for option in options if decision.request and option.lots == decision.request.lots), None)
-        return decision, selected
+        return tuple(options), ()
 
-    def propose(self, observations, options, approvals, signals, facts):
+    def propose(self, observations, options, approvals, signals, facts, *, allow_receipt_cursor=False):
         cfg = self.config
         if not isinstance(facts, Facts):
             raise b.Rejected("admission_facts")
         if self.pending:
             return Decision(query_identity=self.pending.identity)
-        if facts.cursor <= self.after_cursor or facts.at_ns < self.last_time_ns:
+        if (facts.cursor < self.after_cursor or (facts.cursor == self.after_cursor and not allow_receipt_cursor)
+                or facts.at_ns < self.last_time_ns):
             raise b.Rejected("refresh_core_facts")
         self.last_time_ns = facts.at_ns
         if self.started_at_ns is None:
@@ -564,7 +575,8 @@ class Admission:
                 if not needed.keys() <= remaining.keys() or any(needed[k] > remaining[k] for k in needed):
                     rejected.append((row_id, "funds_or_concentration"))
                     continue
-                snapshot = scanner.scan(observations, (plan,), at_ns=facts.at_ns, cursor=facts.cursor,
+                books = tuple(observation for observation in observations if observation.identity in plan.pair)
+                snapshot = scanner.scan(books, (plan,), at_ns=facts.at_ns, cursor=facts.cursor,
                     max_age_ns=cfg.max_book_age_ns, max_skew_ns=cfg.max_leg_skew_ns)
                 row = next(x for x in snapshot["candidates"] if x["id"] == row_id)
                 if row["status"] != "evaluated":
@@ -595,7 +607,7 @@ class Admission:
         state.pending = identity
         return Decision(request=request, rejections=tuple(sorted(rejected)))
 
-    def reply(self, identity, status, *, cursor, fact_ref, clean=False):
+    def reply(self, identity, status, *, cursor, fact_ref, clean=False, recalculate_on_rejection=False):
         b.uint(cursor, 1)
         p.reference(fact_ref)
         if self.pending is None or identity != self.pending.identity or cursor < self.pending.cursor:
@@ -608,6 +620,11 @@ class Admission:
         if status == "reserved":
             self.reservation_revision += 1
             state.active = identity
+            state.invalidate()
+        elif recalculate_on_rejection:
+            # This trigger has a definitive outcome. Re-evaluate the other
+            # signals immediately against the fresh funded projection.
+            self.reservation_revision += 1
             state.invalidate()
         self.after_cursor = cursor
         self._clear_pending()
