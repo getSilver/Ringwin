@@ -6,6 +6,7 @@ const bridge = @import("../strategy/strategy_host_gateway.zig");
 const checkpoints = @import("../strategy/strategy_host_recovery.zig");
 const journal = @import("../persistence/journal.zig");
 const trading = @import("../trading/trading_shard.zig");
+const HostRevocationReason = @import("../trading/trading_shard_event.zig").HostRevocationReason;
 const Owner = @import("decision_writer.zig").Owner;
 const cycles = @import("production_cycle_projection.zig");
 const funds = @import("production_route_funds.zig");
@@ -15,6 +16,7 @@ const checkpoint_limit = 8 * 1024 * 1024 + 192;
 const event_capacity = 16 * 1024;
 const input_capacity = event_capacity + funds.capacity;
 const output_limit = 16;
+const max_pending_facts = 1024;
 
 pub const Config = struct {
     python: []const u8,
@@ -49,7 +51,20 @@ const Request = struct {
 };
 
 pub const Host = struct {
-    process: lifecycle.ManagedHost,
+    pipe: Pipe,
+    session: @FieldType(bridge.Config, "session"),
+    metadata: checkpoints.Metadata,
+    checkpoint: []const u8,
+    recovery_barrier: u64,
+    phase: enum { begin, replay, verify, catch_up, activation, active, stopped } = .begin,
+    fault: ?anyerror = null,
+    next_batch: u64 = 1,
+    publication: struct {
+        sequence: u64,
+        trace_start: ?i96,
+        cycle_event: bool,
+        suppress: bool,
+    } = undefined,
     gateway: bridge.Gateway,
     replay: *Replay,
     cursor: u64,
@@ -75,6 +90,13 @@ pub const Host = struct {
     };
 
     pub fn start(init: std.process.Init, owner: *Owner, generation: u64, config: Config) !*Host {
+        const host = try startAsync(init, owner, generation, config);
+        errdefer host.close(init);
+        try host.pump(owner);
+        return host;
+    }
+
+    pub fn startAsync(init: std.process.Init, owner: *Owner, generation: u64, config: Config) !*Host {
         for ([_][]const u8{ config.python, config.script, config.request, config.checkpoint }) |path|
             if (!std.fs.path.isAbsolute(path)) return error.InvalidStrategyHostPath;
         const request_bytes = try readBounded(init, config.request, 1024 * 1024);
@@ -87,7 +109,7 @@ pub const Host = struct {
                 !declares(request.manifest.output_kinds, "maker_intent")))
             return error.InvalidFormalHostOutputCapacity;
         const checkpoint = try readBounded(init, config.checkpoint, checkpoint_limit);
-        defer init.gpa.free(checkpoint);
+        errdefer init.gpa.free(checkpoint);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(checkpoint, &digest, .{});
         if (!std.mem.eql(u8, &digest, &try parseDigest(config.checkpoint_sha256)) or !request.recover or checkpoint.len < 192)
@@ -125,14 +147,10 @@ pub const Host = struct {
         plan.compatibility.strategy_manifest = try parseDigest(request.strategy_manifest);
         plan.compatibility.checkpoint_manifest = try parseDigest(request.checkpoint_manifest);
         plan.input_capacity = input_capacity;
-        const activation_identity = if (authority.host_activation_seen)
-            try shard.nextHostActivationIdentityForStrategy(metadata.strategy_instance)
-        else
-            authority.strategy_activation_identity;
         const activation: bridge.Authorization = .{
             .strategy_identity = metadata.strategy_instance,
             .config_version = metadata.strategy_config_version,
-            .activation_identity = activation_identity,
+            .activation_identity = authority.strategy_activation_identity,
             .activation_barrier = try std.math.add(u64, recovery_barrier, 1),
         };
         const gateway = try bridge.Gateway.init(.{
@@ -163,7 +181,14 @@ pub const Host = struct {
         replay.* = .{};
         host.* = .{
             .replay = replay,
-            .process = try lifecycle.ManagedHost.start(init, config.python, config.script, plan, "candidate", args[0..if (fee_scopes == null) @as(usize, 4) else 7]),
+            .pipe = .{
+                .process = try lifecycle.ManagedHost.start(init, config.python, config.script, plan, "candidate", args[0..if (fee_scopes == null) @as(usize, 4) else 7]),
+                .allocator = init.gpa,
+            },
+            .session = plan.session,
+            .metadata = metadata,
+            .checkpoint = checkpoint,
+            .recovery_barrier = recovery_barrier,
             .gateway = gateway,
             .cursor = metadata.strategy_cursor,
             .opening_fees_configured = fee_scopes != null,
@@ -172,77 +197,146 @@ pub const Host = struct {
             .order_cancels_declared = declares(request.manifest.output_kinds, "order_cancel"),
             .maker_intents_declared = declares(request.manifest.output_kinds, "maker_intent"),
         };
-        errdefer host.process.deinit(init.io);
-        try host.process.sendPlan(init.io);
-        if (try host.process.receive(init.io, now(init.io)) != .accepted) return error.StrategyHostHandshake;
-        const storage = try init.gpa.alloc(u8, checkpoint_limit + 128);
-        defer init.gpa.free(storage);
-        try host.process.beginRecovery(init.io, recovery_barrier, checkpoint, storage);
-        host.process.last_input_cursor = metadata.strategy_cursor;
-        _ = try host.process.receiveBatchAck(init.io, now(init.io), 0);
-        // Recover the Writer view at each historical transaction cutoff.
-        try host.deliver(owner, 0, recovery_barrier, true);
-        if (try host.process.receive(init.io, now(init.io)) != .accepted) return error.StrategyHostRecovery;
-        const recovered = host.process.supervisor.last_recovered orelse return error.StrategyHostRecovery;
-        if (recovered.cursor != recovery_barrier or recovered.strategy_identity != metadata.strategy_instance or
-            recovered.config_version != metadata.strategy_config_version or recovered.state_schema_identity != metadata.state_schema or
-            recovered.state_schema_version != metadata.state_schema_version or recovered.next_intent_sequence < metadata.next_intent_sequence)
-            return error.StrategyHostRecoveryMismatch;
-        var expected = metadata;
-        expected.strategy_cursor = recovered.cursor;
-        expected.next_intent_sequence = recovered.next_intent_sequence;
-        try host.process.requestCheckpoint(init.io, 1, expected);
-        const content = try host.process.receiveCheckpoint(init.io, storage);
-        const verified = try checkpoints.decodePayloadCheckpoint(content, expected);
-        if (!std.mem.eql(u8, &verified.state_digest, &recovered.state_digest)) return error.StrategyHostRecoveryMismatch;
-        std.debug.print("strategy_host_recovery: generation={d} checkpoint={d} replay_through={d} subscribed_events={d} next_intent={d}\n", .{
-            generation, metadata.strategy_cursor, recovery_barrier, host.delivered_events, recovered.next_intent_sequence,
-        });
-
-        const core_digest = (try owner.source()).canonicalStateDigest();
-        _ = try owner.apply(.{ .core = .{
-            .identity = activation.activation_barrier,
-            .payload = .{ .host_activated = .{
-                .strategy_identity = activation.strategy_identity,
-                .config_version = activation.config_version,
-                .activation_identity = activation.activation_identity,
-                .session = plan.session,
-                .activation_barrier = activation.activation_barrier,
-                .state_digest = core_digest,
-            } },
+        errdefer host.pipe.process.deinit(init.io);
+        try host.pipe.submit(init.io, .{ .begin = .{
+            .checkpoint = checkpoint,
+            .cursor = metadata.strategy_cursor,
+            .barrier = recovery_barrier,
         } });
-        errdefer revoke(owner, activation) catch |err| std.log.err("strategy_host_revoke: {s}", .{@errorName(err)});
-        const applied = try owner.appliedHostActivation(activation.strategy_identity);
-        if (applied.fact_sequence != activation.activation_barrier or !std.meta.eql(applied.authorization, activation) or
-            !std.meta.eql(applied.session, plan.session)) return error.StrategyHostActivationMismatch;
-        try host.process.activate(init.io, .{
-            .strategy_identity = activation.strategy_identity,
-            .activation_identity = activation.activation_identity,
-            .barrier = applied.fact_sequence,
-            .state_digest = applied.state_digest,
-        });
-        // The activation cutoff may carry read-only queries for recovered
-        // orders. Trading output remains forbidden until after its ACK.
-        try host.deliver(owner, recovery_barrier, applied.fact_sequence, true);
-        host.activation_ack = applied.fact_sequence;
-        std.debug.print("strategy_host_activation: generation={d} committed={d} ack={d} outputs_before_ack=0\n", .{
-            generation, applied.fact_sequence, host.activation_ack.?,
-        });
-        try host.pump(owner);
         return host;
     }
 
+    // Existing in-process callers can explicitly synchronize at this boundary.
     pub fn pump(self: *Host, owner: *Owner) !void {
-        if (self.activation_ack == null) return error.StrategyHostActivationMissing;
-        errdefer {
-            self.activation_ack = null;
-            self.gateway.beginRecovery();
-            revoke(owner, self.gateway.config.authorization) catch |err|
-                std.log.err("strategy_host_revoke: {s}", .{@errorName(err)});
+        while (true) {
+            try self.poll(owner);
+            if (self.fault) |err| return err;
+            if (!self.pending()) return;
+            self.pipe.job.?.await(owner.io) catch {};
         }
-        while (self.cursor < (try owner.source()).authoritativeBarrier()) {
-            try self.deliver(owner, self.cursor, (try owner.source()).authoritativeBarrier(), false);
+    }
+
+    pub fn pending(self: *const Host) bool {
+        return self.pipe.job != null;
+    }
+
+    pub fn idleOutput(self: *const Host) ?std.Io.File {
+        if (self.phase != .active or self.pending()) return null;
+        return self.pipe.process.child.stdout;
+    }
+
+    pub fn disconnected(self: *Host, owner: *Owner) !void {
+        try self.fail(owner, error.StrategyHostDisconnected);
+    }
+
+    pub fn stop(self: *Host, owner: *Owner) !void {
+        try self.revokeSession(owner, .control);
+    }
+
+    fn revokeSession(self: *Host, owner: *Owner, reason: HostRevocationReason) !void {
+        self.phase = .stopped;
+        self.activation_ack = null;
+        self.gateway.beginRecovery();
+        try revoke(owner, self.gateway.config.authorization, self.session, reason);
+    }
+
+    pub fn poll(self: *Host, owner: *Owner) !void {
+        self.advance(owner) catch |err| try self.fail(owner, err);
+    }
+
+    fn fail(self: *Host, owner: *Owner, err: anyerror) !void {
+        self.fault = err;
+        std.log.warn("strategy_host_failure: generation={d} cursor={d} committed={d} error={s}", .{
+            self.session.generation, self.cursor, (try owner.source()).authoritativeBarrier(), @errorName(err),
+        });
+        try self.revokeSession(owner, .fault);
+        if (!self.pending()) self.pipe.retire(owner.io);
+    }
+
+    fn advance(self: *Host, owner: *Owner) !void {
+        const io = owner.io;
+        if (self.phase == .stopped) {
+            if (self.pending() and self.pipe.finished.load(.acquire))
+                self.pipe.finish(io) catch {};
+            if (!self.pending()) {
+                self.releaseCheckpoint();
+                self.pipe.retire(io);
+            }
+            return;
         }
+        const barrier = (try owner.source()).authoritativeBarrier();
+        if (barrier - @max(self.cursor, self.recovery_barrier) > max_pending_facts) return error.StrategyHostBackpressure;
+        if (self.phase == .active and try self.readyStrategy(owner) == null) {
+            try self.stop(owner);
+            if (!self.pending()) self.pipe.retire(io);
+            return;
+        }
+        if (self.pending()) {
+            if (!self.pipe.finished.load(.acquire)) return;
+            try self.pipe.finish(io);
+            switch (self.phase) {
+                .begin => {
+                    self.releaseCheckpoint();
+                    self.phase = .replay;
+                },
+                .verify => {
+                    const recovered = self.pipe.process.supervisor.last_recovered.?;
+                    std.debug.print("strategy_host_recovery: generation={d} checkpoint={d} replay_through={d} subscribed_events={d} next_intent={d}\n", .{
+                        self.session.generation, self.metadata.strategy_cursor, self.recovery_barrier, self.delivered_events, recovered.next_intent_sequence,
+                    });
+                    self.phase = .catch_up;
+                },
+                .replay, .catch_up, .activation, .active => try self.consume(owner),
+                .stopped => unreachable,
+            }
+        }
+        const committed = (try owner.source()).authoritativeBarrier();
+        switch (self.phase) {
+            .replay => if (self.cursor == self.recovery_barrier) {
+                try self.pipe.submit(io, .{ .verify = .{ .metadata = self.metadata, .barrier = self.recovery_barrier } });
+                self.phase = .verify;
+            } else try self.deliver(owner, self.recovery_barrier, true, null),
+            .catch_up => if (self.cursor == committed) {
+                try self.activate(owner);
+            } else try self.deliver(owner, committed, true, null),
+            .active => if (self.cursor < committed) try self.deliver(owner, committed, false, null),
+            else => unreachable,
+        }
+    }
+
+    fn activate(self: *Host, owner: *Owner) !void {
+        const shard = try owner.source();
+        const auth = &self.gateway.config.authorization;
+        const current = shard.strategyAuthority(auth.strategy_identity);
+        if (!current.strategy_active or shard.strategyFenced(auth.strategy_identity) or
+            current.strategy_config_version != auth.config_version or shard.fencing_token != self.session.fencing)
+            return error.InvalidStrategyHostBinding;
+        auth.activation_identity = if (current.host_activation_seen)
+            try shard.nextHostActivationIdentityForStrategy(auth.strategy_identity)
+        else
+            current.strategy_activation_identity;
+        auth.activation_barrier = try std.math.add(u64, self.cursor, 1);
+        _ = try owner.apply(.{ .core = .{
+            .identity = auth.activation_barrier,
+            .payload = .{ .host_activated = .{
+                .strategy_identity = auth.strategy_identity,
+                .config_version = auth.config_version,
+                .activation_identity = auth.activation_identity,
+                .session = self.session,
+                .activation_barrier = auth.activation_barrier,
+                .state_digest = shard.canonicalStateDigest(),
+            } },
+        } });
+        const applied = try owner.appliedHostActivation(auth.strategy_identity);
+        if (applied.fact_sequence != auth.activation_barrier or !std.meta.eql(applied.authorization, auth.*) or
+            !std.meta.eql(applied.session, self.session)) return error.StrategyHostActivationMismatch;
+        self.phase = .activation;
+        try self.deliver(owner, applied.fact_sequence, true, .{
+            .strategy_identity = auth.strategy_identity,
+            .activation_identity = auth.activation_identity,
+            .barrier = applied.fact_sequence,
+            .state_digest = applied.state_digest,
+        });
     }
 
     pub fn readyStrategy(self: *const Host, owner: *const Owner) !?u128 {
@@ -250,14 +344,23 @@ pub const Host = struct {
         const authorization = self.gateway.config.authorization;
         const shard = try owner.source();
         const current = shard.strategyAuthority(authorization.strategy_identity);
-        if (current.host_activation_fact_sequence != acknowledged or
+        if (!current.strategy_active or shard.strategyFenced(authorization.strategy_identity) or
+            current.strategy_config_version != authorization.config_version or shard.fencing_token != self.session.fencing or
+            current.host_activation_fact_sequence != acknowledged or
             current.host_activation_identity != authorization.activation_identity or
-            !std.meta.eql(current.host_activation_session, self.process.supervisor.plan.session)) return null;
+            !std.meta.eql(current.host_activation_session, self.session)) return null;
         return authorization.strategy_identity;
     }
 
+    fn releaseCheckpoint(self: *Host) void {
+        self.pipe.allocator.free(self.checkpoint);
+        self.checkpoint = &.{};
+    }
+
     pub fn close(self: *Host, init: std.process.Init) void {
-        self.process.deinit(init.io);
+        if (self.pipe.job) |*job| job.cancel(init.io) catch {};
+        self.pipe.process.deinit(init.io);
+        self.releaseCheckpoint();
         init.gpa.destroy(self.replay);
         init.gpa.destroy(self);
     }
@@ -313,39 +416,97 @@ pub const Host = struct {
         return null;
     }
 
-    fn deliver(self: *Host, owner: *Owner, after: u64, through: u64, suppress: bool) !void {
-        if (after == through) return;
-        var delivery: Delivery = .{ .host = self, .owner = owner, .io = owner.io, .seen = after, .through = through, .suppress = suppress };
-        while (delivery.seen < through) {
-            owner.replayCommittedSegmentsAfter(delivery.seen, .{
-                .ptr = &delivery,
-                .consume_fn = Delivery.segment,
-            }) catch |err| switch (err) {
-                error.HostOutputPending => {
-                    // Writing the decision may perform store reads of its own.
-                    // Leave the replay consumer before mutating Writer state.
-                    for (delivery.outputs[0..delivery.output_count]) |payload| {
-                        const shard = try owner.source();
-                        const seq = try std.math.add(u64, shard.authoritativeBarrier(), 1);
-                        const utc: u64 = @intCast(std.Io.Clock.real.now(owner.io).nanoseconds);
-                        _ = try owner.apply(.{ .core = .{
-                            .identity = seq,
-                            .source_time = utc,
-                            .receive_time = utc,
-                            .monotonic_time = @intCast(now(owner.io)),
-                            .wall_time = utc,
-                            .time_presence = .{ .source = true, .receive = true, .monotonic = true, .wall = true },
-                            .payload = payload,
-                        } });
-                    }
-                    delivery.output_count = 0;
-                    continue;
-                },
-                else => return err,
-            };
-            break;
+    fn deliver(self: *Host, owner: *Owner, through: u64, suppress: bool, activation: ?lifecycle.Activation) !void {
+        var delivery: Delivery = .{
+            .host = self,
+            .owner = owner,
+            .seen = self.replay.shard.authoritativeBarrier(),
+            .through = through,
+            .suppress = suppress,
+            .activation = activation,
+        };
+        owner.replayCommittedSegmentsAfter(delivery.seen, .{
+            .ptr = &delivery,
+            .consume_fn = Delivery.segment,
+        }) catch |err| switch (err) {
+            error.HostBatchPrepared => return,
+            else => return err,
+        };
+        return error.StrategyHostSequenceGap;
+    }
+
+    fn consume(self: *Host, owner: *Owner) !void {
+        const publication = self.publication;
+        const io = owner.io;
+        const received_ns = now(io);
+        trace.record(io, "host_pipe_ack", publication.trace_start, self.pipe.output_count);
+        const shard = try owner.source();
+        const caught_up = publication.sequence == shard.authoritativeBarrier();
+        if (self.phase == .activation) {
+            try owner.activateHostGateway(&self.gateway);
+            self.activation_ack = publication.sequence;
+            self.phase = .active;
+            std.debug.print("strategy_host_activation: generation={d} committed={d} ack={d} outputs_before_ack=0\n", .{
+                self.session.generation, publication.sequence, publication.sequence,
+            });
         }
-        if (delivery.seen != through or self.cursor != through) return error.StrategyHostSequenceGap;
+
+        var outputs: [output_limit]trading.CorePayload = undefined;
+        var output_count: usize = 0;
+        for (self.pipe.outputs[0..self.pipe.output_count]) |*output| {
+            const frame = output.bytes[0..output.len];
+            const payload: ?trading.CorePayload = if (bridge.Gateway.isOrderQuery(frame)) blk: {
+                if (!publication.cycle_event or !self.order_queries_declared) return error.InvalidOrderQuerySource;
+                if (!caught_up) break :blk null;
+                const reference = self.gateway.authorizeCycleOrderReference(frame, received_ns) catch |err| switch (err) {
+                    error.Stale => break :blk null,
+                    else => return err,
+                };
+                try self.queueQuery(shard, reference.request);
+                break :blk null;
+            } else if (bridge.Gateway.isOrderCancel(frame)) blk: {
+                if (publication.suppress or !publication.cycle_event or !self.order_cancels_declared) return error.InvalidOrderCancelSource;
+                if (!caught_up) break :blk null;
+                const reference = self.gateway.authorizeCycleOrderReference(frame, received_ns) catch |err| switch (err) {
+                    error.Stale => break :blk null,
+                    else => return err,
+                };
+                break :blk try cancelPayload(shard, reference.request, frame);
+            } else blk: {
+                if (publication.suppress) return error.PrematureTradingOutput;
+                var decision = self.gateway.ingest(frame, received_ns);
+                if (!caught_up and decision == .accepted_group)
+                    decision.accepted_group.rejection = .invalid_cursor;
+                if (!caught_up and decision == .accepted) {
+                    const intent = decision.accepted;
+                    decision = .{ .rejected = .{
+                        .reason = .invalid_cursor,
+                        .strategy_identity = intent.strategy_identity,
+                        .intent_sequence = intent.intent_sequence,
+                    } };
+                }
+                break :blk try self.writerPayload(shard, decision);
+            };
+            if (payload) |candidate| {
+                outputs[output_count] = candidate;
+                output_count += 1;
+            }
+        }
+        if (output_count != 0) trace.record(io, "python_decision", publication.trace_start, output_count);
+        self.cursor = publication.sequence;
+        for (outputs[0..output_count]) |payload| {
+            const seq = try std.math.add(u64, (try owner.source()).authoritativeBarrier(), 1);
+            const utc: u64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
+            _ = try owner.apply(.{ .core = .{
+                .identity = seq,
+                .source_time = utc,
+                .receive_time = utc,
+                .monotonic_time = @intCast(received_ns),
+                .wall_time = utc,
+                .time_presence = .{ .source = true, .receive = true, .monotonic = true, .wall = true },
+                .payload = payload,
+            } });
+        }
     }
 
     fn writerPayload(self: *const Host, shard: *const trading.TradingShard, decision: bridge.Decision) !trading.CorePayload {
@@ -402,12 +563,10 @@ fn encodeFeeScopes(gpa: std.mem.Allocator, shard: *const trading.TradingShard, b
 const Delivery = struct {
     host: *Host,
     owner: *Owner,
-    io: std.Io,
     seen: u64,
     through: u64,
     suppress: bool,
-    outputs: [output_limit]trading.CorePayload = undefined,
-    output_count: usize = 0,
+    activation: ?lifecycle.Activation,
 
     fn segment(context: *anyopaque, bytes: []const u8) !void {
         const self: *Delivery = @ptrCast(@alignCast(context));
@@ -441,40 +600,32 @@ const Delivery = struct {
             if (sequence <= self.host.cursor) continue;
             var payload: [event_capacity]u8 = undefined;
             var event = try self.project(record, input, instrument, had_depth, sequence, &payload);
-            // The read view belongs only to the current committed cutoff.
-            // Historical replay must never receive the latest order state.
-            const activation_cutoff = self.suppress and
-                sequence == self.host.gateway.config.authorization.activation_barrier;
-            if (event == null and (!self.suppress or activation_cutoff) and sequence == self.through and self.subscribed(.cycle_projection)) {
-                const shard = try self.owner.source();
-                if (sequence == shard.authoritativeBarrier()) {
-                    if (try cycles.encode(shard, self.host.gateway.config.authorization.strategy_identity, activation_cutoff, payload[0 .. payload.len - 192])) |projection_bytes| {
-                        event = .{
-                            .event_type = .cycle_projection,
-                            .shard_sequence = sequence,
-                            .time_presence = 0x10,
-                            .source_time_ns = 0,
-                            .receive_time_ns = 0,
-                            .monotonic_time_ns = 0,
-                            .wall_time_utc_ns = @intCast(std.Io.Clock.real.now(self.io).nanoseconds),
-                            .payload = projection_bytes,
-                        };
-                    }
+            if (event == null and (!self.suppress or self.activation != null) and self.subscribed(.cycle_projection)) {
+                if (try cycles.encode(&replay.shard, self.host.gateway.config.authorization.strategy_identity, self.activation != null, payload[0 .. payload.len - 192])) |projection_bytes| {
+                    event = .{
+                        .event_type = .cycle_projection,
+                        .shard_sequence = sequence,
+                        .time_presence = 0x10,
+                        .source_time_ns = 0,
+                        .receive_time_ns = 0,
+                        .monotonic_time_ns = 0,
+                        .wall_time_utc_ns = @intCast(std.Io.Clock.real.now(self.owner.io).nanoseconds),
+                        .payload = projection_bytes,
+                    };
                 }
             }
             var funds_storage: [funds.capacity]u8 = undefined;
             if (!self.suppress and self.host.opening_fees_configured) {
                 if (event) |*item| {
-                    const shard = try self.owner.source();
                     const strategy = self.host.gateway.config.authorization.strategy_identity;
-                    if (shard.pairTradingScopeBound(strategy) or shard.pair_authorizations.hasHistory(strategy)) {
-                        item.route_funds = try funds.encode(shard, strategy, sequence, self.host.opening_receipts, &funds_storage);
+                    if (replay.shard.pairTradingScopeBound(strategy) or replay.shard.pair_authorizations.hasHistory(strategy)) {
+                        item.route_funds = try funds.encode(&replay.shard, strategy, sequence, self.host.opening_receipts, &funds_storage);
                     }
                 }
             }
             const events: []const bridge.EventEnvelope = if (event) |item| &.{item} else &.{};
             try self.send(@max(previous, self.host.cursor) + 1, sequence, events);
-            if (self.output_count != 0) return error.HostOutputPending;
+            return error.HostBatchPrepared;
         }
     }
 
@@ -522,54 +673,132 @@ const Delivery = struct {
     }
 
     fn send(self: *Delivery, first: u64, sequence: u64, events: []const bridge.EventEnvelope) !void {
-        var bytes: [input_capacity]u8 = undefined;
-        const timestamp = now(self.io);
-        const batch = try self.host.gateway.encodeBatch(&bytes, self.host.process.next_input_batch, first, sequence, timestamp, events);
-        const publish = trace.stamp(self.io);
-        try self.host.process.sendInput(self.io, batch, timestamp);
-        try self.host.gateway.recordPublished(self.host.process.next_input_batch - 1, sequence, timestamp);
+        const host = self.host;
+        const io = self.owner.io;
+        const timestamp = now(io);
+        const batch = try host.gateway.encodeBatch(&host.pipe.input, host.next_batch, first, sequence, timestamp, events);
         const cycle_event = events.len == 1 and events[0].event_type == .cycle_projection;
-        const outputs = try self.host.process.receiveBatchAck(self.io, now(self.io), if (self.suppress and !cycle_event) 0 else output_limit);
-        trace.record(self.io, "host_pipe_ack", publish, outputs);
-        if (self.suppress and sequence == self.host.gateway.config.authorization.activation_barrier)
-            try self.owner.activateHostGateway(&self.host.gateway);
-        self.output_count = 0;
-        for (0..outputs) |_| {
-            var storage: [1024]u8 = undefined;
-            const frame = try self.host.process.receiveOutput(self.io, now(self.io), &storage);
-            if (bridge.Gateway.isOrderQuery(frame)) {
-                if (!cycle_event or !self.host.order_queries_declared) return error.InvalidOrderQuerySource;
-                const request = (try self.host.gateway.authorizeCycleOrderReference(frame, now(self.io))).request;
-                try self.host.queueQuery(try self.owner.source(), request);
-            } else if (bridge.Gateway.isOrderCancel(frame)) {
-                if (self.suppress or !cycle_event or !self.host.order_cancels_declared) return error.InvalidOrderCancelSource;
-                const request = (try self.host.gateway.authorizeCycleOrderReference(frame, now(self.io))).request;
-                self.outputs[self.output_count] = (try Host.cancelPayload(try self.owner.source(), request, frame)) orelse continue;
-                self.output_count += 1;
-            } else {
-                if (self.suppress) return error.PrematureTradingOutput;
-                const decision = self.host.gateway.ingest(frame, now(self.io));
-                self.outputs[self.output_count] = try self.host.writerPayload(try self.owner.source(), decision);
-                self.output_count += 1;
-            }
-        }
-        if (self.output_count != 0)
-            trace.record(self.io, "python_decision", publish, self.output_count);
-        self.host.gateway.retainLatestPublication();
-        self.host.delivered_events += events.len;
-        self.host.cursor = sequence;
+        host.publication = .{
+            .sequence = sequence,
+            .trace_start = trace.stamp(io),
+            .cycle_event = cycle_event,
+            .suppress = self.suppress,
+        };
+        try host.gateway.recordPublished(host.next_batch, sequence, timestamp);
+        // Each ACK owns outputs from exactly this publication.
+        host.gateway.retainLatestPublication();
+        try host.pipe.submit(io, .{ .input = .{
+            .len = batch.len,
+            .sent_ns = timestamp,
+            .max_outputs = if (self.suppress and !cycle_event) 0 else output_limit,
+            .activation = self.activation,
+        } });
+        host.next_batch += 1;
+        host.delivered_events += events.len;
     }
 };
 
-fn revoke(owner: *Owner, auth: bridge.Authorization) !void {
+// One bounded exchange at a time. The worker receives only owned wire bytes
+// and lifecycle data. The Writer keeps the Gateway and committed replay state.
+const Pipe = struct {
+    process: lifecycle.ManagedHost,
+    allocator: std.mem.Allocator,
+    job: ?std.Io.Future(anyerror!void) = null,
+    finished: std.atomic.Value(bool) = .init(false),
+    retired: bool = false,
+    input: [input_capacity]u8 = undefined,
+    outputs: [output_limit]Output = undefined,
+    output_count: usize = 0,
+
+    const Output = struct { bytes: [1024]u8, len: usize };
+    const Work = union(enum) {
+        begin: struct { checkpoint: []const u8, cursor: u64, barrier: u64 },
+        verify: struct { metadata: checkpoints.Metadata, barrier: u64 },
+        input: struct { len: usize, sent_ns: i64, max_outputs: u64, activation: ?lifecycle.Activation },
+        stop,
+    };
+
+    fn submit(self: *Pipe, io: std.Io, work: Work) !void {
+        self.finished.store(false, .release);
+        self.job = try io.concurrent(run, .{ self, io, work });
+    }
+
+    fn finish(self: *Pipe, io: std.Io) !void {
+        const result = self.job.?.await(io);
+        self.job = null;
+        return result;
+    }
+
+    fn retire(self: *Pipe, io: std.Io) void {
+        if (self.retired) return;
+        self.retired = true;
+        self.submit(io, .stop) catch |err|
+            std.log.warn("strategy_host_stop: {s}", .{@errorName(err)});
+    }
+
+    fn run(self: *Pipe, io: std.Io, work: Work) anyerror!void {
+        defer self.finished.store(true, .release);
+        switch (work) {
+            .begin => |begin| {
+                try self.process.sendPlan(io);
+                if (try self.process.receive(io, now(io)) != .accepted) return error.StrategyHostHandshake;
+                const storage = try self.allocator.alloc(u8, begin.checkpoint.len + 128);
+                defer self.allocator.free(storage);
+                try self.process.beginRecovery(io, begin.barrier, begin.checkpoint, storage);
+                self.process.last_input_cursor = begin.cursor;
+                _ = try self.process.receiveBatchAck(io, now(io), 0);
+            },
+            .verify => |verify| {
+                if (try self.process.receive(io, now(io)) != .accepted) return error.StrategyHostRecovery;
+                const recovered = self.process.supervisor.last_recovered orelse return error.StrategyHostRecovery;
+                var expected = verify.metadata;
+                if (recovered.cursor != verify.barrier or recovered.strategy_identity != expected.strategy_instance or
+                    recovered.config_version != expected.strategy_config_version or recovered.state_schema_identity != expected.state_schema or
+                    recovered.state_schema_version != expected.state_schema_version or recovered.next_intent_sequence < expected.next_intent_sequence)
+                    return error.StrategyHostRecoveryMismatch;
+                expected.strategy_cursor = recovered.cursor;
+                expected.next_intent_sequence = recovered.next_intent_sequence;
+                const storage = try self.allocator.alloc(u8, checkpoint_limit + 128);
+                defer self.allocator.free(storage);
+                try self.process.requestCheckpoint(io, 1, expected);
+                const content = try self.process.receiveCheckpoint(io, storage);
+                const verified = try checkpoints.decodePayloadCheckpoint(content, expected);
+                if (!std.mem.eql(u8, &verified.state_digest, &recovered.state_digest)) return error.StrategyHostRecoveryMismatch;
+            },
+            .input => |input| {
+                if (input.activation) |activation| try self.process.activate(io, activation);
+                try self.process.sendInput(io, self.input[0..input.len], input.sent_ns);
+                const outputs = try self.process.receiveBatchAck(io, now(io), input.max_outputs);
+                for (self.outputs[0..@intCast(outputs)]) |*output| {
+                    var storage: [1024]u8 = undefined;
+                    const frame = try self.process.receiveOutput(io, now(io), &storage);
+                    @memcpy(output.bytes[0..frame.len], frame);
+                    output.len = frame.len;
+                }
+                self.output_count = @intCast(outputs);
+            },
+            .stop => self.process.deinit(io),
+        }
+    }
+};
+
+fn revoke(owner: *Owner, auth: bridge.Authorization, session: @FieldType(bridge.Config, "session"), reason: HostRevocationReason) !void {
     const shard = try owner.source();
-    if (shard.strategyAuthority(auth.strategy_identity).host_activation_identity != auth.activation_identity) return;
+    const current = shard.strategyAuthority(auth.strategy_identity);
+    if (current.host_activation_identity == 0 or current.host_activation_identity != auth.activation_identity or
+        !std.meta.eql(current.host_activation_session, session)) return;
     const seq = try std.math.add(u64, shard.authoritativeBarrier(), 1);
-    _ = try owner.apply(.{ .core = .{ .identity = seq, .payload = .{ .host_activation_revoked = .{
-        .strategy_identity = auth.strategy_identity,
-        .activation_identity = auth.activation_identity,
-        .reason = .control,
-    } } } });
+    _ = try owner.apply(.{ .core = .{
+        .identity = seq,
+        .monotonic_time = @intCast(now(owner.io)),
+        .time_presence = .{ .monotonic = true },
+        .payload = .{ .host_activation_revoked = .{
+            .strategy_identity = auth.strategy_identity,
+            .activation_identity = auth.activation_identity,
+            .reason = reason,
+            .session = if (reason == .fault) session else null,
+        } },
+    } });
 }
 
 fn readBounded(init: std.process.Init, path: []const u8, limit: usize) ![]u8 {

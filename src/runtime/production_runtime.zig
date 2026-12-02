@@ -193,23 +193,25 @@ fn readFrameInt(stream: *std.Io.net.Stream, io: std.Io, comptime T: type) !T {
     return std.mem.readInt(T, &bytes, .little);
 }
 
-fn waitForCommand(stream: *std.Io.net.Stream, io: std.Io, drain_deadline: ?i96) !?Command {
+fn waitForCommand(stream: *std.Io.net.Stream, io: std.Io, drain_deadline: ?i96, host_pending: bool, host_output: ?std.Io.File) !?Command {
     if (comptime builtin.os.tag == .linux) {
-        var descriptors: [1]std.posix.pollfd = .{.{
-            .fd = stream.socket.handle,
-            .events = std.os.linux.POLL.IN,
-            .revents = 0,
-        }};
+        var descriptors = [_]std.posix.pollfd{
+            .{ .fd = stream.socket.handle, .events = std.os.linux.POLL.IN, .revents = 0 },
+            .{ .fd = if (host_output) |output| output.handle else -1, .events = 0, .revents = 0 },
+        };
         const timeout_ms: i32 = if (drain_deadline) |deadline| blk: {
             const remaining = deadline - std.Io.Clock.awake.now(io).nanoseconds;
             if (remaining <= 0) return error.DrainDeadline;
             break :blk @intCast(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms));
         } else -1;
-        const ready = std.posix.poll(&descriptors, timeout_ms) catch |err| {
+        const host_poll_ms = 1;
+        const timeout = if (!host_pending) timeout_ms else if (timeout_ms < 0) host_poll_ms else @min(timeout_ms, host_poll_ms);
+        const ready = std.posix.poll(&descriptors, timeout) catch |err| {
             if (termination_requested.load(.seq_cst)) return null;
             return err;
         };
-        if (ready == 0) return error.DrainDeadline;
+        if (ready == 0) return if (host_pending) error.HostPoll else error.DrainDeadline;
+        if (descriptors[1].revents != 0) return error.HostDisconnected;
     }
     return readCommand(stream, io);
 }
@@ -341,7 +343,20 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
     var backend: simulated.SimulatedVenue = .{};
     var business_started = false;
     while (true) {
-        const command = waitForCommand(&stream, init.io, drain_deadline) catch |err| {
+        if (live_engine) |*active| try active.pumpHost();
+        const host = if (live_engine) |active| active.host else null;
+        const command = waitForCommand(
+            &stream,
+            init.io,
+            drain_deadline,
+            if (host) |active| active.pending() else false,
+            if (host) |active| active.idleOutput() else null,
+        ) catch |err| {
+            if (err == error.HostPoll) continue;
+            if (err == error.HostDisconnected) {
+                try host.?.disconnected(live_engine.?.owner);
+                continue;
+            }
             if (err == error.DrainDeadline) {
                 try writeStatus(&stream, init.io, .forced_stop);
                 try writeStatus(&stream, init.io, .stopped);
@@ -383,7 +398,10 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 draining = true;
                 drain_deadline = std.Io.Clock.awake.now(init.io).nanoseconds + 5 * std.time.ns_per_s;
                 if (engine) |owner_| try owner_.revoke(init);
-                if (live_engine) |active_engine| try production_engine.revokeHosts(active_engine.owner);
+                if (live_engine) |active_engine| {
+                    if (active_engine.host) |active_host| try active_host.stop(active_engine.owner);
+                    try production_engine.revokeHosts(active_engine.owner);
+                }
                 try writeStatus(&stream, init.io, .draining);
             },
             .stop => {
@@ -467,7 +485,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 switch (role) {
                     .engine => {
                         const recovered = try recoverVenue(&live_engine.?, &stream, init);
-                        if (recovered) try live_engine.?.startHost(init, generation);
+                        if (recovered) live_engine.?.startHost(init, generation);
                         try writeStatus(&stream, init.io, if (recovered) .ready else .recovery_only);
                     },
                     .market_feed => try @import("production_market_recovery.zig").replay(init, state_dir.?, startup.state_dir, stream),
@@ -505,12 +523,9 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                     if (size == 0 or size > production_engine.max_input_bytes) return error.InvalidCanonicalFrame;
                     try readExact(&stream, init.io, frame[0..size]);
                     const writer_start = trace.stamp(init.io);
-                    _ = try production_engine.ingest(active_engine.owner, frame[0..size]);
+                    const committed = try production_engine.ingest(active_engine.owner, frame[0..size]);
                     trace.record(init.io, "engine_canonical_commit", writer_start, size);
-                    const host_start = trace.stamp(init.io);
-                    try live_engine.?.pumpHost();
-                    trace.record(init.io, "engine_host_pump", host_start, 0);
-                    break :blk .{ .cursor = (try active_engine.owner.source()).authoritativeBarrier() };
+                    break :blk .{ .cursor = committed };
                 } else try active_engine.owner.nextCommittedRecord(try readFrameInt(&stream, init.io, u64), &frame);
                 var output_buffer: [256]u8 = undefined;
                 var output = stream.writer(init.io, &output_buffer);
@@ -556,7 +571,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
             .take_order_query => {
                 const current = if (live_engine) |*e| e else return error.EngineUnavailable;
                 if (draining or current.owner.ingressRecoveryPending()) return error.InvalidRoleTransition;
-                const query = if (current.host) |host| try host.takeOrderQuery(current.owner) else null;
+                const query = if (current.host) |active_host| try active_host.takeOrderQuery(current.owner) else null;
                 var output = stream.writer(init.io, &.{});
                 try output.interface.writeByte(@intFromBool(query != null));
                 if (query) |request| {

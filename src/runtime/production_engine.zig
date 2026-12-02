@@ -97,13 +97,16 @@ pub const Engine = struct {
         self.recovered_sources = recovered_sources;
     }
 
-    pub fn startHost(self: *Engine, init: std.process.Init, generation: u64) !void {
+    pub fn startHost(self: *Engine, init: std.process.Init, generation: u64) void {
         if (self.config.value.strategy_host) |config|
-            self.host = try strategy_host.Host.start(init, self.owner, generation, config);
+            self.host = strategy_host.Host.startAsync(init, self.owner, generation, config) catch |err| {
+                std.log.warn("strategy_host_start: generation={d} error={s}", .{ generation, @errorName(err) });
+                return;
+            };
     }
 
     pub fn pumpHost(self: *Engine) !void {
-        if (self.host) |host| try host.pump(self.owner);
+        if (self.host) |host| try host.poll(self.owner);
     }
 
     pub fn readAuthority(self: *const Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {

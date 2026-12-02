@@ -673,6 +673,16 @@ def logged_role(binary, core, control, path):
         raise
 
 
+def wait_host_log(path, expected):
+    deadline = time.monotonic() + 10
+    while True:
+        result = path.read_text()
+        if expected in result:
+            return result
+        assert time.monotonic() < deadline, result
+        time.sleep(0.01)
+
+
 def capture_host_log(path, expected, *, invalid=False):
     result = path.read_text()
     assert expected in result, result
@@ -702,11 +712,16 @@ def ingest_live_capture(binary, provision, feed, feed_socket, engine, activation
             assert extra == 0 and committed >= cursor
             cursor = committed
         assert cursor > activation
-        barrier, records = read_committed(engine, activation)
-        assert barrier == cursor
-        inputs = [record for record in records if record[4] & 1]
+        barrier = activation
+        inputs = []
+        deadline = time.monotonic() + 10
+        while not any(record[41] != 2 for record in inputs):
+            barrier, records = read_committed(engine, barrier)
+            inputs.extend(record for record in records if record[4] & 1)
+            assert time.monotonic() < deadline, "live Host output never reached the Writer"
+            time.sleep(0.01)
+        assert barrier >= cursor
         assert any(record[41] == 2 for record in inputs), inputs
-        assert any(record[41] != 2 for record in inputs), "live Host output never reached the Writer"
         assert read_committed_snapshot(engine)
         return barrier
 
@@ -736,6 +751,7 @@ def main(binary, provision):
             accepted = state / "accepted.log"
             with logged_role(binary, core, engine_socket, accepted) as (process, engine):
                 assert recover_market_inputs(engine, market) == (2, b"R")
+                wait_host_log(accepted, f"generation=2 committed={start + 4} ack={start + 4}")
                 committed, records = read_committed(engine, start)
                 assert committed == start + 4, (committed, start)
                 assert len([record for record in records if record[4] & 1 and record[41] == 2]) == 3
@@ -748,13 +764,11 @@ def main(binary, provision):
 
             configure_host(core, state, start, bad_ack=True)
             failed = state / "failed.log"
-            with logged_role(binary, core, engine_socket, failed) as (process, engine):
-                try:
-                    recover_market_inputs(engine, market)
-                except EOFError:
-                    assert process.wait(timeout=15) != 0
-                else:
-                    raise AssertionError("engine accepted a stale activation receipt")
+            with logged_role(binary, core, engine_socket, failed) as (_, engine):
+                assert recover_market_inputs(engine, market) == (2, b"R")
+                wait_host_log(failed, "InvalidBatchAck")
+                # The Writer remains live and commits the session revocation.
+                assert read_committed(engine, committed)[0] == committed + 3
             capture_host_log(failed, "InvalidBatchAck", invalid=True)
 
             configure_host(core, state, start)
@@ -766,6 +780,7 @@ def main(binary, provision):
                 # activation and revoked it when its acknowledgment failed.
                 assert barrier == committed + 3, (barrier, committed)
                 assert recover_market_inputs(engine, market) == (2, b"R")
+                wait_host_log(rebuilt, f"generation=4 committed={barrier + 1} ack={barrier + 1}")
                 assert read_committed(engine, barrier)[0] == barrier + 1
                 with web(engine, core, state / "web-rebuilt") as get_instances:
                     strategy_view(get_instances, "Ready")
