@@ -11,6 +11,7 @@ const protocol = @import("../adapters/okx/okx_public_market.zig");
 const hl = @import("../adapters/hyperliquid/hyperliquid_market_feed.zig");
 const projection = @import("../market/market_projection.zig");
 const depth = @import("../market/depth_snapshot.zig");
+const codec = @import("../persistence/canonical_event_codec.zig");
 
 const Configuration = struct {
     schema: u16,
@@ -30,6 +31,7 @@ const Configuration = struct {
     contract_value: ?[]const u8 = null,
     binding: ?hl.Binding = null,
     raw_budget_bytes: u64 = 4 * 1024 * 1024,
+    export_canonical: bool = false,
 };
 const Request = struct {
     schema: u16,
@@ -293,7 +295,8 @@ pub fn main(init: std.process.Init) !void {
             failure = @errorName(err);
         };
         // Request tags are deliberately mapped by name, not shared enum ordinals.
-        if (try adapter.tryDrain()) |batch| for (batch.slice()) |record| {
+        const batch = try adapter.tryDrain();
+        if (batch) |events| for (events.slice()) |record| {
             if (record.event == .l2_book_snapshot or record.event == .l2_book_delta) {
                 const source = record.envelope.times.source_utc_ns;
                 if (source == null or source.? > r.utc_ns or r.utc_ns - source.? > 5_000_000_000) {
@@ -322,7 +325,23 @@ pub fn main(init: std.process.Init) !void {
                 payload = &hex;
             }
         }
-        try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .healthy = healthy, .depth = payload, .failure = failure, .raw_sequence = raw.sink.durable_sink.next_sequence - 1, .raw_sha256 = std.fmt.bytesToHex(raw.sink.digest, .lower), .capture_bytes = raw.sink.written, .capture_full = raw.sink.full, .capture_failed = raw.sink.failed and !raw.sink.full }, .{}, &output.interface);
+        var frame_arena = std.heap.ArenaAllocator.init(init.gpa);
+        defer frame_arena.deinit();
+        var frames: std.ArrayList([]const u8) = .empty;
+        if (cfg.export_canonical) {
+            if (batch) |events| for (events.slice()) |record| {
+                var bytes: [codec.max_encoded_len]u8 = undefined;
+                const encoded = try codec.encode(&bytes, record);
+                const hex_frame = try frame_arena.allocator().alloc(u8, encoded.len * 2);
+                for (encoded, 0..) |byte, index| {
+                    const digits = "0123456789abcdef";
+                    hex_frame[index * 2] = digits[byte >> 4];
+                    hex_frame[index * 2 + 1] = digits[byte & 15];
+                }
+                try frames.append(frame_arena.allocator(), hex_frame);
+            };
+        }
+        try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .healthy = healthy, .depth = payload, .failure = failure, .raw_sequence = raw.sink.durable_sink.next_sequence - 1, .raw_sha256 = std.fmt.bytesToHex(raw.sink.digest, .lower), .capture_bytes = raw.sink.written, .capture_full = raw.sink.full, .capture_failed = raw.sink.failed and !raw.sink.full, .canonical_frames = frames.items }, .{}, &output.interface);
         try output.interface.writeByte('\n');
         try output.interface.flush();
     }

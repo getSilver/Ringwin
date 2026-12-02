@@ -1302,18 +1302,9 @@ pub const OkxVenueAdapter = struct {
         };
         switch (command.operation) {
             .place => {
-                const quantity = command.quantity orelse return error.UnsupportedValue;
-                if (quantity.rules_version != command.rules_version)
-                    return error.StaleVersion;
-                try validatePlace(command, mapped.rules);
-                const quantity_decimal = try decimalFor(quantity.lots, mapped.rules.lot_size);
-                const limit_price = if (command.limit_price) |price| try decimalFor(price.ticks, mapped.rules.tick_size) else null;
-                const protection_price = if (command.market_protection_price) |price| try decimalFor(price.ticks, mapped.rules.tick_size) else null;
-                result.payload = .{ .place = .{ .side = switch (command.side) {
-                    .buy => .buy,
-                    .sell => .sell,
-                }, .kind = try orderKind(command), .quantity = quantity_decimal, .limit_price = limit_price, .market_protection_price = protection_price, .portfolio_reduce_only = command.portfolio_reduce_only, .venue_reduce_only = command.venue_reduce_only } };
-                return .{ .command = result, .notional_usdt_micros = try notionalMicros(quantity_decimal, limit_price orelse protection_price orelse return error.UnsupportedValue) };
+                const place = try placePayload(command, mapped.rules);
+                result.payload = .{ .place = place };
+                return .{ .command = result, .notional_usdt_micros = try notionalMicros(place.quantity, place.limit_price orelse place.market_protection_price orelse return error.UnsupportedValue) };
             },
             .amend => {
                 const quantity = command.quantity orelse return error.UnsupportedValue;
@@ -1529,6 +1520,48 @@ pub const OkxVenueAdapter = struct {
         self.pending_output = output;
     }
 };
+
+/// Encode an already authorized place request for an offline transport capture.
+pub fn encodePlaceRequest(command: canonical.OrderCommand, instrument: order.Instrument, rules: InstrumentRules) !order.EncodedRequest {
+    if (command.operation != .place) return error.UnsupportedValue;
+    const id = std.math.cast(u64, command.identity) orelse return error.UnsupportedValue;
+    var batch: order.TransportBatch = .{ .count = 1 };
+    batch.commands[0] = .{
+        .command_id = id,
+        .order_id = std.math.cast(u64, command.orderIdentity()) orelse return error.UnsupportedValue,
+        .order_revision = command.revision,
+        .shard_sequence = id,
+        .instrument = instrument,
+        .client_order_id = try order.ClientOrderId.init(command.client_order_id.slice()),
+        .venue_order_id = null,
+        .capability_version = command.capability_version,
+        .rules_version = command.rules_version,
+        .config_version = command.config_version,
+        .gateway_session = std.math.cast(u64, command.adapter_session) orelse return error.UnsupportedValue,
+        .dispatch_deadline_monotonic_ns = command.dispatch_deadline_monotonic_ns,
+        .risk_reservation_id = 1,
+        .payload = .{ .place = try placePayload(command, rules) },
+    };
+    return order.encode(&batch);
+}
+
+fn placePayload(command: canonical.OrderCommand, rules: InstrumentRules) !order.Place {
+    const quantity = command.quantity orelse return error.UnsupportedValue;
+    if (quantity.rules_version != command.rules_version) return error.StaleVersion;
+    try validatePlace(command, rules);
+    return .{
+        .side = switch (command.side) {
+            .buy => .buy,
+            .sell => .sell,
+        },
+        .kind = try orderKind(command),
+        .quantity = try decimalFor(quantity.lots, rules.lot_size),
+        .limit_price = if (command.limit_price) |price| try decimalFor(price.ticks, rules.tick_size) else null,
+        .market_protection_price = if (command.market_protection_price) |price| try decimalFor(price.ticks, rules.tick_size) else null,
+        .portfolio_reduce_only = command.portfolio_reduce_only,
+        .venue_reduce_only = command.venue_reduce_only,
+    };
+}
 
 fn validatePlace(command: canonical.OrderCommand, instrument_rules: InstrumentRules) !void {
     try validateQuantity(command.quantity orelse return error.UnsupportedValue, instrument_rules);

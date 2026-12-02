@@ -7,7 +7,16 @@ const execution = @import("../execution/execution_gateway.zig");
 const trading = @import("../trading/trading_shard.zig");
 const shard_event = @import("../trading/trading_shard_event.zig");
 const SimulatedVenue = @import("../adapters/simulated/simulated_venue.zig").SimulatedVenue;
+const okx = @import("../adapters/okx/okx_venue_adapter.zig");
+const okx_order = @import("../adapters/okx/okx_order_entry.zig");
+const okx_auth = @import("../adapters/okx/okx_rest_auth.zig");
 
+const WireCapture = struct {
+    instrument: u128,
+    symbol: okx_order.Instrument,
+    tick: []const u8,
+    lot: []const u8,
+};
 const Config = struct {
     environment: enum { simulation },
     deployment_digest: []const u8,
@@ -15,6 +24,7 @@ const Config = struct {
     initialize_dispatch: bool = false,
     ioc_fee_atoms: i128 = 0,
     reducing_ioc_rebate_atoms: i128 = 0,
+    okx_wire_capture: ?WireCapture = null,
 };
 
 pub const GatewayRole = struct {
@@ -29,6 +39,9 @@ pub const GatewayRole = struct {
     digest: [32]u8,
     ioc_fee_atoms: i128,
     reducing_ioc_rebate_atoms: i128,
+    wire_capture: ?struct { symbol: okx_order.Instrument, rules: okx.InstrumentRules },
+    fixture_credentials: ?okx_auth.Credentials,
+    io: std.Io,
 
     pub fn open(init: std.process.Init, dir: std.Io.Dir, path: []const u8) !?*GatewayRole {
         var buffer: [1024]u8 = undefined;
@@ -47,6 +60,20 @@ pub const GatewayRole = struct {
         role.barrier = 0;
         role.ioc_fee_atoms = parsed.value.ioc_fee_atoms;
         role.reducing_ioc_rebate_atoms = parsed.value.reducing_ioc_rebate_atoms;
+        role.io = init.io;
+        role.wire_capture = if (parsed.value.okx_wire_capture) |capture| .{
+            .symbol = capture.symbol,
+            .rules = .{
+                .identity = capture.instrument,
+                .tick_size = try canonical.Decimal.parse(capture.tick),
+                .lot_size = try canonical.Decimal.parse(capture.lot),
+            },
+        } else null;
+        role.fixture_credentials = if (role.wire_capture != null)
+            try okx_auth.Credentials.init("fixture-only-api-key", "fixture-only-secret", "fixture-only-passphrase")
+        else
+            null;
+        errdefer if (role.fixture_credentials) |*credentials| credentials.deinit();
         _ = try std.fmt.hexToBytes(&role.digest, parsed.value.deployment_digest);
         role.store = .{ .dir = undefined };
         if (@import("builtin").os.tag == .windows)
@@ -76,6 +103,7 @@ pub const GatewayRole = struct {
     }
 
     pub fn close(self: *GatewayRole, init: std.process.Init) void {
+        if (self.fixture_credentials) |*credentials| credentials.deinit();
         self.store.close(init.io);
         init.gpa.destroy(self);
     }
@@ -182,6 +210,20 @@ pub const GatewayRole = struct {
         return monotonic;
     }
 
+    fn captureOrder(context: *anyopaque, command: canonical.OrderCommand) !void {
+        const self: *GatewayRole = @ptrCast(@alignCast(context));
+        const capture = self.wire_capture.?;
+        if (command.instrument != capture.rules.identity or command.operation != .place) return;
+        const encode_start = trace.stamp(self.io);
+        const encoded = try okx.encodePlaceRequest(command, capture.symbol, capture.rules);
+        trace.record(self.io, "okx_order_body_ready", encode_start, @intCast(command.identity));
+        const signing_start = trace.stamp(self.io);
+        var headers = try okx_auth.headers(&self.fixture_credentials.?, "2026-12-02T00:00:00.000Z", "POST", encoded.path(), encoded.bytes());
+        defer headers.clear();
+        trace.record(self.io, "okx_fixture_request_ready", signing_start, @intCast(command.identity));
+        std.debug.print("okx_order_body {d} {s} {s}\n", .{ command.identity, encoded.path(), encoded.bytes() });
+    }
+
     fn addRoute(self: *GatewayRole, account: u128, venue: u64, instrument: trading.InstrumentEntry, capability: shard_event.CapabilityProfileActivation) !usize {
         if (self.count == self.adapters.len) return error.GatewayRouteCapacity;
         const index = self.count;
@@ -189,6 +231,10 @@ pub const GatewayRole = struct {
         adapter.* = .{
             .ioc_fee_atoms = self.ioc_fee_atoms,
             .reducing_ioc_rebate_atoms = self.reducing_ioc_rebate_atoms,
+            .order_observer = if (venue == 1 and self.wire_capture != null) .{
+                .context = self,
+                .observe = captureOrder,
+            } else null,
         };
         const interface = adapter.adapter();
         try interface.start(.{

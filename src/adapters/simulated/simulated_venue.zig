@@ -17,6 +17,11 @@ const Binding = struct {
 };
 
 pub const SimulatedVenue = struct {
+    pub const OrderObserver = struct {
+        context: *anyopaque,
+        observe: *const fn (*anyopaque, canonical.OrderCommand) anyerror!void,
+    };
+
     receipt_times: canonical.Times = .{ .receive_utc_ns = 1, .monotonic_ns = 1, .audit_utc_ns = 1 },
     asset_definitions: @import("../../trading/asset_registry.zig").Registry = .{},
     native_settlement_atoms: bool = false,
@@ -28,6 +33,7 @@ pub const SimulatedVenue = struct {
     unknown_order: ?canonical.OrderIdentity = null,
     ioc_fee_atoms: ?i128 = null,
     reducing_ioc_rebate_atoms: i128 = 0,
+    order_observer: ?OrderObserver = null,
 
     pub fn adapter(self: *SimulatedVenue) venue.VenueAdapter {
         return .{ .ptr = self, .vtable = &.{
@@ -165,6 +171,7 @@ pub const SimulatedVenue = struct {
     }
 
     fn emitOrderCommand(self: *SimulatedVenue, batch: *canonical.AdapterOutputBatch, binding: Binding, request: canonical.OrderCommand) !void {
+        if (self.order_observer) |observer| try observer.observe(observer.context, request);
         var command = request;
         if (request.operation == .place and request.time_in_force == .immediate_or_cancel) {
             if (self.ioc_fee_atoms) |fee| command.fee_atoms = if (request.portfolio_reduce_only) 0 else fee;

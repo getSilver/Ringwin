@@ -301,7 +301,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
     else
         null;
     defer if (live_gateway) |gateway| gateway.close(init);
-    if (live_gateway != null) trace.begin(init);
+    if (live_gateway != null or live_engine != null) trace.begin(init);
     defer trace.finish(init);
     try installTermHandler();
     const address = try std.Io.net.UnixAddress.init(socket_path);
@@ -503,8 +503,12 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                     const size = try readFrameInt(&stream, init.io, u32);
                     if (size == 0 or size > production_engine.max_input_bytes) return error.InvalidCanonicalFrame;
                     try readExact(&stream, init.io, frame[0..size]);
+                    const writer_start = trace.stamp(init.io);
                     _ = try production_engine.ingest(active_engine.owner, frame[0..size]);
+                    trace.record(init.io, "engine_canonical_commit", writer_start, size);
+                    const host_start = trace.stamp(init.io);
                     try live_engine.?.pumpHost();
+                    trace.record(init.io, "engine_host_pump", host_start, 0);
                     break :blk .{ .cursor = (try active_engine.owner.source()).authoritativeBarrier() };
                 } else try production_engine.nextCommittedRecord(active_engine.owner, try readFrameInt(&stream, init.io, u64), &frame);
                 var output_buffer: [256]u8 = undefined;
