@@ -39,6 +39,14 @@ TradingShard 的旧兼容字段仍要求顶部数量和成对的第二卖档价�
 
 捕获的规范事件通过 CanonicalEventCodec 写入稳定日志，Projection 全部深度、数量、截断和可见时间进入 CanonicalStateDigest 与快照。公共测试验证 raw replay、规范编码重放、完整日志恢复与快照加稳定尾恢复的可见输入一致。
 
+## 已提交盘口观察
+
+正式 StrategyHost 在完整 Writer 事务的末尾 ShardSequence 收到当时的盘口观察。当前提交点直接读取 Writer；历史提交点用相同的 TradingShard 语义重放验证事实。Venue 原始输入继续留在决策日志，日志和快照编码沿用现有格式。
+
+使用缓存深度的策略应同时声明 `depth_snapshot`（类型 7）和 `book_health`（类型 10），均为 schema 1。类型 7 隐含健康且有可用深度。类型 10 的负载为 26 字节，依次为小端 Instrument u128、当前规则版本 u64（0 表示未激活）、健康 u8（0 等待快照、1 健康、2 gap）、可用深度 u8（0 或 1）。`depth_available=false` 时应清除该品种的缓存深度。收到不同规则版本时同样丢弃旧缓存。
+
+旧的类型 7 清单可继续读取有效深度。遇到已可用深度失效时，该会话会进入既有撤权或恢复失败流程。要跨过失效并消费后续观察，须通过现有发布合同增加类型 10 订阅并部署新版 Python Host。Python 包使用 `strategy_host.decode_book_health` 解码。恢复阶段继续由原有激活屏障抑制交易输出。
+
 ## 兼容与资格
 
 Canonical schema **13 → 14**，CanonicalEventCodec **11 → 12**；journal schema **39 → 40**、state schema **43 → 44**、registry **37 → 38**。不重解释旧字节，不提供自动持久格式迁移；旧日志/快照必须由其匹配版本读取，新版本精确匹配失败关闭。部署前的历史迁移不属于本票，运行资格不因此改变。

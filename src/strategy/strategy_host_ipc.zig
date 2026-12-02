@@ -359,6 +359,27 @@ fn validateBatch(
     );
 }
 
+pub const EventType = enum(u16) {
+    mark_price = 1,
+    l2_snapshot = 2,
+    l2_delta = 3,
+    timer = 4,
+    account = 5,
+    fill = 6,
+    depth_snapshot = 7,
+    market_trade = 8,
+    cycle_projection = 9,
+    book_health = 10,
+};
+
+pub const book_health_len = 26;
+
+pub fn validBookHealth(payload: []const u8) bool {
+    return payload.len == book_health_len and get(u128, payload, 0) != 0 and
+        std.enums.fromInt(@import("../model/canonical_event.zig").MarketDataHealth, payload[24]) != null and payload[25] <= 1 and
+        (payload[25] == 0 or payload[24] == @intFromEnum(@import("../model/canonical_event.zig").MarketDataHealth.healthy));
+}
+
 pub fn validateBatchAt(
     bytes: []const u8,
     session: Session,
@@ -397,21 +418,22 @@ pub fn validateBatchAt(
         const record_len = get(u32, bytes, offset);
         const payload_len = get(u32, bytes, offset + 4);
         const funds_len = get(u32, bytes, offset + 56);
+        const event_type = std.enums.fromInt(EventType, get(u16, bytes, offset + 8)) orelse return .{ .status = .protocol_error };
         if (record_len < event_header_len or record_len % 8 != 0 or
             record_len > bytes.len - offset or
             payload_len > record_len - event_header_len or
-            get(u16, bytes, offset + 8) < 1 or get(u16, bytes, offset + 8) > 9 or
             get(u16, bytes, offset + 10) != 1 or
             get(u32, bytes, offset + 12) & ~@as(u32, 0x1f) != 0 or
             funds_len > record_len - event_header_len - payload_len or
             get(u32, bytes, offset + 60) != @as(u32, @intFromBool(funds_len != 0)) or
             !allZero(bytes[offset + event_header_len + payload_len + funds_len .. offset + record_len]))
             return .{ .status = .protocol_error };
-        if (get(u16, bytes, offset + 8) == 8) {
-            _ = @import("../market/market_trade.zig").decode(bytes[offset + event_header_len ..][0..payload_len]) catch return .{ .status = .protocol_error };
-        }
-        if (get(u16, bytes, offset + 8) == 7) {
-            _ = depth_snapshot.decode(bytes[offset + event_header_len ..][0..payload_len]) catch return .{ .status = .protocol_error };
+        const payload = bytes[offset + event_header_len ..][0..payload_len];
+        switch (event_type) {
+            .market_trade => _ = @import("../market/market_trade.zig").decode(payload) catch return .{ .status = .protocol_error },
+            .depth_snapshot => _ = depth_snapshot.decode(payload) catch return .{ .status = .protocol_error },
+            .book_health => if (!validBookHealth(payload)) return .{ .status = .protocol_error },
+            else => {},
         }
         const sequence = get(u64, bytes, offset + 16);
         if (sequence < first or sequence > last or

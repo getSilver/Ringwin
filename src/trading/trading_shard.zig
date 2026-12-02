@@ -8443,56 +8443,62 @@ fn replayReaderInto(reader: *journal.Reader, shard: *TradingShard) !journal.Scan
 
 fn replayReaderWithScratchInto(reader: *journal.Reader, shard: *TradingShard, candidate: *TradingShard) !journal.ScanStatus {
     while (true) {
-        const next = try reader.next();
-        const first_record = switch (next) {
+        const record = switch (try reader.next()) {
             .end => |status| return status,
             .record => |record| record,
         };
-        if (first_record.flags & 0xff != journal.input_flag) return error.OrphanDerivedFact;
-        @memcpy(std.mem.asBytes(candidate), std.mem.asBytes(shard));
-        const input = try decodeStableInput(first_record);
-        const before = candidate.authoritativeBarrier();
-        var replay_error: ?anyerror = null;
-        // The restart admission fence guards new work, not already committed
-        // historical inputs. Preserve the fence on the replay result.
-        const admission_pending = candidate.recovery_admission_pending;
-        candidate.recovery_admission_pending = false;
-        // Replay already owns an unpublished copy. Reuse it instead of nesting
-        // the public apply transaction and another full TradingShard copy.
-        var publish_on_error = false;
-        _ = candidate.applyOwnedCandidate(shard, input, &publish_on_error) catch |err| {
-            if (!publish_on_error) copyTradingState(candidate, shard);
-            replay_error = err;
-        };
-        candidate.recovery_admission_pending = admission_pending;
-        const generated = try candidate.trace.factsAfter(before);
-        const rejected_canonical_report = if (replay_error) |err|
-            (err == error.InvalidExecutionReport or err == error.StaleOrderRevision or
-                err == error.TombstoneFactConflict or err == error.ArchivedFactOutsideRetention or err == error.TerminalFactConflict) and
-                input == .venue and input.venue.event == .execution_report and candidate.oms.recovery_only and
-                generated.len > 0 and generated[generated.len - 1].kind == .canonical_order_reconciliation
-        else
-            false;
-        const deferred_admission = if (replay_error) |err| err == error.HistorySafetyCapacity and generated.len != 0 and generated[generated.len - 1].kind == .canonical_history_deferred else false;
-        if (replay_error != null and !deferred_admission and candidate.canonical_account.failure == null and
-            candidate.canonical_market.latestFailure() == null and candidate.economic_fault_count == shard.economic_fault_count and
-            candidate.asset_configuration_failure_count == shard.asset_configuration_failure_count and !rejected_canonical_report)
-            return replay_error.?;
-        if (generated.len == 0) return error.InputProducedNoFact;
-
-        for (generated, 0..) |expected, index| {
-            const record = if (index == 0) first_record else switch (try reader.next()) {
-                .record => |record| record,
-                .end => |status| {
-                    if (status == .truncated_tail)
-                        return status;
-                    return error.IncompleteFactGroup;
-                },
-            };
-            try validateReplayRecord(record, expected, input, index == 0);
-        }
-        @memcpy(std.mem.asBytes(shard), std.mem.asBytes(candidate));
+        if (record.flags & 0xff != journal.input_flag) return error.OrphanDerivedFact;
+        if (try replayFactGroup(reader, shard, candidate, record, try decodeStableInput(record))) |status|
+            return status;
     }
+}
+
+/// Verify one fact group and publish its recovered state. The reader is
+/// positioned immediately after the verified input record.
+pub fn replayFactGroup(reader: *journal.Reader, shard: *TradingShard, candidate: *TradingShard, first_record: journal.Record, input: CanonicalEvent) !?journal.ScanStatus {
+    @memcpy(std.mem.asBytes(candidate), std.mem.asBytes(shard));
+    const before = candidate.authoritativeBarrier();
+    var replay_error: ?anyerror = null;
+    // The restart admission fence guards new work, not already committed
+    // historical inputs. Preserve the fence on the replay result.
+    const admission_pending = candidate.recovery_admission_pending;
+    candidate.recovery_admission_pending = false;
+    // Replay already owns an unpublished copy. Reuse it instead of nesting
+    // the public apply transaction and another full TradingShard copy.
+    var publish_on_error = false;
+    _ = candidate.applyOwnedCandidate(shard, input, &publish_on_error) catch |err| {
+        if (!publish_on_error) copyTradingState(candidate, shard);
+        replay_error = err;
+    };
+    candidate.recovery_admission_pending = admission_pending;
+    const generated = try candidate.trace.factsAfter(before);
+    const rejected_canonical_report = if (replay_error) |err|
+        (err == error.InvalidExecutionReport or err == error.StaleOrderRevision or
+            err == error.TombstoneFactConflict or err == error.ArchivedFactOutsideRetention or err == error.TerminalFactConflict) and
+            input == .venue and input.venue.event == .execution_report and candidate.oms.recovery_only and
+            generated.len > 0 and generated[generated.len - 1].kind == .canonical_order_reconciliation
+    else
+        false;
+    const deferred_admission = if (replay_error) |err| err == error.HistorySafetyCapacity and generated.len != 0 and generated[generated.len - 1].kind == .canonical_history_deferred else false;
+    if (replay_error != null and !deferred_admission and candidate.canonical_account.failure == null and
+        candidate.canonical_market.latestFailure() == null and candidate.economic_fault_count == shard.economic_fault_count and
+        candidate.asset_configuration_failure_count == shard.asset_configuration_failure_count and !rejected_canonical_report)
+        return replay_error.?;
+    if (generated.len == 0) return error.InputProducedNoFact;
+
+    for (generated, 0..) |expected, index| {
+        const record = if (index == 0) first_record else switch (try reader.next()) {
+            .record => |record| record,
+            .end => |status| {
+                if (status == .truncated_tail)
+                    return status;
+                return error.IncompleteFactGroup;
+            },
+        };
+        try validateReplayRecord(record, expected, input, index == 0);
+    }
+    @memcpy(std.mem.asBytes(shard), std.mem.asBytes(candidate));
+    return null;
 }
 
 fn expectReplayError(bytes: []const u8, expected: anyerror) !void {

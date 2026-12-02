@@ -388,9 +388,11 @@ checkpoint cursor. Provision the request, runtime and package files through
 the trusted deployment operator. Release publication and checkpoint selection
 remain deployment responsibilities. The checkpoint hash pins the
 provisioned file. Venue recovery sources are required for a configured Host.
-The supported Host subscriptions are schema-v1 depth snapshots and market
-trades. The engine reconstructs depth from committed records and sends empty
-coverage for sequences with no subscribed event.
+The supported schema-v1 Host subscriptions are depth snapshots, book health,
+market trades, and cycle projections. Packages that cache depth should also
+subscribe to book health to discard invalidated depth. The engine delivers
+observations at committed transaction cutoffs and sends empty coverage where
+there is no subscribed event. See the [depth snapshot contract](depth-snapshot-contract.md).
 
 Once every configured Venue source has recovered, the engine restores the
 Host through the current Writer barrier over bounded anonymous pipes. It

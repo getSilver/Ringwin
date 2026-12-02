@@ -5,7 +5,6 @@ const bridge = @import("../strategy/strategy_host_gateway.zig");
 const checkpoints = @import("../strategy/strategy_host_recovery.zig");
 const journal = @import("../persistence/journal.zig");
 const trading = @import("../trading/trading_shard.zig");
-const market = @import("../market/market_projection.zig");
 const Owner = @import("demo/demo_authority.zig").Owner;
 const cycles = @import("production_cycle_projection.zig");
 const funds = @import("production_route_funds.zig");
@@ -51,7 +50,7 @@ const Request = struct {
 pub const Host = struct {
     process: lifecycle.ManagedHost,
     gateway: bridge.Gateway,
-    projection: market.Projection = .{},
+    replay: *Replay,
     cursor: u64,
     delivered_events: u64 = 0,
     activation_ack: ?u64 = null,
@@ -62,6 +61,11 @@ pub const Host = struct {
     maker_intents_declared: bool = false,
     queries: [trading.oms.max_orders]PendingQuery = undefined,
     query_count: usize = 0,
+
+    const Replay = struct {
+        shard: trading.TradingShard = .{},
+        candidate: trading.TradingShard = undefined,
+    };
 
     const PendingQuery = struct {
         request: bridge.OrderQuery,
@@ -111,7 +115,7 @@ pub const Host = struct {
             return error.InvalidStrategyHostBinding;
         var subscription: bridge.Subscription = .{ .strategy_identity = metadata.strategy_instance, .event_mask = 0 };
         for (request.manifest.subscriptions) |entry| {
-            if (entry.schema_version != 1 or (entry.event_type != .depth_snapshot and entry.event_type != .market_trade and entry.event_type != .cycle_projection))
+            if (entry.schema_version != 1 or (entry.event_type != .depth_snapshot and entry.event_type != .market_trade and entry.event_type != .cycle_projection and entry.event_type != .book_health))
                 return error.UnsupportedFormalHostSubscription;
             subscription.event_mask |= bridge.Subscription.of(metadata.strategy_instance, &.{entry.event_type}).event_mask;
         }
@@ -153,7 +157,11 @@ pub const Host = struct {
         if (fee_scopes) |bytes| args[4..7].* = .{ "--opening-fees", config.manual_fees.?, bytes };
         const host = try init.gpa.create(Host);
         errdefer init.gpa.destroy(host);
+        const replay = try init.gpa.create(Replay);
+        errdefer init.gpa.destroy(replay);
+        replay.* = .{};
         host.* = .{
+            .replay = replay,
             .process = try lifecycle.ManagedHost.start(init, config.python, config.script, plan, "candidate", args[0..if (fee_scopes == null) @as(usize, 4) else 7]),
             .gateway = gateway,
             .cursor = metadata.strategy_cursor,
@@ -171,7 +179,7 @@ pub const Host = struct {
         try host.process.beginRecovery(init.io, recovery_barrier, checkpoint, storage);
         host.process.last_input_cursor = metadata.strategy_cursor;
         _ = try host.process.receiveBatchAck(init.io, now(init.io), 0);
-        // Reconstruct historical public depth before emitting events after the checkpoint.
+        // Recover the Writer view at each historical transaction cutoff.
         try host.deliver(owner, 0, recovery_barrier, true);
         if (try host.process.receive(init.io, now(init.io)) != .accepted) return error.StrategyHostRecovery;
         const recovered = host.process.supervisor.last_recovered orelse return error.StrategyHostRecovery;
@@ -249,6 +257,7 @@ pub const Host = struct {
 
     pub fn close(self: *Host, init: std.process.Init) void {
         self.process.deinit(init.io);
+        init.gpa.destroy(self.replay);
         init.gpa.destroy(self);
     }
 
@@ -402,93 +411,108 @@ const Delivery = struct {
     fn segment(context: *anyopaque, bytes: []const u8) !void {
         const self: *Delivery = @ptrCast(@alignCast(context));
         var reader = try journal.Reader.init(bytes);
-        while (true) switch (try reader.next()) {
-            .end => return,
-            .record => |record| {
-                if (record.sequence <= self.seen) continue;
-                if (record.sequence > self.through) return;
-                if (record.sequence != self.seen + 1) return error.StrategyHostSequenceGap;
-                self.seen = record.sequence;
-                var payload: [event_capacity]u8 = undefined;
-                var event = try self.project(record, &payload);
-                if (record.sequence <= self.host.cursor) continue;
-                // The read view belongs only to the current committed cutoff.
-                // Historical replay must never receive the latest order state.
-                const activation_cutoff = self.suppress and
-                    record.sequence == self.host.gateway.config.authorization.activation_barrier;
-                if (event == null and (!self.suppress or activation_cutoff) and record.sequence == self.through and self.subscribed(.cycle_projection)) {
+        const replay = self.host.replay;
+        const committed = try self.owner.source();
+        while (true) {
+            const record = switch (try reader.next()) {
+                .end => return,
+                .record => |record| record,
+            };
+            if (record.sequence <= self.seen) continue;
+            if (record.sequence > self.through) return;
+            if (record.sequence != self.seen + 1) return error.StrategyHostSequenceGap;
+            const previous = self.seen;
+            if (record.flags & 0xff != journal.input_flag) return error.OrphanDerivedFact;
+            const input = try trading.decodeStableInput(record);
+            const instrument = bookInstrument(input);
+            const previous_book = if (instrument) |identity| replay.shard.canonical_market.get(identity) else null;
+            const had_depth = if (previous_book) |book| book.depthAvailable() else false;
+            // A single fact at the current cutoff is already available directly
+            // from the Writer. Earlier cutoffs use its semantic replay path.
+            if (record.sequence == committed.authoritativeBarrier()) {
+                @memcpy(std.mem.asBytes(&replay.shard), std.mem.asBytes(committed));
+            } else if (try trading.replayFactGroup(&reader, &replay.shard, &replay.candidate, record, input) != null) {
+                return error.StrategyHostSequenceGap;
+            }
+            const sequence = replay.shard.authoritativeBarrier();
+            if (sequence > self.through) return error.StrategyHostSequenceGap;
+            self.seen = sequence;
+            if (sequence <= self.host.cursor) continue;
+            var payload: [event_capacity]u8 = undefined;
+            var event = try self.project(record, input, instrument, had_depth, sequence, &payload);
+            // The read view belongs only to the current committed cutoff.
+            // Historical replay must never receive the latest order state.
+            const activation_cutoff = self.suppress and
+                sequence == self.host.gateway.config.authorization.activation_barrier;
+            if (event == null and (!self.suppress or activation_cutoff) and sequence == self.through and self.subscribed(.cycle_projection)) {
+                const shard = try self.owner.source();
+                if (sequence == shard.authoritativeBarrier()) {
+                    if (try cycles.encode(shard, self.host.gateway.config.authorization.strategy_identity, activation_cutoff, payload[0 .. payload.len - 192])) |projection_bytes| {
+                        event = .{
+                            .event_type = .cycle_projection,
+                            .shard_sequence = sequence,
+                            .time_presence = 0x10,
+                            .source_time_ns = 0,
+                            .receive_time_ns = 0,
+                            .monotonic_time_ns = 0,
+                            .wall_time_utc_ns = @intCast(std.Io.Clock.real.now(self.io).nanoseconds),
+                            .payload = projection_bytes,
+                        };
+                    }
+                }
+            }
+            var funds_storage: [funds.capacity]u8 = undefined;
+            if (!self.suppress and self.host.opening_fees_configured) {
+                if (event) |*item| {
                     const shard = try self.owner.source();
-                    if (record.sequence == shard.authoritativeBarrier()) {
-                        if (try cycles.encode(shard, self.host.gateway.config.authorization.strategy_identity, activation_cutoff, payload[0 .. payload.len - 192])) |projection_bytes| {
-                            event = .{
-                                .event_type = .cycle_projection,
-                                .shard_sequence = record.sequence,
-                                .time_presence = 0x10,
-                                .source_time_ns = 0,
-                                .receive_time_ns = 0,
-                                .monotonic_time_ns = 0,
-                                .wall_time_utc_ns = @intCast(std.Io.Clock.real.now(self.io).nanoseconds),
-                                .payload = projection_bytes,
-                            };
-                        }
+                    const strategy = self.host.gateway.config.authorization.strategy_identity;
+                    if (shard.pairTradingScopeBound(strategy) or shard.pair_authorizations.hasHistory(strategy)) {
+                        item.route_funds = try funds.encode(shard, strategy, sequence, self.host.opening_receipts, &funds_storage);
                     }
                 }
-                var funds_storage: [funds.capacity]u8 = undefined;
-                if (!self.suppress and self.host.opening_fees_configured) {
-                    if (event) |*item| {
-                        const shard = try self.owner.source();
-                        const strategy = self.host.gateway.config.authorization.strategy_identity;
-                        if (shard.pairTradingScopeBound(strategy) or shard.pair_authorizations.hasHistory(strategy)) {
-                            item.route_funds = try funds.encode(shard, strategy, record.sequence, self.host.opening_receipts, &funds_storage);
-                        }
-                    }
-                }
-                const events: []const bridge.EventEnvelope = if (event) |item| &.{item} else &.{};
-                try self.send(record.sequence, events);
-                if (self.output_count != 0) return error.HostOutputPending;
+            }
+            const events: []const bridge.EventEnvelope = if (event) |item| &.{item} else &.{};
+            try self.send(@max(previous, self.host.cursor) + 1, sequence, events);
+            if (self.output_count != 0) return error.HostOutputPending;
+        }
+    }
+
+    fn bookInstrument(input: trading.CanonicalEvent) ?u128 {
+        return switch (input) {
+            .core => |core| switch (core.payload) {
+                .instrument_rules_activated => |rules| rules.instrument_identity,
+                else => null,
+            },
+            .venue => |venue| switch (venue.event) {
+                .l2_book_snapshot => |book| book.instrument,
+                .l2_book_delta => |delta| delta.instrument,
+                .market_data_health_changed => |health| health.instrument,
+                else => null,
             },
         };
     }
 
-    fn project(self: *Delivery, record: journal.Record, payload: []u8) !?bridge.EventEnvelope {
-        if (record.flags & journal.input_flag == 0 or record.flags >> 8 != 0) return null;
-        const input = try trading.decodeStableInput(record);
-        if (input == .core and self.subscribed(.depth_snapshot)) {
-            if (input.core.payload == .instrument_rules_activated) {
-                const rules = input.core.payload.instrument_rules_activated;
-                try self.host.projection.apply(.{ .instrument_definition_observed = .{
-                    .instrument = rules.instrument_identity,
-                    .rules_version = rules.version,
-                } });
-                try self.host.projection.activateRules(rules.instrument_identity, rules.version);
-            }
-        }
-        if (input != .venue) return null;
-        const venue = input.venue;
-        switch (venue.event) {
-            .market_trade => return if (record.sequence > self.host.cursor and self.subscribed(.market_trade))
-                try bridge.marketTradeInput(venue, record.sequence, payload)
-            else
-                null,
-            .instrument_definition_observed, .market_data_health_changed, .l2_book_snapshot, .l2_book_delta => {
-                if (!self.subscribed(.depth_snapshot)) return null;
-                self.host.projection.apply(venue.event) catch |err| switch (err) {
-                    error.MissingBookSnapshot, error.MarketGap, error.ConflictingBookDelta, error.BookSequenceGap => return null,
-                    else => return err,
-                };
-            },
-            else => return null,
-        }
-        if (record.sequence <= self.host.cursor) return null;
-        const instrument = switch (venue.event) {
-            .l2_book_snapshot => |book| book.instrument,
-            .l2_book_delta => |delta| delta.instrument,
-            else => return null,
-        };
-        const projection = self.host.projection.get(instrument) orelse return error.MissingInstrumentDefinition;
-        const book = projection.last_book orelse return error.MissingBookSnapshot;
-        if (projection.health != .healthy or book.depth == null) return null;
-        return try bridge.depthSnapshotInput(&self.host.projection, instrument, record.sequence, payload, std.math.cast(i64, record.monotonic_time) orelse return error.InvalidMarketTime, std.math.cast(i64, record.wall_time) orelse return error.InvalidMarketTime);
+    fn project(self: *Delivery, record: journal.Record, input: trading.CanonicalEvent, instrument: ?u128, had_depth: bool, sequence: u64, payload: []u8) !?bridge.EventEnvelope {
+        if (input == .venue and input.venue.event == .market_trade and self.subscribed(.market_trade))
+            return try bridge.marketTradeInput(input.venue, sequence, payload);
+
+        const projection = &self.host.replay.shard.canonical_market;
+        const identity = instrument orelse return null;
+        const book = projection.get(identity) orelse return null;
+        const depth_subscribed = self.subscribed(.depth_snapshot);
+        const health_subscribed = self.subscribed(.book_health);
+        if (!depth_subscribed and !health_subscribed) return null;
+
+        const book_updated = input == .venue and (input.venue.event == .l2_book_snapshot or input.venue.event == .l2_book_delta);
+        const monotonic = std.math.cast(i64, record.monotonic_time) orelse return error.InvalidMarketTime;
+        const wall = std.math.cast(i64, record.wall_time) orelse return error.InvalidMarketTime;
+        if (book_updated and book.depthAvailable() and depth_subscribed)
+            return try bridge.depthSnapshotInput(projection, identity, sequence, payload, monotonic, wall);
+        if (health_subscribed)
+            return bridge.bookHealthInput(book, sequence, payload, monotonic, wall);
+        if (had_depth and !book.depthAvailable())
+            return error.StrategyHostBookHealthSubscriptionRequired;
+        return null;
     }
 
     fn subscribed(self: *const Delivery, event_type: bridge.EventType) bool {
@@ -496,10 +520,10 @@ const Delivery = struct {
         return self.host.gateway.subscription_mask & mask != 0;
     }
 
-    fn send(self: *Delivery, sequence: u64, events: []const bridge.EventEnvelope) !void {
+    fn send(self: *Delivery, first: u64, sequence: u64, events: []const bridge.EventEnvelope) !void {
         var bytes: [input_capacity]u8 = undefined;
         const timestamp = now(self.io);
-        const batch = try self.host.gateway.encodeBatch(&bytes, self.host.process.next_input_batch, sequence, sequence, timestamp, events);
+        const batch = try self.host.gateway.encodeBatch(&bytes, self.host.process.next_input_batch, first, sequence, timestamp, events);
         try self.host.process.sendInput(self.io, batch, timestamp);
         try self.host.gateway.recordPublished(self.host.process.next_input_batch - 1, sequence, timestamp);
         const cycle_event = events.len == 1 and events[0].event_type == .cycle_projection;

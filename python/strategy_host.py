@@ -239,6 +239,19 @@ def validate_batch_schema(batch):
         offset += record_len
 
 
+def decode_book_health(payload):
+    """Decode the Writer's book health, including cutoffs with no usable depth."""
+    if (len(payload) != 26 or not any(payload[:16]) or payload[24] > 2 or
+            payload[25] > 1 or (payload[25] and payload[24] != 1)):
+        raise RecoveryNeeded(2)
+    return {
+        "instrument": int.from_bytes(payload[:16], "little"),
+        "rules_version": int.from_bytes(payload[16:24], "little"),
+        "health": ("awaiting_snapshot", "healthy", "gap")[payload[24]],
+        "depth_available": bool(payload[25]),
+    }
+
+
 def decode_depth_snapshot(payload):
     """Canonical depth v1: eight levels per side, integer ticks/lots only."""
     if len(payload) != 704 or any(payload[45:48]) or any(payload[56:64]) or payload[44] > 1 or any(x > 1 for x in payload[42:44]):
@@ -682,7 +695,7 @@ def decode_component_batch(batch, session, number, cursor):
         length, size, kind, version, flags, sequence = struct.unpack_from("<IIHHIQ", batch, offset)
         funds_size, funds_version = struct.unpack_from("<II", batch, offset+56)
         if (length < 64 or length % 8 or length > len(batch)-offset or size + funds_size > length-64 or
-                kind not in range(1, 10) or version != 1 or flags & ~0x1f or
+                kind not in range(1, 11) or version != 1 or flags & ~0x1f or
                 funds_version != bool(funds_size) or not previous < sequence <= last or
                 any(batch[offset+64+size+funds_size:offset+length])):
             raise ValueError("invalid component record")
@@ -691,6 +704,8 @@ def decode_component_batch(batch, session, number, cursor):
             decode_market_trade(payload)
         if kind == 7:
             decode_depth_snapshot(payload)
+        if kind == 10:
+            decode_book_health(payload)
         if len(records) >= count:
             raise ValueError("component record count")
         times = struct.unpack_from("<qqqq", batch, offset+24)

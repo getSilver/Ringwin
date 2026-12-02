@@ -46,17 +46,7 @@ const stale_intent_ns: i64 = 100_000_000;
 const batch_magic = "QSHB".*;
 const output_magic = "QSHO".*;
 
-pub const EventType = enum(u16) {
-    mark_price = 1,
-    l2_snapshot = 2,
-    l2_delta = 3,
-    timer = 4,
-    account = 5,
-    fill = 6,
-    depth_snapshot = 7,
-    market_trade = 8,
-    cycle_projection = 9,
-};
+pub const EventType = ipc.EventType;
 
 pub const OrderQuery = struct {
     strategy: u128,
@@ -426,6 +416,8 @@ pub const Gateway = struct {
             if (self.subscription_mask & eventBit(event.event_type) == 0) continue;
             if (event.event_type == .market_trade) _ = try @import("../market/market_trade.zig").decode(event.payload);
             if (event.event_type == .depth_snapshot) _ = try depth_snapshot.decode(event.payload);
+            if (event.event_type == .book_health and !ipc.validBookHealth(event.payload))
+                return error.InvalidBookHealth;
             const record_len = std.mem.alignForward(usize, event_header_len + event.payload.len + event.route_funds.len, 8);
             if (destination.len -| offset < record_len) return error.BatchTooLarge;
             const record = destination[offset..][0..record_len];
@@ -941,6 +933,16 @@ pub fn depthSnapshotInput(projection: *const market_projection.Projection, instr
     const payload = try depth_snapshot.encode(destination, book);
     const visible = std.math.cast(i64, book.depth.?.visible_at_ns) orelse return error.InvalidDepthTime;
     return .{ .event_type = .depth_snapshot, .shard_sequence = shard_sequence, .time_presence = 0x1e, .source_time_ns = 0, .receive_time_ns = visible, .monotonic_time_ns = monotonic_ns, .wall_time_utc_ns = wall_ns, .payload = payload };
+}
+
+/// Carries the Writer health and active rules even when no depth is usable.
+pub fn bookHealthInput(book: market_projection.InstrumentProjection, sequence: u64, destination: []u8, monotonic_ns: i64, wall_ns: i64) EventEnvelope {
+    const payload = destination[0..ipc.book_health_len];
+    put(u128, payload, 0, book.instrument);
+    put(u64, payload, 16, book.active_rules_version orelse 0);
+    payload[24] = @intFromEnum(book.health);
+    payload[25] = @intFromBool(book.depthAvailable());
+    return .{ .event_type = .book_health, .shard_sequence = sequence, .time_presence = 0x1c, .source_time_ns = 0, .receive_time_ns = 0, .monotonic_time_ns = monotonic_ns, .wall_time_utc_ns = wall_ns, .payload = payload };
 }
 
 /// Caller supplies a successfully applied canonical trade and its authoritative cursor.

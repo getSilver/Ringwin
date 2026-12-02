@@ -19,6 +19,10 @@ pub const InstrumentProjection = struct {
     mark: ?canonical.InstrumentPrice = null,
     index: ?canonical.InstrumentPrice = null,
 
+    pub fn depthAvailable(self: InstrumentProjection) bool {
+        return self.health == .healthy and self.last_book != null and self.last_book.?.depth != null;
+    }
+
     fn applySnapshot(self: *InstrumentProjection, snapshot: canonical.L2BookSnapshot) !void {
         snapshot.validateSequence() catch |err| return self.gap(.scope_mismatch, err);
         if (snapshot.depth != null) depth_snapshot.validate(snapshot) catch |err| return self.gap(.invalid_depth, err);

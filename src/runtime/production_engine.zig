@@ -186,7 +186,7 @@ pub const RecoverySweep = struct {
             return error.InvalidVenueRecoveryFrame;
         if (self.committed.get(envelope.identity.sequence)) |hash| {
             if (!std.mem.eql(u8, &hash, &frameDigest(frame))) return error.ConflictingCanonicalIdentity;
-        } else _ = try owner.apply(.{ .venue = event });
+        } else try commitCanonical(owner, event);
         self.last_raw = raw.sequence;
         self.last_event = envelope.identity.sequence;
     }
@@ -198,12 +198,23 @@ fn frameDigest(frame: []const u8) [32]u8 {
     return digest;
 }
 
+fn commitCanonical(owner: *Owner, event: @import("../model/canonical_event.zig").EventRecord) !void {
+    const before = (try owner.source()).authoritativeBarrier();
+    _ = owner.apply(.{ .venue = event }) catch |err| {
+        const shard = owner.source() catch return err;
+        for (shard.trace.factsAfter(before) catch return err) |fact| {
+            if (fact.kind == .canonical_market_invalidated) return;
+        }
+        return err;
+    };
+}
+
 /// The upstream role retains the input in its durable capture until this
 /// operation returns a committed decision barrier.
 pub fn ingest(owner: *Owner, frame: []const u8) !u64 {
     if (frame.len == 0 or frame.len > max_input_bytes) return error.InvalidCanonicalFrame;
     const event = try codec.decode(frame);
-    _ = try owner.apply(.{ .venue = event });
+    try commitCanonical(owner, event);
     return (try owner.source()).authoritativeBarrier();
 }
 
