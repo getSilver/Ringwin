@@ -209,7 +209,7 @@ const Cycle = struct {
         const command = self.owner.shard.oms.emitted()[0];
         self.simulator.lose_next_response = lose_response;
         if (lose_response) {
-            if (self.owner.send(self.gateway, &self.guard, command.command_id, when)) |_| return error.UnknownSendUnexpectedlyAccepted else |err| if (err != error.NotSent) return err;
+            if (demo.sendCommitted(self.owner, self.gateway, &self.guard, command.command_id, when)) |_| return error.UnknownSendUnexpectedlyAccepted else |err| if (err != error.NotSent) return err;
             var unknown = fixture.canonicalAt(identity, 1, .{ .order_dispatch_result = .{ .command = command.command_id, .state = .unknown } });
             unknown.venue.envelope.identity.stream = 66;
             unknown.venue.envelope.source_stream = 66;
@@ -217,7 +217,7 @@ const Cycle = struct {
             _ = try self.owner.apply(unknown);
             try require(self.gateway.uncertain_dispatch_count == 1);
         } else {
-            try require(try self.owner.send(self.gateway, &self.guard, command.command_id, when) == .accepted);
+            try require(try demo.sendCommitted(self.owner, self.gateway, &self.guard, command.command_id, when) == .accepted);
             try self.owner.applyAdapterBatch((try self.simulator.adapter().tryDrain()).?);
         }
         return command;

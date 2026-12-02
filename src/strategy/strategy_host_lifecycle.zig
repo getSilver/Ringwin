@@ -428,7 +428,7 @@ pub fn revokeHostAuthority(
 pub fn revokeHostOwnerAuthority(
     supervisor: *const HostSupervisor,
     gateway: *gateway_module.Gateway,
-    owner: *@import("../runtime/demo/demo_authority.zig").Owner,
+    owner: *@import("../runtime/decision_writer.zig").Owner,
     fact_identity: u64,
     now_monotonic_ns: u64,
 ) !bool {
@@ -438,7 +438,7 @@ pub fn revokeHostOwnerAuthority(
 pub fn revokeHostOwnerForDrain(
     supervisor: *const HostSupervisor,
     gateway: *gateway_module.Gateway,
-    owner: *@import("../runtime/demo/demo_authority.zig").Owner,
+    owner: *@import("../runtime/decision_writer.zig").Owner,
     fact_identity: u64,
     now_monotonic_ns: u64,
 ) !bool {
@@ -448,7 +448,7 @@ pub fn revokeHostOwnerForDrain(
 fn revokeHostOwner(
     supervisor: *const HostSupervisor,
     gateway: *gateway_module.Gateway,
-    owner: *@import("../runtime/demo/demo_authority.zig").Owner,
+    owner: *@import("../runtime/decision_writer.zig").Owner,
     fact_identity: u64,
     now_monotonic_ns: u64,
     reason: @import("../trading/trading_shard_event.zig").HostRevocationReason,
@@ -462,7 +462,7 @@ fn revokeHostOwner(
 }
 
 /// Bounded Host ingress failure reaches the same durable revocation boundary.
-pub fn observeHostInputStatus(supervisor: *HostSupervisor, status: ipc.QshStatusV1, gateway: *gateway_module.Gateway, owner: *@import("../runtime/demo/demo_authority.zig").Owner, fact_identity: u64, now_monotonic_ns: u64) !bool {
+pub fn observeHostInputStatus(supervisor: *HostSupervisor, status: ipc.QshStatusV1, gateway: *gateway_module.Gateway, owner: *@import("../runtime/decision_writer.zig").Owner, fact_identity: u64, now_monotonic_ns: u64) !bool {
     if (status != .full) return false;
     supervisor.state = .failed;
     return revokeHostOwnerAuthority(supervisor, gateway, owner, fact_identity, now_monotonic_ns);

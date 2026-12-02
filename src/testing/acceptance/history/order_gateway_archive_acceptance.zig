@@ -169,7 +169,7 @@ test "Owner archives a truly accepted Gateway command and verifies cold retries 
     const old_shard = try std.testing.allocator.create(trading.TradingShard);
     defer std.testing.allocator.destroy(old_shard);
     @memcpy(std.mem.asBytes(old_shard), std.mem.asBytes(&owner.shard));
-    try std.testing.expectEqual(venue.SendResult.accepted, try owner.send(gateway, &guard, command.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(owner, gateway, &guard, command.command_id, 2 * std.time.ns_per_s));
     try owner.applyAdapterBatch((try adapter.tryDrain()).?);
     try std.testing.expectEqual(@as(i64, 20), try owner.shard.economic_projection.appliedCanonicalFillQuantity(command.order_id));
     try recordTerminalArchiveCoverage(owner, command);
@@ -370,7 +370,7 @@ pub const ArchiveHarness = struct {
         group.members[0] = .{ .intent_sequence = 101, .operation = .place, .instrument = 3, .quantity = 20, .limit_price = fixture.omsPrice(3, 50_000_000) };
         _ = try self.owner.apply(fixture.atGroup(20, .{ .identity = 101, .payload = .{ .oms_intent_group = group } }));
         self.command = self.owner.shard.oms.emitted()[0];
-        try std.testing.expectEqual(venue.SendResult.accepted, try self.owner.send(self.gateway, &self.guard, self.command.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(self.owner, self.gateway, &self.guard, self.command.command_id, 2 * std.time.ns_per_s));
         try self.owner.applyAdapterBatch((try adapter.tryDrain()).?);
         try recordTerminalArchiveCoverage(self.owner, self.command);
         return self;
@@ -455,7 +455,7 @@ test "Owner Gateway archive failure boundaries preserve committed evidence on re
             try std.testing.expectEqual(persisted.committed_barrier, barrier);
             try std.testing.expectError(error.DecisionLogUnavailable, recovered_owner.source());
             try std.testing.expectError(error.DecisionLogUnavailable, recovered_owner.apply(fixture.atGroup(30, .{ .identity = 200, .payload = .{ .timer = fixture.timer(20) } })));
-            try std.testing.expectError(error.DecisionLogUnavailable, recovered_owner.send(recovered_gateway, &harness.guard, harness.command.command_id, 2 * std.time.ns_per_s));
+            try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(recovered_owner, recovered_gateway, &harness.guard, harness.command.command_id, 2 * std.time.ns_per_s));
             try std.testing.expectEqual(barrier, recovered_owner.shard.authoritativeBarrier());
             const retained = try store.recover(undefined, harness.stream);
             try std.testing.expectEqual(persisted.last_sequence, retained.last_sequence);
@@ -605,14 +605,14 @@ test "Owner archives accepted place and cancel sharing a client ID and retries b
     place_group.members[0] = .{ .intent_sequence = 101, .operation = .place, .instrument = 3, .quantity = 20, .limit_price = fixture.omsPrice(3, 50_000_000) };
     _ = try harness.owner.apply(fixture.atGroup(20, .{ .identity = 101, .payload = .{ .oms_intent_group = place_group } }));
     const place = harness.owner.shard.oms.emitted()[0];
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, place.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, place.command_id, 2 * std.time.ns_per_s));
     try harness.owner.applyAdapterBatch((try adapter.tryDrain()).?);
     try std.testing.expectEqual(trading.oms.OrderState.live, harness.owner.shard.oms.orderById(place.order_id).?.state);
     var cancel_group: trading.oms.IntentGroup = .{ .first_intent_sequence = 102, .count = 1 };
     cancel_group.members[0] = .{ .intent_sequence = 102, .operation = .cancel, .instrument = 3, .target_order_id = place.order_id, .expected_revision = place.revision, .expected_cumulative_quantity = 0 };
     _ = try harness.owner.apply(fixture.atGroup(21, .{ .identity = 102, .payload = .{ .oms_intent_group = cancel_group } }));
     const cancel = harness.owner.shard.oms.emitted()[0];
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, cancel.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, cancel.command_id, 2 * std.time.ns_per_s));
     try harness.owner.applyAdapterBatch((try adapter.tryDrain()).?);
     try std.testing.expectEqual(trading.oms.OrderState.canceled, harness.owner.shard.oms.orderById(place.order_id).?.state);
     try std.testing.expectEqual(@as(i64, 0), try harness.owner.shard.economic_projection.appliedCanonicalFillQuantity(place.order_id));
@@ -636,7 +636,7 @@ test "Owner archives accepted place and cancel sharing a client ID and retries b
     _ = try harness.owner.apply(fixture.atGroup(22, .{ .identity = 103, .payload = .{ .oms_intent_group = place_group } }));
     const second_place = harness.owner.shard.oms.emitted()[0];
     try std.testing.expect(second_place.command_id != second_place.order_id);
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, second_place.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, second_place.command_id, 2 * std.time.ns_per_s));
     try harness.owner.applyAdapterBatch((try adapter.tryDrain()).?);
     try std.testing.expectEqual(trading.oms.OrderState.live, harness.owner.shard.oms.orderById(second_place.order_id).?.state);
     cancel_group.first_intent_sequence = 104;
@@ -645,7 +645,7 @@ test "Owner archives accepted place and cancel sharing a client ID and retries b
     cancel_group.members[0].expected_revision = second_place.revision;
     _ = try harness.owner.apply(fixture.atGroup(23, .{ .identity = 104, .payload = .{ .oms_intent_group = cancel_group } }));
     const second_cancel = harness.owner.shard.oms.emitted()[0];
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, second_cancel.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, second_cancel.command_id, 2 * std.time.ns_per_s));
     try harness.owner.applyAdapterBatch((try adapter.tryDrain()).?);
     try std.testing.expectEqual(trading.oms.OrderState.canceled, harness.owner.shard.oms.orderById(second_place.order_id).?.state);
     try std.testing.expectEqual(@as(u16, 0), simulator.resting_count);

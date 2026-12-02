@@ -73,7 +73,7 @@ const FileHarness = struct {
         try self.gateway.bootstrapDurableDispatch(store, std.testing.io, self.dispatch);
         _ = try self.owner.apply(fixture.atGroup(20, .{ .identity = 101, .payload = .{ .oms_intent_group = place(101, self.owner.shard.portfolio_identity) } }));
         self.first = self.owner.shard.oms.emitted()[0];
-        try std.testing.expectEqual(@import("../../../execution/venue_adapter.zig").SendResult.accepted, try self.owner.send(self.gateway, &self.guard, self.first.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectEqual(@import("../../../execution/venue_adapter.zig").SendResult.accepted, try demo.sendCommitted(self.owner, self.gateway, &self.guard, self.first.command_id, 2 * std.time.ns_per_s));
         var batch = (try adapter.tryDrain()).?;
         // Keep a real partial Fill with a nonzero fee, plus its matching report.
         batch.events[2].event.fill.fee.?.atoms = 17;
@@ -82,7 +82,7 @@ const FileHarness = struct {
         self.next_fill.event.fill.fee.?.atoms = 19;
         _ = try self.owner.apply(fixture.atGroup(21, .{ .identity = 102, .payload = .{ .oms_intent_group = place(102, self.owner.shard.portfolio_identity) } }));
         self.unknown = self.owner.shard.oms.emitted()[0];
-        try std.testing.expectEqual(@import("../../../execution/venue_adapter.zig").SendResult.accepted, try self.owner.send(self.gateway, &self.guard, self.unknown.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectEqual(@import("../../../execution/venue_adapter.zig").SendResult.accepted, try demo.sendCommitted(self.owner, self.gateway, &self.guard, self.unknown.command_id, 2 * std.time.ns_per_s));
         var uncertain = (try adapter.tryDrain()).?.events[0];
         uncertain.event.order_dispatch_result.state = .unknown;
         uncertain.envelope.identity.stream = 66;
@@ -171,7 +171,7 @@ test "Native file capacity faults recover complete partial Fill economics reserv
         }
         try std.testing.expect(harness.owner.closed);
         try std.testing.expectEqual(durable.GateState.closed, adapter.?.interface().safetyGate());
-        try std.testing.expectError(error.DecisionLogUnavailable, harness.owner.send(harness.gateway, &harness.guard, harness.unknown.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, harness.unknown.command_id, 2 * std.time.ns_per_s));
         closeFile(adapter.?);
         adapter = null;
         const reopened = try openFile(path);
@@ -189,8 +189,8 @@ test "Native file capacity faults recover complete partial Fill economics reserv
         try gateway.attachRecoveredDurableDispatch(reopened.interface(), std.testing.io, harness.dispatch);
         try std.testing.expect(gateway.acceptedClientOrderIdFromShard(&recovered.shard, harness.first.command_id) != null);
         try std.testing.expect(gateway.acceptedClientOrderIdFromShard(&recovered.shard, harness.unknown.command_id) != null);
-        try std.testing.expectError(error.DecisionLogUnavailable, recovered.send(gateway, &harness.guard, harness.first.command_id, 2 * std.time.ns_per_s));
-        try std.testing.expectError(error.DecisionLogUnavailable, recovered.send(gateway, &harness.guard, harness.unknown.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(recovered, gateway, &harness.guard, harness.first.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(recovered, gateway, &harness.guard, harness.unknown.command_id, 2 * std.time.ns_per_s));
         try std.testing.expectEqual(@as(u64, 2), harness.simulator.sends);
         const again = try openFile(path);
         defer closeFile(again);
@@ -303,7 +303,7 @@ test "Native file capacity Gateway checkpoint faults preserve accepted proofs an
         adapter.?.injectFaultAt(.eio, point);
         try std.testing.expectError(error.InputOutput, harness.gateway.checkpointDurableDispatch());
         try std.testing.expectEqual(durable.GateState.closed, adapter.?.interface().safetyGate());
-        try std.testing.expectError(error.DecisionLogUnavailable, harness.owner.send(harness.gateway, &harness.guard, harness.unknown.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, harness.unknown.command_id, 2 * std.time.ns_per_s));
         closeFile(adapter.?);
         adapter = null;
         const reopened = try openFile(path);
@@ -321,7 +321,7 @@ test "Native file capacity Gateway checkpoint faults preserve accepted proofs an
         try std.testing.expect(gateway.acceptedClientOrderIdFromShard(&recovered.shard, harness.first.command_id) != null);
         try std.testing.expect(gateway.acceptedClientOrderIdFromShard(&recovered.shard, harness.unknown.command_id) != null);
         try std.testing.expectEqual(trading.oms.OrderState.unknown, recovered.shard.oms.orderById(harness.unknown.order_id).?.state);
-        try std.testing.expectError(error.DecisionLogUnavailable, recovered.send(gateway, &harness.guard, harness.unknown.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(recovered, gateway, &harness.guard, harness.unknown.command_id, 2 * std.time.ns_per_s));
         try std.testing.expectEqual(@as(u64, 2), harness.simulator.sends);
         std.debug.print("windows_capacity_gateway_fault injection=adapter_hook point={s} fault=eio public_error=InputOutput live=2 terminal=0 accepted=2 unknown_orders=1 sends=2 recovered_digest={x}\n", .{ @tagName(point), recovered.shard.canonicalStateDigest() });
         completed = true;

@@ -33,7 +33,7 @@ test "Owner synchronous safety Fill preserves occupied lanes on duplicates confl
         _ = try harness.owner.archiveTerminalOrder(harness.command.order_id, harness.gateway);
         _ = try harness.owner.apply(fixture.atGroup(22, .{ .identity = 102, .payload = .{ .oms_intent_group = place(102) } }));
         const next = harness.owner.shard.oms.emitted()[0];
-        try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, next.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, next.command_id, 2 * std.time.ns_per_s));
         const batch = (try harness.simulator.adapter().tryDrain()).?;
         var report: ?@import("../../../model/canonical_event.zig").EventRecord = null;
         var fill: ?@import("../../../model/canonical_event.zig").EventRecord = null;
@@ -125,7 +125,7 @@ test "Owner preserves deferred history while canonical fills progress and both p
     try std.testing.expectEqual(@as(u64, 1), harness.simulator.sends);
     _ = try harness.owner.apply(fixture.atGroup(22, .{ .identity = 102, .payload = .{ .oms_intent_group = place(102) } }));
     const next = harness.owner.shard.oms.emitted()[0];
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, next.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, next.command_id, 2 * std.time.ns_per_s));
     const batch = (try harness.simulator.adapter().tryDrain()).?;
     var first_report: ?u128 = null;
     for (batch.slice()) |record| if (record.event == .execution_report) {

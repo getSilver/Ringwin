@@ -8,6 +8,7 @@ const trace = @import("hot_path_trace.zig");
 const builtin = @import("builtin");
 const business = @import("../testing/support/linux_role_business.zig");
 const simulated = @import("../adapters/simulated/simulated_venue.zig");
+const decision_writer = @import("decision_writer.zig");
 const production_engine = @import("production_engine.zig");
 const production_gateway = @import("production_gateway.zig");
 const dispatch_snapshot_limit = @import("../persistence/durable_store.zig").max_snapshot_bytes;
@@ -399,7 +400,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                         try writeStatus(&stream, init.io, .forced_stop);
                         return error.BusinessOutputPending;
                     }
-                    if (active_engine.owner.decision_journal.records != 0) try active_engine.owner.checkpoint();
+                    try active_engine.owner.checkpointCommittedTail();
                 }
                 if (role == .execution_gateway and business_started)
                     try backend.adapter().stop(.{ .monotonic_ns = @intCast(std.Io.Clock.awake.now(init.io).nanoseconds) });
@@ -498,8 +499,8 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
             .ingest_canonical, .read_committed => {
                 const active_engine = live_engine orelse return error.EngineUnavailable;
                 var frame: [production_engine.max_record_bytes]u8 = undefined;
-                const result: production_engine.CommittedRecord = if (command == .ingest_canonical) blk: {
-                    if (draining or active_engine.owner.shard.recovery_admission_pending) return error.VenueRecoveryIncomplete;
+                const result: decision_writer.CommittedRecord = if (command == .ingest_canonical) blk: {
+                    if (draining or active_engine.owner.ingressRecoveryPending()) return error.VenueRecoveryIncomplete;
                     const size = try readFrameInt(&stream, init.io, u32);
                     if (size == 0 or size > production_engine.max_input_bytes) return error.InvalidCanonicalFrame;
                     try readExact(&stream, init.io, frame[0..size]);
@@ -510,7 +511,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                     try live_engine.?.pumpHost();
                     trace.record(init.io, "engine_host_pump", host_start, 0);
                     break :blk .{ .cursor = (try active_engine.owner.source()).authoritativeBarrier() };
-                } else try production_engine.nextCommittedRecord(active_engine.owner, try readFrameInt(&stream, init.io, u64), &frame);
+                } else try active_engine.owner.nextCommittedRecord(try readFrameInt(&stream, init.io, u64), &frame);
                 var output_buffer: [256]u8 = undefined;
                 var output = stream.writer(init.io, &output_buffer);
                 try output.interface.writeInt(u64, result.cursor, .little);
@@ -528,7 +529,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
             },
             .dispatch_snapshot => {
                 const current = if (live_engine) |*e| e else return error.EngineUnavailable;
-                if (draining or current.owner.checkpoint_pending or current.owner.shard.recovery_admission_pending)
+                if (draining or current.owner.hasPendingCheckpoint() or current.owner.ingressRecoveryPending())
                     return error.DecisionSnapshotUnavailable;
                 const storage = try init.gpa.alloc(u8, dispatch_snapshot_limit);
                 defer init.gpa.free(storage);
@@ -554,7 +555,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
             },
             .take_order_query => {
                 const current = if (live_engine) |*e| e else return error.EngineUnavailable;
-                if (draining or current.owner.shard.recovery_admission_pending) return error.InvalidRoleTransition;
+                if (draining or current.owner.ingressRecoveryPending()) return error.InvalidRoleTransition;
                 const query = if (current.host) |host| try host.takeOrderQuery(current.owner) else null;
                 var output = stream.writer(init.io, &.{});
                 try output.interface.writeByte(@intFromBool(query != null));
@@ -594,7 +595,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
 }
 
 fn recoverVenue(engine: *production_engine.Engine, stream: *std.Io.net.Stream, init: std.process.Init) !bool {
-    if (!engine.owner.shard.recovery_admission_pending) return error.InvalidRoleTransition;
+    if (!engine.owner.ingressRecoveryPending()) return error.InvalidRoleTransition;
     const source: production_engine.RecoverySource = .{
         .venue = try readFrameInt(stream, init.io, u64),
         .raw_stream = try readFrameInt(stream, init.io, u64),
@@ -628,7 +629,7 @@ fn recoverVenue(engine: *production_engine.Engine, stream: *std.Io.net.Stream, i
         valid = false;
     };
     if (!valid) engine.recovered_sources = 0;
-    return !engine.owner.shard.recovery_admission_pending;
+    return !engine.owner.ingressRecoveryPending();
 }
 
 fn connectRole(init: std.process.Init, socket_path: []const u8) !std.Io.net.Stream {
@@ -803,7 +804,7 @@ pub fn runIntegration(init: std.process.Init, executable: []const u8) !void {
 test "formal engine recovers its Writer and reads canonical observations only after commit" {
     const durable = @import("../persistence/durable_store.zig");
     const codec = @import("../persistence/canonical_event_codec.zig");
-    const Owner = @import("demo/demo_authority.zig").Owner;
+    const Owner = decision_writer.Owner;
     const fixture = @import("../testing/support/trading_shard_fixture.zig");
     const account = @import("../testing/acceptance/core/multi_account_authority_acceptance.zig");
     const allocator = std.testing.allocator;
@@ -835,8 +836,8 @@ test "formal engine recovers its Writer and reads canonical observations only af
     try std.testing.expectEqualStrings("{\"pairs\":[]}", pair_list);
     var buffer: [production_engine.max_record_bytes]u8 = undefined;
     try std.testing.expectError(error.InvalidCanonicalFrame, production_engine.ingest(recovered, &.{}));
-    try std.testing.expect((try production_engine.nextCommittedRecord(recovered, before, &buffer)).record == null);
-    try std.testing.expectError(error.CursorAheadOfCommit, production_engine.nextCommittedRecord(recovered, before + 1, &buffer));
+    try std.testing.expect((try recovered.nextCommittedRecord(before, &buffer)).record == null);
+    try std.testing.expectError(error.CursorAheadOfCommit, recovered.nextCommittedRecord(before + 1, &buffer));
 
     var event = fixture.canonicalAt(46, 1, .{ .reference_price = .{
         .instrument = 101,
@@ -872,19 +873,19 @@ test "formal engine recovers its Writer and reads canonical observations only af
     storage.deinit();
     storage.* = .{ .dir = directory.dir };
     try production_engine.recover(owner, storage.interface(), std.testing.io, decision_stream.id, digest);
-    const input = try production_engine.nextCommittedRecord(owner, before, &buffer);
+    const input = try owner.nextCommittedRecord(before, &buffer);
     try std.testing.expectEqual(before + 1, input.cursor);
     const decoded = (try @import("../trading/trading_shard.zig").decodeStableInput(input.record.?)).venue;
     try std.testing.expectEqualDeep(event.venue.envelope.identity, decoded.envelope.identity);
     try std.testing.expectEqual(@as(i128, 42), decoded.event.reference_price.price.ticks);
     var cursor = input.cursor;
     while (cursor < owner.shard.authoritativeBarrier()) {
-        const next = try production_engine.nextCommittedRecord(owner, cursor, &buffer);
+        const next = try owner.nextCommittedRecord(cursor, &buffer);
         try std.testing.expectEqual(cursor + 1, next.cursor);
         try std.testing.expect(next.record != null);
         cursor = next.cursor;
     }
-    try std.testing.expect((try production_engine.nextCommittedRecord(owner, cursor, &buffer)).record == null);
+    try std.testing.expect((try owner.nextCommittedRecord(cursor, &buffer)).record == null);
     try std.testing.expect(owner.shard.recovery_admission_pending);
 
     try @import("../testing/acceptance/core/scanner_authorization_acceptance.zig").configurePairAssets(owner);
@@ -906,7 +907,7 @@ test "formal engine recovers its Writer and reads canonical observations only af
 
 test "formal engine approves only the selected Demo Testnet route and recovers its receipt" {
     const durable = @import("../persistence/durable_store.zig");
-    const Owner = @import("demo/demo_authority.zig").Owner;
+    const Owner = decision_writer.Owner;
     const allocator = std.testing.allocator;
     const store = try allocator.create(durable.MemoryAdapter);
     defer allocator.destroy(store);

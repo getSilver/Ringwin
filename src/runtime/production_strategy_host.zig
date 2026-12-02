@@ -6,7 +6,7 @@ const bridge = @import("../strategy/strategy_host_gateway.zig");
 const checkpoints = @import("../strategy/strategy_host_recovery.zig");
 const journal = @import("../persistence/journal.zig");
 const trading = @import("../trading/trading_shard.zig");
-const Owner = @import("demo/demo_authority.zig").Owner;
+const Owner = @import("decision_writer.zig").Owner;
 const cycles = @import("production_cycle_projection.zig");
 const funds = @import("production_route_funds.zig");
 const execution = @import("../execution/execution_gateway.zig");
@@ -212,7 +212,7 @@ pub const Host = struct {
             } },
         } });
         errdefer revoke(owner, activation) catch |err| std.log.err("strategy_host_revoke: {s}", .{@errorName(err)});
-        const applied = try (try owner.source()).appliedHostActivationForStrategy(&owner.decision_journal, activation.strategy_identity);
+        const applied = try owner.appliedHostActivation(activation.strategy_identity);
         if (applied.fact_sequence != activation.activation_barrier or !std.meta.eql(applied.authorization, activation) or
             !std.meta.eql(applied.session, plan.session)) return error.StrategyHostActivationMismatch;
         try host.process.activate(init.io, .{
@@ -317,7 +317,7 @@ pub const Host = struct {
         if (after == through) return;
         var delivery: Delivery = .{ .host = self, .owner = owner, .io = owner.io, .seen = after, .through = through, .suppress = suppress };
         while (delivery.seen < through) {
-            owner.store.replaySegmentsAfter(owner.io, owner.stream, delivery.seen, std.math.maxInt(usize), .{
+            owner.replayCommittedSegmentsAfter(delivery.seen, .{
                 .ptr = &delivery,
                 .consume_fn = Delivery.segment,
             }) catch |err| switch (err) {
@@ -532,7 +532,7 @@ const Delivery = struct {
         const outputs = try self.host.process.receiveBatchAck(self.io, now(self.io), if (self.suppress and !cycle_event) 0 else output_limit);
         trace.record(self.io, "host_pipe_ack", publish, outputs);
         if (self.suppress and sequence == self.host.gateway.config.authorization.activation_barrier)
-            try self.host.gateway.activate(&self.owner.shard, &self.owner.decision_journal);
+            try self.owner.activateHostGateway(&self.host.gateway);
         self.output_count = 0;
         for (0..outputs) |_| {
             var storage: [1024]u8 = undefined;

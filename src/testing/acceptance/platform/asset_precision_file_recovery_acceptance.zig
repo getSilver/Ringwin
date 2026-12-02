@@ -407,7 +407,7 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
         const gateway = try std.heap.page_allocator.create(@import("../../../execution/execution_gateway.zig").Gateway);
         defer std.heap.page_allocator.destroy(gateway);
         gateway.init();
-        try std.testing.expectError(error.DecisionLogUnavailable, recovered.send(gateway, &guard, command.command_id, 1));
+        try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(recovered, gateway, &guard, command.command_id, 1));
         try std.testing.expect((try recovered.source()).recovery_admission_pending);
         const snapshot_buffer = try std.heap.page_allocator.alloc(u8, durable.max_snapshot_bytes);
         defer std.heap.page_allocator.free(snapshot_buffer);
@@ -525,7 +525,7 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
                 const denied_gateway = try std.heap.page_allocator.create(@import("../../../execution/execution_gateway.zig").Gateway);
                 defer std.heap.page_allocator.destroy(denied_gateway);
                 denied_gateway.init();
-                try std.testing.expectError(error.DecisionLogUnavailable, twice_owner.send(denied_gateway, &guard, command.command_id, 1));
+                try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(twice_owner, denied_gateway, &guard, command.command_id, 1));
             }
             const retained = try twice.interface().recover(io, raw_stream);
             try std.testing.expectEqual(raw_before.last_sequence, retained.last_sequence);
@@ -569,7 +569,7 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
             const pending_gateway = try std.heap.page_allocator.create(@import("../../../execution/execution_gateway.zig").Gateway);
             defer std.heap.page_allocator.destroy(pending_gateway);
             pending_gateway.init();
-            try std.testing.expectError(error.DecisionLogUnavailable, recovered.send(pending_gateway, &guard, command.command_id, 3));
+            try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(recovered, pending_gateway, &guard, command.command_id, 3));
         }
         if (recovered.checkpoint_pending) try recovered.checkpoint();
         try std.testing.expect(!recovered.shard.recovery_admission_pending);
@@ -648,7 +648,7 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
         const incomplete_gateway = try std.heap.page_allocator.create(@import("../../../execution/execution_gateway.zig").Gateway);
         defer std.heap.page_allocator.destroy(incomplete_gateway);
         incomplete_gateway.init();
-        try std.testing.expectError(error.DecisionLogUnavailable, incomplete_owner.send(incomplete_gateway, &guard, command.command_id, 1));
+        try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(incomplete_owner, incomplete_gateway, &guard, command.command_id, 1));
         try std.testing.expectEqual(@as(i64, 20_000), try incomplete_owner.shard.economic_projection.appliedCanonicalFillQuantity(command.order_id));
         try std.testing.expectEqual(expected_fee, incomplete_owner.shard.economicSummary().portfolio.fee_atoms);
         try std.testing.expectEqual(@as(usize, 0), transport.sends);

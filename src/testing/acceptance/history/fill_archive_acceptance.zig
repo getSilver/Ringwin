@@ -131,7 +131,7 @@ fn place(harness: *acceptance.ArchiveHarness, simulator: *acceptance.RestingSimu
     group.members[0] = .{ .intent_sequence = identity, .operation = .place, .instrument = 3, .quantity = 20, .limit_price = fixture.omsPrice(3, 50_000_000) };
     _ = try harness.owner.apply(fixture.atGroup(20 + identity - 101, .{ .identity = identity, .payload = .{ .oms_intent_group = group } }));
     const command = harness.owner.shard.oms.emitted()[0];
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
     try harness.owner.applyAdapterBatch((try simulator.adapter().tryDrain()).?);
     return command;
 }
@@ -218,7 +218,7 @@ test "Owner reclaims eighteen partial fill windows without losing per order quan
         group.members[0] = .{ .intent_sequence = identity, .operation = .place, .instrument = 3, .quantity = 40, .limit_price = fixture.omsPrice(3, 50_000_000) };
         _ = try harness.owner.apply(fixture.atGroup(20 + index, .{ .identity = identity, .payload = .{ .oms_intent_group = group } }));
         command.* = harness.owner.shard.oms.emitted()[0];
-        try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
+        try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
         try harness.owner.applyAdapterBatch((try simulator.adapter().tryDrain()).?);
     }
     try std.testing.expectEqual(@as(u64, 2), simulator.sends);

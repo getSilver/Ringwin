@@ -296,8 +296,8 @@ pub const Gateway = struct {
     subscription_mask: u64,
     trading_enabled: bool = false,
     activation_floor: u128 = 0,
-    authority_shard: ?*trading.TradingShard = null,
-    authority_journal: ?*journal.Journal = null,
+    authority_shard: ?*const trading.TradingShard = null,
+    authority_journal: ?*const journal.Journal = null,
     activation_sequence: u64 = 0,
     published: [max_events]PublishedBatch = undefined,
     published_count: usize = 0,
@@ -358,7 +358,7 @@ pub const Gateway = struct {
         self.activation_sequence = 0;
     }
 
-    pub fn activate(self: *Gateway, shard: *trading.TradingShard, stable_journal: *journal.Journal) !void {
+    pub fn activate(self: *Gateway, shard: *const trading.TradingShard, stable_journal: *const journal.Journal) !void {
         const applied = try shard.appliedHostActivationForStrategy(stable_journal, self.config.authorization.strategy_identity);
         const authorization = applied.authorization;
         if (authorization.strategy_identity == 0 or authorization.activation_identity == 0 or

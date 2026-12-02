@@ -35,7 +35,7 @@ test "continuous backpressure closed risk still accepts legal reports protective
     try harness.bindAdapter(simulator.adapter());
     _ = try harness.owner.apply(fixture.atGroup(20, .{ .identity = 101, .payload = .{ .oms_intent_group = place(101) } }));
     const command = harness.owner.shard.oms.emitted()[0];
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
     _ = try harness.owner.apply(.{ .venue = isolatedRecord(9, .{ .economic_fault = .{ .reason = .decoder_rejected } }) });
     try std.testing.expect(harness.owner.shard.oms.recovery_only);
     var batch = (try simulator.adapter().tryDrain()).?;
@@ -49,7 +49,7 @@ test "continuous backpressure closed risk still accepts legal reports protective
         if (candidate.order_id == command.order_id and candidate.operation == .cancel) cancellation = candidate;
     }
     const protective = cancellation orelse return error.MissingProtectiveCancel;
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, protective.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, protective.command_id, 2 * std.time.ns_per_s));
     try harness.owner.applyAdapterBatch((try simulator.adapter().tryDrain()).?);
     try std.testing.expectEqual(trading.oms.OrderState.canceled, harness.owner.shard.oms.orderById(command.order_id).?.state);
     try std.testing.expectEqual(@as(i128, 0), (try harness.owner.shard.oms.activeReservations(1)).atoms);
@@ -60,7 +60,7 @@ test "continuous backpressure closed risk still accepts legal reports protective
     try @call(.never_inline, recover, .{ recovered, harness });
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try std.testing.expect(harness.gateway.acceptedClientOrderIdFromShard(&recovered.shard, protective.command_id) != null);
-    try std.testing.expectError(error.NotSent, recovered.send(harness.gateway, &harness.guard, protective.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectError(error.NotSent, demo.sendCommitted(recovered, harness.gateway, &harness.guard, protective.command_id, 2 * std.time.ns_per_s));
     try std.testing.expectEqual(@as(u64, 2), simulator.sends);
 }
 
@@ -72,7 +72,7 @@ test "continuous backpressure history timeout retains both lanes while fills rec
     _ = try harness.owner.archiveTerminalOrder(harness.command.order_id, harness.gateway);
     _ = try harness.owner.apply(fixture.atGroup(22, .{ .identity = 102, .payload = .{ .oms_intent_group = place(102) } }));
     const command = harness.owner.shard.oms.emitted()[0];
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
     var batch = (try harness.simulator.adapter().tryDrain()).?;
     harness.backend.timeout_intent_sequence = 101;
     for (batch.slice()) |record| if (record.event == .execution_report) {
@@ -109,7 +109,7 @@ test "continuous backpressure history timeout retains both lanes while fills rec
     try std.testing.expectEqual(@as(i64, 20), recovered.shard.oms.orderById(command.order_id).?.cumulative_quantity);
     try std.testing.expectEqual(@as(i64, 20), try recovered.shard.economic_projection.appliedCanonicalFillQuantity(command.order_id));
     try std.testing.expectEqual(@as(u64, 1), recovered.shard.economic_fault_count);
-    try std.testing.expectError(error.DecisionLogUnavailable, recovered.send(harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(recovered, harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
     try std.testing.expectEqual(@as(u64, 2), harness.simulator.sends);
 }
 
@@ -123,7 +123,7 @@ test "continuous backpressure Unknown accepted command survives Store recovery w
     try harness.bindAdapter(simulator.adapter());
     _ = try harness.owner.apply(fixture.atGroup(20, .{ .identity = 101, .payload = .{ .oms_intent_group = place(101) } }));
     const command = harness.owner.shard.oms.emitted()[0];
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
     const output = (try simulator.adapter().tryDrain()).?;
     var uncertain = output.events[0];
     uncertain.event.order_dispatch_result.state = .unknown;
@@ -138,7 +138,7 @@ test "continuous backpressure Unknown accepted command survives Store recovery w
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try std.testing.expectEqual(trading.oms.OrderState.unknown, recovered.shard.oms.orderById(command.order_id).?.state);
     try std.testing.expectEqualDeep(reservation, try recovered.shard.oms.activeReservations(1));
-    try std.testing.expectError(error.DecisionLogUnavailable, recovered.send(harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(recovered, harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
     try std.testing.expectEqual(@as(u64, 1), simulator.sends);
 }
 
@@ -149,7 +149,7 @@ test "continuous backpressure inadmissible Fill preserves caller input and unpro
     try harness.bindAdapter(harness.simulator.adapter());
     _ = try harness.owner.apply(fixture.atGroup(20, .{ .identity = 101, .payload = .{ .oms_intent_group = place(101) } }));
     const command = harness.owner.shard.oms.emitted()[0];
-    try std.testing.expectEqual(venue.SendResult.accepted, try harness.owner.send(harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(harness.owner, harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
     var batch = (try harness.simulator.adapter().tryDrain()).?;
     batch.events[2].event.fill.fee = null;
     try batch.append(isolatedRecord(10, .{ .economic_fault = .{ .reason = .decoder_rejected } }));
@@ -170,6 +170,6 @@ test "continuous backpressure inadmissible Fill preserves caller input and unpro
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try std.testing.expectEqualSlices(u8, &economic_digest, &recovered.shard.economic_projection.digest());
     try std.testing.expect(recovered.shard.oms.orderById(command.order_id).?.reservation_active);
-    try std.testing.expectError(error.DecisionLogUnavailable, recovered.send(harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
+    try std.testing.expectError(error.DecisionLogUnavailable, demo.sendCommitted(recovered, harness.gateway, &harness.guard, command.command_id, 2 * std.time.ns_per_s));
     try std.testing.expectEqual(@as(u64, 1), harness.simulator.sends);
 }

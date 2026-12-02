@@ -6,7 +6,7 @@ const codec = @import("../persistence/canonical_event_codec.zig");
 const trading = @import("../trading/trading_shard.zig");
 const strategy_authority = @import("../strategy/strategy_package_authority.zig");
 const strategy_host = @import("production_strategy_host.zig");
-const Owner = @import("demo/demo_authority.zig").Owner;
+const Owner = @import("decision_writer.zig").Owner;
 const pair = @import("../trading/pair_trading_authorization.zig");
 
 pub const max_input_bytes = codec.max_encoded_len - 1;
@@ -91,7 +91,7 @@ pub const Engine = struct {
         }
         const recovered_sources = self.recovered_sources | (@as(u32, 1) << index);
         if (@popCount(recovered_sources) == self.source_count) {
-            if (self.owner.checkpoint_pending) return error.IncompleteVenueRecovery;
+            if (self.owner.hasPendingCheckpoint()) return error.IncompleteVenueRecovery;
             try self.owner.completeIngressRecovery();
         }
         self.recovered_sources = recovered_sources;
@@ -122,11 +122,11 @@ pub const Engine = struct {
 
 pub fn recover(owner: *Owner, store: durable.Store, io: std.Io, decision_stream: u64, digest: [32]u8) !void {
     try Owner.recoverInto(owner, store, io, .{ .domain = .decision_log, .id = decision_stream });
-    errdefer owner.closed = true;
+    errdefer owner.closeAdmission();
     const shard = try owner.source();
     if (!shard.deployment.sealed or shard.decision_domain_identity == 0) return error.DeploymentConfigurationRequired;
     try owner.pinDeploymentDigest(digest);
-    if (owner.checkpoint_pending) try owner.checkpoint();
+    if (owner.hasPendingCheckpoint()) try owner.checkpoint();
 }
 
 pub const RecoverySweep = struct {
@@ -171,7 +171,7 @@ pub const RecoverySweep = struct {
             }
         };
         var index: Index = .{ .sweep = self, .allocator = allocator };
-        try owner.store.replaySegments(owner.io, owner.stream, .{ .ptr = &index, .consume_fn = Index.segment });
+        try owner.replayCommittedSegments(.{ .ptr = &index, .consume_fn = Index.segment });
     }
 
     pub fn apply(self: *RecoverySweep, owner: *Owner, frame: []const u8) !void {
@@ -472,50 +472,4 @@ fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingSh
         try instances.append(arena.allocator(), instance);
     }
     return std.json.Stringify.valueAlloc(gpa, .{ .instances = instances.items }, .{});
-}
-
-pub const CommittedRecord = struct {
-    cursor: u64,
-    record: ?journal.Record = null,
-};
-
-/// Preserve the full decision sequence, including cold proof and derived facts.
-pub fn nextCommittedRecord(owner: *const Owner, after: u64, buffer: []u8) !CommittedRecord {
-    const barrier = (try owner.source()).authoritativeBarrier();
-    if (after > barrier) return error.CursorAheadOfCommit;
-    if (after == barrier) return .{ .cursor = barrier };
-    const Search = struct {
-        after: u64,
-        through: u64,
-        buffer: []u8,
-        result: ?journal.Record = null,
-
-        fn segment(context: *anyopaque, bytes: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(context));
-            var reader = try journal.Reader.init(bytes);
-            while (true) switch (try reader.next()) {
-                .end => return,
-                .record => |record| {
-                    if (record.sequence <= self.after) continue;
-                    if (record.sequence > self.through or record.sequence != self.after + 1)
-                        return error.CommittedSequenceGap;
-                    if (record.payload.len > self.buffer.len) return error.CommittedRecordBufferTooSmall;
-                    const payload = self.buffer[0..record.payload.len];
-                    @memcpy(payload, record.payload);
-                    self.result = record;
-                    self.result.?.payload = payload;
-                    return error.CommittedRecordFound;
-                },
-            };
-        }
-    };
-    var search: Search = .{ .after = after, .through = barrier, .buffer = buffer };
-    owner.store.replaySegmentsAfter(owner.io, owner.stream, after, std.math.maxInt(usize), .{
-        .ptr = &search,
-        .consume_fn = Search.segment,
-    }) catch |err| switch (err) {
-        error.CommittedRecordFound => return .{ .cursor = search.result.?.sequence, .record = search.result.? },
-        else => return err,
-    };
-    return error.CommittedSequenceGap;
 }

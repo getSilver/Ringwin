@@ -5,7 +5,8 @@ const execution = @import("../execution/execution_gateway.zig");
 const venue = @import("../execution/venue_adapter.zig");
 const hl = @import("../adapters/hyperliquid/hyperliquid_venue_adapter.zig");
 const feed = @import("../adapters/hyperliquid/hyperliquid_market_feed.zig");
-const Owner = @import("demo/demo_authority.zig").Owner;
+const demo = @import("demo/demo_authority.zig");
+const Owner = demo.Owner;
 const durable = @import("../persistence/durable_store.zig");
 const raw = @import("../persistence/raw_ingress.zig");
 const codec = @import("../persistence/snapshot_codec.zig");
@@ -230,7 +231,7 @@ pub const Runtime = struct {
             .read_only => return error.ReadOnly,
             .testnet_write => |write| {
                 if (now >= write.expires_monotonic_ns) return error.TestnetWriteNotAuthorized;
-                return self.owner.send(self.gateway, write.wallet.guard, command, now);
+                return demo.sendCommitted(self.owner, self.gateway, write.wallet.guard, command, now);
             },
             .offline => return self.gateway.sendFromShard(&self.owner.shard, command, now),
         }

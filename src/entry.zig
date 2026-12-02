@@ -154,6 +154,7 @@ const selected = switch (@import("entry_options").index) {
     150 => @import("runtime/scanner_market_node.zig"),
     151 => @import("runtime/credential_enrollment.zig"),
     152 => @import("testing/acceptance/platform/production_engine_fixture.zig"),
+    153 => @import("runtime/decision_writer.zig"),
     else => @compileError("unknown standalone source entry"),
 };
 

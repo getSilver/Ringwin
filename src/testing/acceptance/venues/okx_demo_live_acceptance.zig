@@ -515,7 +515,7 @@ fn emitDemoIntent(init: std.process.Init, policy: demo_authority.Policy, owner: 
 
 fn sendDemoCommand(init: std.process.Init, owner: *demo_authority.Owner, gateway: *execution.Gateway, guard: *failover.GatewayLeaseGuard, adapter: venue.VenueAdapter, projection: *DemoProjection, command_id: u64) !canonical.ClientOrderId {
     const now = (try clock(init.io)).times.monotonic_time_ns;
-    const send_result = try owner.send(gateway, guard, command_id, now);
+    const send_result = try demo_authority.sendCommitted(owner, gateway, guard, command_id, now);
     if (send_result != .accepted) {
         try diagnostic(init.io, "venue_send_result", @tagName(send_result));
         return error.DemoNotSent;

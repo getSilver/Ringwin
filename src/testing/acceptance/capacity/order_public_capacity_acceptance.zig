@@ -92,7 +92,7 @@ const Cycle = struct {
         if (self.harness.owner.shard.oms.emitted().len != 1) return error.MissingCapacityCommand;
         const command = self.harness.owner.shard.oms.emitted()[0];
         try std.testing.expect(command.authority.complete());
-        try std.testing.expectEqual(venue.SendResult.accepted, try self.harness.owner.send(self.harness.gateway, &self.harness.guard, command.command_id, dispatch_time));
+        try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(self.harness.owner, self.harness.gateway, &self.harness.guard, command.command_id, dispatch_time));
         try self.harness.owner.applyAdapterBatch((try self.simulator.adapter().tryDrain()).?);
         try self.maintain();
         return command;
@@ -220,7 +220,7 @@ test "Owner public archive closes true CCC successor before predecessor and cold
     try std.testing.expect(successor_command.command_id > original_place.command_id);
     try std.testing.expectEqual(@as(i64, 10), successor_command.quantity);
     try std.testing.expectEqual(trading.oms.OrderState.canceled, cycle.harness.owner.shard.oms.orderById(predecessor).?.state);
-    try std.testing.expectEqual(venue.SendResult.accepted, try cycle.harness.owner.send(cycle.harness.gateway, &cycle.harness.guard, successor_command.command_id, cycle.simulator.receive_monotonic_ns));
+    try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(cycle.harness.owner, cycle.harness.gateway, &cycle.harness.guard, successor_command.command_id, cycle.simulator.receive_monotonic_ns));
     try cycle.harness.owner.applyAdapterBatch((try cycle.simulator.adapter().tryDrain()).?);
     try std.testing.expectEqual(trading.oms.OrderState.live, cycle.harness.owner.shard.oms.orderById(successor_command.order_id).?.state);
     const first_client = cycle.harness.gateway.acceptedClientOrderIdFromShard(&cycle.harness.owner.shard, original_place.command_id).?;
@@ -271,7 +271,7 @@ test "Owner public archive retains shared multi member group until final member 
     var commands: [2]trading.oms.Command = undefined;
     @memcpy(&commands, cycle.harness.owner.shard.oms.emitted());
     for (commands) |command| {
-        try std.testing.expectEqual(venue.SendResult.accepted, try cycle.harness.owner.send(cycle.harness.gateway, &cycle.harness.guard, command.command_id, dispatch_time));
+        try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(cycle.harness.owner, cycle.harness.gateway, &cycle.harness.guard, command.command_id, dispatch_time));
         try cycle.harness.owner.applyAdapterBatch((try cycle.simulator.adapter().tryDrain()).?);
         try std.testing.expectEqual(trading.oms.OrderState.live, cycle.harness.owner.shard.oms.orderById(command.order_id).?.state);
     }

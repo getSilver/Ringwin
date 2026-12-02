@@ -118,7 +118,7 @@ const Cycle = struct {
         if (self.harness.owner.shard.oms.emitted().len != 1) return error.MissingCapacityCommand;
         const command = self.harness.owner.shard.oms.emitted()[0];
         try std.testing.expect(command.authority.complete());
-        try std.testing.expectEqual(venue.SendResult.accepted, try self.harness.owner.send(self.harness.gateway, &self.harness.guard, command.command_id, dispatch_time));
+        try std.testing.expectEqual(venue.SendResult.accepted, try demo.sendCommitted(self.harness.owner, self.harness.gateway, &self.harness.guard, command.command_id, dispatch_time));
         const batch = (try self.simulator.adapter().tryDrain()).?;
         self.max_adapter_batch_records = @max(self.max_adapter_batch_records, batch.len);
         try self.harness.owner.applyAdapterBatch(batch);
