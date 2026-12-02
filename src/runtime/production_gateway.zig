@@ -2,6 +2,9 @@
 const std = @import("std");
 const trace = @import("hot_path_trace.zig");
 const canonical = @import("../model/canonical_event.zig");
+const writer = @import("decision_writer.zig");
+const assets_registry = @import("../trading/asset_registry.zig");
+const instruments = @import("../trading/instrument_registry.zig");
 const durable = @import("../persistence/durable_store.zig");
 const execution = @import("../execution/execution_gateway.zig");
 const trading = @import("../trading/trading_shard.zig");
@@ -108,34 +111,74 @@ pub const GatewayRole = struct {
         init.gpa.destroy(self);
     }
 
-    pub fn dispatch(self: *GatewayRole, io: std.Io, snapshot: []const u8, id: u64) !canonical.AdapterOutputBatch {
-        const restore_start = trace.stamp(io);
-        const barrier = try self.restoreCommitted(snapshot);
-        trace.record(io, "gateway_restore", restore_start, snapshot.len);
-        const command = self.shard.oms.findCommand(id) orelse return error.UnknownCommand;
-        const account = command.authority.exchange_account;
+    pub fn acceptDispatchGroup(self: *GatewayRole, group: *const writer.DispatchGroup) !usize {
+        if (group.barrier == 0 or group.barrier < self.barrier or group.domain == 0 or
+            group.stream == 0 or !std.mem.eql(u8, &group.deployment_digest, &self.digest))
+            return error.InvalidDispatchEvidence;
+        var count: usize = 0;
+        for (group.members, 0..) |row, index| {
+            const member = row orelse continue;
+            if (index != count or member.command_id == 0) return error.InvalidDispatchBatch;
+            for (group.members[0..index]) |prior|
+                if (prior.?.command_id == member.command_id) return error.InvalidDispatchBatch;
+            if (member.evidence) |evidence| {
+                const source = &evidence.source;
+                if (source.domain != group.domain or source.barrier != group.barrier or
+                    !std.mem.eql(u8, &source.deployment_digest, &group.deployment_digest) or
+                    source.origin.decision_stream != group.stream or source.history_origin.decision_stream != group.stream or
+                    source.origin.test_shard != 0 or source.command.command_id != member.command_id)
+                    return error.InvalidDispatchEvidence;
+            }
+            count += 1;
+        }
+        if (count == 0) return error.InvalidDispatchBatch;
+        self.barrier = group.barrier;
+        return count;
+    }
+
+    pub fn dispatch(self: *GatewayRole, io: std.Io, member: *const writer.DispatchEvidence) !canonical.AdapterOutputBatch {
+        const source = &member.source;
         const route_start = trace.stamp(io);
-        const index = try self.prepareRoute(command);
-        const pos = self.view.currentNetExchangePosition(command.instrument) orelse return error.InvalidDispatchSnapshot;
+        const instrument = source.instrument;
+        const capability = instrument.capability orelse return error.InvalidDispatchEvidence;
+        if (capability.environment != .simulation or capability.venue != member.venue or
+            instrument.venue != member.venue or instrument.strategy_authorization_count > instrument.strategy_authorizations.len)
+            return error.InvalidDispatchEvidence;
+        var assets: assets_registry.Registry = .{};
+        for (member.assets) |entry| {
+            if (entry) |active| {
+                assets.entries[assets.count] = active;
+                assets.count += 1;
+            }
+        }
+        try assets.validate();
+        var definitions: instruments.Registry = .{};
+        definitions.entries[0] = instrument;
+        definitions.count = 1;
+        const account = source.origin.account;
+        const index = self.routeIndex(account) orelse
+            try self.addRoute(account, member.venue, instrument, capability, assets, definitions);
+        const adapter = &self.adapters[index];
+        adapter.asset_definitions = assets;
+        adapter.instrument_definitions = definitions;
+        adapter.native_settlement_atoms = instrument.margin.native_settlement_atoms;
+        adapter.next_event_identity = @max(adapter.next_event_identity, try std.math.add(u64, member.ingress_sequence, 1));
+        trace.record(io, "gateway_route_authority", route_start, source.command.command_id);
         const monotonic = self.setReceiptTimes(io, index);
-        if (monotonic > command.authority.dispatch_deadline_monotonic_ns) return error.CommittedDispatchExpired;
-        try self.gateway.observeAuthorityFromShard(&self.shard, .{
-            .account = account,
-            .effective_trading_authority = self.view.operational_state.effectiveTradingAuthority(),
-            .reservation_identity = command.reservation_identity,
-            .reservation = command.reservation,
-            .primary_lease_expires_at_monotonic_ns = command.authority.dispatch_deadline_monotonic_ns,
-            .fencing_token = self.shard.fencing_token,
-            .exchange_position = pos,
-            .authority_barrier = barrier,
-        });
-        trace.record(io, "gateway_route_authority", route_start, id);
-        if (try self.gateway.sendFromShard(&self.shard, id, monotonic) != .accepted) return error.DispatchNotAccepted;
-        var batch = (try self.adapters[index].adapter().tryDrain()) orelse return error.MissingVenueResult;
+        const first_sequence = adapter.next_event_identity;
+        const result = self.gateway.sendCommittedSimulation(source, monotonic) catch
+            return self.dispatchUnknown(adapter, source, first_sequence);
+        if (result != .accepted) return self.dispatchUnknown(adapter, source, first_sequence);
+        var batch = (try adapter.adapter().tryDrain()) orelse return error.MissingVenueResult;
         for (batch.events[0..batch.len]) |*record| {
-            if (record.event == .fill) record.event.fill.venue_fill_time_utc_ns = self.adapters[index].receipt_times.source_utc_ns;
+            if (record.event == .fill) record.event.fill.venue_fill_time_utc_ns = adapter.receipt_times.source_utc_ns;
         }
         return batch;
+    }
+
+    fn dispatchUnknown(self: *GatewayRole, adapter: *SimulatedVenue, source: *const execution.CommittedCommand, first_sequence: u64) !canonical.AdapterOutputBatch {
+        const client_order_id = self.gateway.uncertainClientOrderId(source) orelse return error.DispatchNotAccepted;
+        return adapter.unknownDispatch(first_sequence, source.command.command_id, client_order_id);
     }
 
     pub fn queryCycleOrder(self: *GatewayRole, io: std.Io, snapshot: []const u8, query: @import("../strategy/strategy_host_gateway.zig").OrderQuery) !canonical.AdapterOutputBatch {
@@ -188,14 +231,17 @@ pub const GatewayRole = struct {
         const instrument = self.shard.pairInstrument(account, command.instrument) orelse return error.InvalidDispatchSnapshot;
         const capability = instrument.capability orelse return error.InvalidDispatchSnapshot;
         try self.shard.copyAccountViewInto(&self.view, account);
-        const index = for (self.accounts[0..self.count], 0..) |known, index| {
-            if (known == account) break index;
-        } else try self.addRoute(account, deployed.venue, instrument, capability);
+        const index = self.routeIndex(account) orelse
+            try self.addRoute(account, deployed.venue, instrument, capability, self.view.activatedAssets(), self.view.instrument_registry);
         for (self.shard.canonical_ingress_cursors[0..self.shard.canonical_ingress_cursor_count]) |cursor| {
             if (cursor.scope.venue == deployed.venue and cursor.scope.account == account and cursor.identity.stream == 1)
                 self.adapters[index].next_event_identity = @max(self.adapters[index].next_event_identity, try std.math.add(u64, cursor.identity.sequence, 1));
         }
         return index;
+    }
+
+    fn routeIndex(self: *const GatewayRole, account: u128) ?usize {
+        return std.mem.indexOfScalar(u128, self.accounts[0..self.count], account);
     }
 
     fn setReceiptTimes(self: *GatewayRole, io: std.Io, index: usize) u64 {
@@ -224,7 +270,7 @@ pub const GatewayRole = struct {
         std.debug.print("okx_order_body {d} {s} {s}\n", .{ command.identity, encoded.path(), encoded.bytes() });
     }
 
-    fn addRoute(self: *GatewayRole, account: u128, venue: u64, instrument: trading.InstrumentEntry, capability: shard_event.CapabilityProfileActivation) !usize {
+    fn addRoute(self: *GatewayRole, account: u128, venue: u64, instrument: trading.InstrumentEntry, capability: shard_event.CapabilityProfileActivation, assets: assets_registry.Registry, definitions: instruments.Registry) !usize {
         if (self.count == self.adapters.len) return error.GatewayRouteCapacity;
         const index = self.count;
         const adapter = &self.adapters[index];
@@ -244,8 +290,8 @@ pub const GatewayRole = struct {
             .adapter_session = capability.adapter_session,
             .request_capacity = 1,
             .output_capacity = 1,
-            .asset_definitions = self.view.activatedAssets(),
-            .instrument_definitions = self.view.instrument_registry,
+            .asset_definitions = assets,
+            .instrument_definitions = definitions,
             .native_settlement_atoms = instrument.margin.native_settlement_atoms,
         });
         try self.gateway.add(.{

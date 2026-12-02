@@ -6,6 +6,8 @@ from venue_recovery import _receive
 
 MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024
 MAX_CANONICAL_BYTES = 16 * 1024
+MAX_DISPATCH_EVIDENCE_BYTES = 1024 * 1024
+MAX_DISPATCH_COMMANDS = 4
 
 
 def read_committed_snapshot(engine):
@@ -24,17 +26,27 @@ def relay_committed_commands(engine, gateway, command_ids):
     resuming this group.
     """
     ids = tuple(command_ids)
-    if not 1 <= len(ids) <= 2 or len(set(ids)) != len(ids) or any(
+    if not 1 <= len(ids) <= MAX_DISPATCH_COMMANDS or len(set(ids)) != len(ids) or any(
             type(identity) is not int or not 0 < identity < 1 << 64 for identity in ids):
         raise ValueError("invalid committed command identities")
-    snapshot = read_committed_snapshot(engine)
-    receipts = []
+    engine.sendall(b"V" + struct.pack(f"<B{len(ids)}Q", len(ids), *ids))
+    size, = struct.unpack("<I", _receive(engine, 4))
+    if not 0 < size <= MAX_DISPATCH_EVIDENCE_BYTES:
+        raise ValueError("invalid committed dispatch evidence size")
+    evidence = _receive(engine, size)
+    gateway.sendall(b"Y" + struct.pack("<I", size) + evidence)
+    barrier = 0
+    unresolved = []
     for identity in ids:
-        gateway.sendall(b"Y" + struct.pack("<QI", identity, len(snapshot)))
-        gateway.sendall(snapshot)
-        receipts.extend(_gateway_receipts(gateway, allow_empty=False))
-    barrier = _commit_receipts(engine, receipts)
-    return relay_order_queries(engine, gateway, barrier=barrier)
+        receipts = _gateway_receipts(gateway)
+        if receipts:
+            barrier = _commit_receipts(engine, receipts, barrier)
+        else:
+            unresolved.append(identity)
+    barrier = relay_order_queries(engine, gateway, barrier=barrier)
+    if unresolved:
+        raise RuntimeError(f"no dispatch receipt for committed commands {unresolved}")
+    return barrier
 
 
 def relay_order_queries(engine, gateway, *, barrier=0):
@@ -48,7 +60,7 @@ def relay_order_queries(engine, gateway, *, barrier=0):
             raise ValueError("invalid Writer order query response")
         query = _receive(engine, 40)
         _send_query(engine, gateway, b"Z", query)
-        receipts = _gateway_receipts(gateway, allow_empty=True)
+        receipts = _gateway_receipts(gateway)
         if receipts:
             barrier = _commit_receipts(engine, receipts, barrier)
             _send_query(engine, gateway, b"K", query)
@@ -63,11 +75,11 @@ def _send_query(engine, gateway, command, query):
     gateway.sendall(snapshot)
 
 
-def _gateway_receipts(gateway, *, allow_empty):
+def _gateway_receipts(gateway):
     if _receive(gateway, 4) != struct.pack("<I", 1):
         raise ValueError("invalid Gateway receipt count frame")
     count = _receive(gateway, 1)[0]
-    if not int(not allow_empty) <= count <= 64:
+    if count > 64:
         raise ValueError("invalid Gateway receipt count")
     receipts = []
     for _ in range(count):

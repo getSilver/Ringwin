@@ -81,6 +81,126 @@ pub const DispatchOrigin = struct {
     portfolio: u128 = 0,
     test_shard: u32 = 0,
 };
+/// Source-owned facts needed to recheck one committed outbox command.
+pub const CommittedCommand = struct {
+    command: oms.Command,
+    order: struct {
+        id: u64,
+        exchange_account: u128,
+        portfolio: u128,
+        strategy_instance: u128,
+        instrument: canonical.InstrumentIdentity,
+        revision: u32,
+        predecessor_order_id: u64,
+        state: oms.OrderState,
+        reservation: canonical.AssetAmount,
+        reservation_active: bool,
+        last_reconciliation_id: u64,
+    },
+    origin: DispatchOrigin,
+    history_origin: DispatchOrigin,
+    history_root: ?history.Root,
+    domain: u128,
+    deployment_digest: [32]u8,
+    barrier: u64,
+    cycle: ?CycleFact,
+    risk_decision: trading.Fact,
+    risk_reservation: trading.Fact,
+    authority: oms.DispatchAuthorityRefs,
+    fencing_token: u64,
+    effective_trading_authority: bool,
+    position: canonical.InstrumentQuantity,
+    instrument: trading.InstrumentEntry,
+    latest_asset_barrier: u64,
+    settlement_available: bool,
+    market_healthy: bool,
+    native_cash: ?i128,
+    committed_requirement: ?i128,
+    history_blocked: bool,
+    risk_lease_atoms: i128,
+    risk_lease_valid_through_barrier: u64,
+
+    const CycleFact = struct {
+        portfolio: u128,
+        fact: trading.Fact,
+        owns_pair: bool,
+    };
+
+    pub fn matchesPendingOrder(self: *const CommittedCommand) bool {
+        const order = self.order;
+        const outbox = self.command;
+        return order.revision == outbox.revision and order.instrument == outbox.instrument and
+            order.predecessor_order_id == outbox.predecessor_order_id and order.state == switch (outbox.operation) {
+            .place => oms.OrderState.pending_submit,
+            .amend => oms.OrderState.pending_amend,
+            .cancel => oms.OrderState.pending_cancel,
+        };
+    }
+
+    /// The caller supplies the committed account view for this command.
+    pub fn fromAccount(shard: *const trading.TradingShard, outbox_command: oms.Command, simulation: bool) !CommittedCommand {
+        const refs = outbox_command.authority;
+        const order = shard.oms.orderById(outbox_command.order_id) orelse return error.NotSent;
+        const instrument = shard.registryInstrument(outbox_command.instrument) orelse return error.NotSent;
+        const active_assets = shard.activatedAssets();
+        var latest_asset_barrier: u64 = 0;
+        for (active_assets.entries[0..active_assets.count]) |entry|
+            latest_asset_barrier = @max(latest_asset_barrier, entry.barrier);
+        const cycle: ?CycleFact = if (shard.decision_domain_identity == 0) null else blk: {
+            const first_sequence = std.math.cast(u64, refs.cycle.identity) orelse return error.NotSent;
+            const cycle = shard.cycles.find(outbox_command.strategy_instance, first_sequence) orelse return error.NotSent;
+            const fact = shard.trace.factAt(cycle.fact_sequence) orelse return error.NotSent;
+            const owns_pair = for (cycle.members[0..cycle.count]) |member| {
+                if (member.account == refs.exchange_account and member.instrument == outbox_command.instrument) break true;
+            } else false;
+            break :blk .{ .portfolio = cycle.portfolio, .fact = fact, .owns_pair = owns_pair };
+        };
+        return .{
+            .command = outbox_command,
+            .order = .{
+                .id = order.id,
+                .exchange_account = order.exchange_account,
+                .portfolio = order.portfolio,
+                .strategy_instance = order.strategy_instance,
+                .instrument = order.instrument,
+                .revision = order.revision,
+                .predecessor_order_id = order.predecessor_order_id,
+                .state = order.state,
+                .reservation = order.reservation,
+                .reservation_active = order.reservation_active,
+                .last_reconciliation_id = order.last_reconciliation_id,
+            },
+            .origin = try commandOrigin(shard, outbox_command, simulation),
+            .history_origin = try historyBindingOrigin(shard, simulation),
+            .history_root = shard.business_history_root,
+            .domain = shard.decision_domain_identity,
+            .deployment_digest = if (shard.deployment.header) |header| header.expected_digest else @splat(0),
+            .barrier = shard.authoritativeBarrier(),
+            .cycle = cycle,
+            .risk_decision = shard.trace.factAt(outbox_command.risk_decision_identity) orelse return error.NotSent,
+            .risk_reservation = shard.trace.factAt(outbox_command.reservation_identity) orelse return error.NotSent,
+            .authority = try shard.currentDispatchAuthorityRefsForStrategy(outbox_command.instrument, outbox_command.strategy_instance),
+            .fencing_token = shard.fencing_token,
+            .effective_trading_authority = shard.operational_state.effectiveTradingAuthority(),
+            .position = shard.currentNetExchangePosition(outbox_command.instrument) orelse return error.NotSent,
+            .instrument = instrument,
+            .latest_asset_barrier = latest_asset_barrier,
+            .settlement_available = shard.economic_fault_count == 0 and !shard.recovery_admission_pending and !shard.oms.recovery_only and
+                !shard.asset_configuration_failed and shard.settlementConsumersCompatible(outbox_command.instrument),
+            .market_healthy = if (shard.canonical_market.get(outbox_command.instrument)) |market| market.health == .healthy else false,
+            .native_cash = if (outbox_command.operation == .cancel) null else shard.currentNativeRiskCash(outbox_command.instrument) catch null,
+            .committed_requirement = if (outbox_command.operation == .cancel) null else requirement: {
+                const reservation = shard.activeReservationAtoms() catch break :requirement null;
+                break :requirement std.math.add(i128, reservation, shard.economic_projection.exchange.margin_atoms) catch null;
+            },
+            .history_blocked = shard.pending_history_candidate != null or shard.pending_safety_history_candidate != null or
+                shard.deferred_history_admission_count != 0 or shard.oms.capacity_pressure,
+            .risk_lease_atoms = shard.risk_lease_atoms,
+            .risk_lease_valid_through_barrier = shard.risk_lease_valid_through_barrier,
+        };
+    }
+};
+
 pub const DispatchEvidence = struct {
     proof: DispatchProof,
     outcome: enum { accepted, resolved_unknown },
@@ -613,29 +733,33 @@ pub const Gateway = struct {
             try sourceOrigin(shard, route.environment == .simulation)
         else
             return error.InvalidAuthorityFacts;
+        try self.observeSourceAuthority(origin, shard.authoritativeBarrier(), facts);
+    }
+
+    fn observeSourceAuthority(self: *Gateway, origin: DispatchOrigin, source_barrier: u64, facts: AuthorityFacts) !void {
         if (self.originAuthorityIndex(origin)) |index| {
             const current = self.origin_authority[index].authority;
-            if (shard.authoritativeBarrier() < self.origin_authority[index].source_barrier or facts.authority_barrier < current.authority_barrier or facts.fencing_token < current.fencing_token) return error.StaleAuthorityFacts;
+            if (source_barrier < self.origin_authority[index].source_barrier or facts.authority_barrier < current.authority_barrier or facts.fencing_token < current.fencing_token) return error.StaleAuthorityFacts;
         }
         const previous_source_barrier = if (self.originAuthorityIndex(origin)) |index| self.origin_authority[index].source_barrier else 0;
         // Permission caches follow the verified current source; dispatch evidence remains pinned independently.
         var index: usize = 0;
         while (index < self.reservation_count) {
             const fact = self.reservations[index];
-            if (std.meta.eql(fact.origin, origin) and (fact.barrier < facts.authority_barrier or shard.authoritativeBarrier() > previous_source_barrier)) {
+            if (std.meta.eql(fact.origin, origin) and (fact.barrier < facts.authority_barrier or source_barrier > previous_source_barrier)) {
                 self.removeReservation(origin, fact.identity);
             } else index += 1;
         }
         index = 0;
         while (index < self.exchange_position_count) {
             const fact = self.exchange_positions[index];
-            if (std.meta.eql(fact.origin, origin) and (fact.barrier < facts.authority_barrier or shard.authoritativeBarrier() > previous_source_barrier)) {
+            if (std.meta.eql(fact.origin, origin) and (fact.barrier < facts.authority_barrier or source_barrier > previous_source_barrier)) {
                 self.exchange_position_count -= 1;
                 std.mem.copyForwards(ExchangePositionFact, self.exchange_positions[index..self.exchange_position_count], self.exchange_positions[index + 1 .. self.exchange_position_count + 1]);
             } else index += 1;
         }
         try self.observeAuthorityForOrigin(origin, facts);
-        self.origin_authority[self.originAuthorityIndex(origin).?].source_barrier = shard.authoritativeBarrier();
+        self.origin_authority[self.originAuthorityIndex(origin).?].source_barrier = source_barrier;
     }
 
     fn observeAuthorityForOrigin(self: *Gateway, origin: DispatchOrigin, facts: AuthorityFacts) !void {
@@ -720,7 +844,7 @@ pub const Gateway = struct {
     /// The public order path takes an actual shard outbox identity. The caller
     /// cannot supply missing capability, rules, config, lease or deadline data.
     pub fn sendFromShard(self: *Gateway, shard: *const trading.TradingShard, command_id: u64, now_monotonic_ns: u64) !venue.SendResult {
-        return self.sendPrepared(try self.prepareDispatch(shard, command_id, now_monotonic_ns));
+        return self.sendPrepared(try self.prepareDispatch(shard, command_id, now_monotonic_ns), false);
     }
 
     /// One bounded turn, with results indexed by the original requests. Callers
@@ -821,63 +945,75 @@ pub const Gateway = struct {
             const account_command = shard.oms.findCommand(command_id) orelse return error.NotSent;
             if (account_command.authority.exchange_account != shard.primary_account_identity) return self.prepareFromAccount(shard, account_command, command_id, now_monotonic_ns);
         }
+        const outbox_command = shard.oms.findCommand(command_id) orelse return error.NotSent;
+        const route = self.routeFor(outbox_command.authority.exchange_account) orelse return error.NotSent;
+        const source = CommittedCommand.fromAccount(shard, outbox_command, route.environment == .simulation) catch return error.NotSent;
+        return self.prepareCommitted(&source, now_monotonic_ns);
+    }
+
+    /// The trusted role delivers Writer facts, then the Gateway proves a send
+    /// against its own route and durable dispatch state.
+    pub fn sendCommittedSimulation(self: *Gateway, source: *const CommittedCommand, now: u64) !venue.SendResult {
+        const outbox_command = source.command;
+        const route = self.routeFor(source.origin.account) orelse return error.NotSent;
+        if (route.environment != .simulation or source.domain == 0) return error.NotSent;
+        try self.observeSourceAuthority(source.origin, source.barrier, .{
+            .account = source.origin.account,
+            .effective_trading_authority = source.effective_trading_authority,
+            .reservation_identity = outbox_command.reservation_identity,
+            .reservation = source.order.reservation,
+            // Simulation has no external live lease. Each command still has
+            // its own deadline, checked by prepareCommitted and sendProofInternal.
+            .primary_lease_expires_at_monotonic_ns = std.math.maxInt(u64),
+            .fencing_token = source.fencing_token,
+            .exchange_position = source.position,
+            .authority_barrier = source.barrier,
+        });
+        return self.sendPrepared(try self.prepareCommitted(source, now), true);
+    }
+
+    fn prepareCommitted(self: *Gateway, source: *const CommittedCommand, now_monotonic_ns: u64) !DispatchProof {
         const committed = self.durable_dispatch orelse return error.NotSent;
         if (committed.store.safetyGate() != .open or now_monotonic_ns == 0)
             return error.NotSent;
-        var command_value: ?oms.Command = null;
-        for (shard.oms.command_history[0..shard.oms.command_history_count]) |known| {
-            if (known.command_id == command_id) {
-                command_value = known;
-                break;
-            }
-        }
-        const oms_command = command_value orelse return error.NotSent;
-        const active_assets = shard.activatedAssets();
-        if (oms_command.operation != .cancel) for (active_assets.entries[0..active_assets.count]) |entry| {
-            if (entry.barrier > oms_command.risk_decision_identity) return error.NotSent;
-        };
-        if ((shard.economic_fault_count != 0 or shard.recovery_admission_pending or shard.oms.recovery_only or
-            shard.asset_configuration_failed or !shard.settlementConsumersCompatible(oms_command.instrument)) and oms_command.operation != .cancel) return error.NotSent;
+        const oms_command = source.command;
         const refs = oms_command.authority;
-        if (shard.decision_domain_identity != 0) {
-            const anchor = self.deployment_anchor orelse return error.NotSent;
-            if (!std.mem.eql(u8, &anchor, &refs.configuration_digest)) return error.NotSent;
-            if (refs.decision_domain != shard.decision_domain_identity or !std.mem.eql(u8, &refs.configuration_digest, &shard.deployment.header.?.expected_digest) or refs.cycle.version != 1) return error.NotSent;
-            const first_sequence = std.math.cast(u64, refs.cycle.identity) orelse return error.NotSent;
-            const cycle = shard.cycles.find(oms_command.strategy_instance, first_sequence) orelse return error.NotSent;
-            if (cycle.fact_sequence != refs.cycle.barrier or cycle.portfolio != refs.virtual_portfolio) return error.NotSent;
-            const fact = shard.trace.factAt(cycle.fact_sequence) orelse return error.NotSent;
-            if (fact.kind != .cycle_occupied or fact.identity != first_sequence) return error.NotSent;
-            var owns = false;
-            for (cycle.members[0..cycle.count]) |member| if (member.account == refs.exchange_account and member.instrument == oms_command.instrument) {
-                owns = true;
-                break;
-            };
-            if (!owns) return error.NotSent;
-        }
-        if (!refs.complete() or refs.exchange_account != shard.exchange_account_identity or
-            refs.virtual_portfolio != orderPortfolio(shard, oms_command.order_id) or refs.deadline_barrier > shard.authoritativeBarrier() or
-            oms_command.risk_decision_identity == 0 or oms_command.reservation_identity == 0 or
-            oms_command.risk_decision_identity >= oms_command.reservation_identity or oms_command.reservation_identity > shard.authoritativeBarrier())
+        const order = source.order;
+        const instrument = source.instrument;
+        if (oms_command.operation != .cancel and
+            (source.latest_asset_barrier > oms_command.risk_decision_identity or !source.settlement_available))
             return error.NotSent;
-        const decision = shard.trace.factAt(oms_command.risk_decision_identity) orelse return error.NotSent;
-        const reservation_fact = shard.trace.factAt(oms_command.reservation_identity) orelse return error.NotSent;
-        if (decision.kind != .risk_accepted or reservation_fact.kind != .risk_reservation_created or
+        if (source.domain != 0) {
+            const anchor = self.deployment_anchor orelse return error.NotSent;
+            const cycle = source.cycle orelse return error.NotSent;
+            if (refs.decision_domain != source.domain or refs.cycle.version != 1 or
+                !std.mem.eql(u8, &anchor, &refs.configuration_digest) or
+                !std.mem.eql(u8, &anchor, &source.deployment_digest) or
+                cycle.fact.sequence != refs.cycle.barrier or cycle.fact.sequence > source.barrier or
+                cycle.portfolio != refs.virtual_portfolio or cycle.fact.kind != .cycle_occupied or
+                cycle.fact.identity != refs.cycle.identity or !cycle.owns_pair or
+                order.exchange_account != refs.exchange_account or order.portfolio != refs.virtual_portfolio)
+                return error.NotSent;
+        }
+        if (!refs.complete() or refs.exchange_account != source.origin.account or
+            refs.virtual_portfolio != source.origin.portfolio or refs.deadline_barrier > source.barrier or
+            source.position.instrument != oms_command.instrument or instrument.instrument != oms_command.instrument or
+            order.id != oms_command.order_id or order.strategy_instance != oms_command.strategy_instance or
+            (oms_command.portfolio != 0 and oms_command.portfolio != refs.virtual_portfolio) or
+            oms_command.risk_decision_identity == 0 or oms_command.reservation_identity == 0 or
+            oms_command.risk_decision_identity >= oms_command.reservation_identity or oms_command.reservation_identity > source.barrier)
+            return error.NotSent;
+        const decision = source.risk_decision;
+        const reservation_fact = source.risk_reservation;
+        if (decision.sequence != oms_command.risk_decision_identity or reservation_fact.sequence != oms_command.reservation_identity or
+            decision.kind != .risk_accepted or reservation_fact.kind != .risk_reservation_created or
             decision.identity != oms_command.intent_sequence or reservation_fact.identity != oms_command.intent_sequence)
             return error.NotSent;
-        const order = shard.oms.orderById(oms_command.order_id) orelse return error.NotSent;
-        if (shard.decision_domain_identity != 0 and order.exchange_account != refs.exchange_account) return error.NotSent;
-        if (order.revision != oms_command.revision or order.instrument != oms_command.instrument or
-            order.predecessor_order_id != oms_command.predecessor_order_id or
-            order.state != switch (oms_command.operation) {
-                .place => oms.OrderState.pending_submit,
-                .amend => oms.OrderState.pending_amend,
-                .cancel => oms.OrderState.pending_cancel,
-            } or
+        if (!source.matchesPendingOrder() or
             (oms_command.operation != .cancel and (!order.reservation_active or
                 !std.meta.eql(order.reservation, oms_command.reservation))))
             return error.NotSent;
-        const latest = shard.currentDispatchAuthorityRefsForStrategy(oms_command.instrument, oms_command.strategy_instance) catch return error.NotSent;
+        const latest = source.authority;
         if (oms_command.operation != .cancel and !oms_command.portfolio_reduce_only and !oms_command.venue_reduce_only and
             refs.pair_approval_version != latest.pair_approval_version) return error.NotSent;
         if (!std.meta.eql(refs.trading_authorization, latest.trading_authorization) or
@@ -892,19 +1028,16 @@ pub const Gateway = struct {
             return error.NotSent;
         const route_index = self.routeIndex(refs.exchange_account) orelse return error.NotSent;
         const route = &self.routes[route_index];
-        const instrument = shard.registryInstrument(oms_command.instrument) orelse return error.NotSent;
         if (route.supported_products != 0 and route.supported_products & productMask(instrument.product) == 0)
             return error.NotSent;
-        if (oms_command.operation != .cancel and !oms_command.portfolio_reduce_only) {
-            const market = shard.canonical_market.get(oms_command.instrument) orelse return error.NotSent;
-            if (market.health != .healthy) return error.NotSent;
-        }
+        if (oms_command.operation != .cancel and !oms_command.portfolio_reduce_only and !source.market_healthy)
+            return error.NotSent;
         if (oms_command.operation != .cancel) {
             instrument.rules.price_constraints.validate(oms_command.limit_price.ticks, instrument.margin.price_tick_atoms, instrument.rules.price_atomic_scale) catch return error.NotSent;
             if (oms_command.market_protection_price) |price| instrument.rules.price_constraints.validate(price.ticks, instrument.margin.price_tick_atoms, instrument.rules.price_atomic_scale) catch return error.NotSent;
             if (!instrument.tradingAuthorization(oms_command.strategy_instance).enabled) return error.NotSent;
-            const native_cash = shard.currentNativeRiskCash(oms_command.instrument) catch return error.NotSent;
-            const committed_requirement = std.math.add(i128, shard.activeReservationAtoms() catch return error.NotSent, shard.economic_projection.exchange.margin_atoms) catch return error.NotSent;
+            const native_cash = source.native_cash orelse return error.NotSent;
+            const committed_requirement = source.committed_requirement orelse return error.NotSent;
             if (native_cash < @max(committed_requirement, oms_command.reservation.atoms)) return error.NotSent;
         }
         if (route.environment == .demo and instrument.product == .spot and instrument.rules.base_asset == 0)
@@ -920,9 +1053,9 @@ pub const Gateway = struct {
             (profile.supports_post_only and !route.capability.supports_post_only) or
             (profile.supports_market_protection and !route.capability.supports_market_protection))
             return error.NotSent;
-        const origin = commandOrigin(shard, oms_command, route.environment == .simulation) catch return error.NotSent;
-        if (self.archiveBindingIndex(historyBindingOrigin(shard, route.environment == .simulation) catch return error.NotSent)) |binding_index| {
-            const current_root = shard.business_history_root orelse return error.NotSent;
+        const origin = source.origin;
+        if (self.archiveBindingIndex(source.history_origin)) |binding_index| {
+            const current_root = source.history_root orelse return error.NotSent;
             const bound = self.archive_bindings[binding_index].root;
             if (!std.meta.eql(current_root.origin, bound.origin) or current_root.generation < bound.generation or
                 current_root.barrier < bound.barrier or (current_root.generation == bound.generation and !std.meta.eql(current_root, bound)))
@@ -930,17 +1063,16 @@ pub const Gateway = struct {
         }
         const authority_index = self.originAuthorityIndex(origin) orelse return error.NotSent;
         const authority = self.origin_authority[authority_index].authority;
-        if (authority.effective_trading_authority != shard.operational_state.effectiveTradingAuthority())
+        if (authority.effective_trading_authority != source.effective_trading_authority)
             return error.NotSent;
         const observed_position_index = self.exchangePositionIndex(origin, refs.exchange_account, oms_command.instrument) orelse return error.NotSent;
-        const source_position = shard.currentNetExchangePosition(oms_command.instrument) orelse return error.NotSent;
+        const source_position = source.position;
         if (!std.meta.eql(self.exchange_positions[observed_position_index].quantity, source_position))
             return error.NotSent;
         const increases_risk = oms_command.operation != .cancel and
             !genuinelyReduces(source_position.lots, oms_command.side, oms_command.quantity);
-        if (increases_risk and (shard.pending_history_candidate != null or shard.pending_safety_history_candidate != null or shard.deferred_history_admission_count != 0 or shard.oms.capacity_pressure)) return error.NotSent;
-        if (increases_risk and (shard.risk_lease_atoms <= 0 or
-            shard.risk_lease_valid_through_barrier < shard.authoritativeBarrier()))
+        if (increases_risk and (source.history_blocked or source.risk_lease_atoms <= 0 or
+            source.risk_lease_valid_through_barrier < source.barrier))
             return error.NotSent;
         const token = std.math.cast(u64, refs.primary_lease.identity) orelse return error.NotSent;
         if (token == 0 or token != authority.fencing_token or authority.authority_barrier == 0 or
@@ -979,7 +1111,7 @@ pub const Gateway = struct {
         return proof;
     }
 
-    fn sendPrepared(self: *Gateway, proof: DispatchProof) !venue.SendResult {
+    fn sendPrepared(self: *Gateway, proof: DispatchProof, check_live_clock: bool) !venue.SendResult {
         const origin = proof.origin;
         const refs = proof.command.authority;
         const command_id = proof.command.command_id;
@@ -1017,6 +1149,10 @@ pub const Gateway = struct {
             self.latchAccount(refs.exchange_account);
             return error.NotSent;
         };
+        if (check_live_clock and std.Io.Clock.awake.now(committed.io).nanoseconds > proof.context.dispatch_deadline_monotonic_ns) {
+            try self.markUncertain(proof);
+            return error.NotSent;
+        }
         const result = self.sendProofInternal(proof) catch {
             try self.markUncertain(proof);
             return error.NotSent;
@@ -1248,6 +1384,18 @@ pub const Gateway = struct {
         for (self.accepted_dispatches[0..self.accepted_dispatch_count], 0..) |dispatch, index|
             if (std.meta.eql(dispatch.origin, origin) and dispatch.account == account and dispatch.command_id == command_id) return index;
         return null;
+    }
+
+    /// An attempted send with no durable outcome can be reported to the
+    /// original Writer using the wire identity from the durable attempt.
+    pub fn uncertainClientOrderId(self: *const Gateway, source: *const CommittedCommand) ?canonical.ClientOrderId {
+        if (!source.matchesPendingOrder()) return null;
+        const index = self.uncertainIndex(source.origin, source.origin.account, source.command.command_id) orelse return null;
+        const attempt = self.uncertain_dispatches[index];
+        const proof = attempt.recovered_proof orelse return null;
+        var expected = source.command;
+        expected.client_order_id = attempt.client_order_id;
+        return if (std.meta.eql(expected, proof.command)) attempt.client_order_id else null;
     }
 
     pub fn acceptedClientOrderId(self: *const Gateway, account: canonical.ExchangeAccountIdentity, command_id: u64) ?canonical.ClientOrderId {

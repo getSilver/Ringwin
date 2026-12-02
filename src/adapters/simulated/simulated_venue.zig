@@ -170,6 +170,20 @@ pub const SimulatedVenue = struct {
         self.state = .stopped;
     }
 
+    /// Replace unforwarded simulated output after an uncertain dispatch.
+    pub fn unknownDispatch(self: *SimulatedVenue, first_sequence: u64, command_id: u64, client_order_id: canonical.ClientOrderId) !canonical.AdapterOutputBatch {
+        const binding = self.binding orelse return error.NotStarted;
+        self.pending = null;
+        self.next_event_identity = first_sequence;
+        var batch: canonical.AdapterOutputBatch = .{};
+        try self.append(&batch, binding, first_sequence, .{ .order_dispatch_result = .{
+            .command = command_id,
+            .client_order_id = client_order_id,
+            .state = .unknown,
+        } });
+        return batch;
+    }
+
     fn emitOrderCommand(self: *SimulatedVenue, batch: *canonical.AdapterOutputBatch, binding: Binding, request: canonical.OrderCommand) !void {
         if (self.order_observer) |observer| try observer.observe(observer.context, request);
         var command = request;

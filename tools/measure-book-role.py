@@ -21,6 +21,13 @@ from verify_production_venue_recovery import role, read_committed
 from venue_recovery import _receive
 from venue_dispatch import relay_committed_commands
 
+# TradingShard's stable journal EventKind values.
+HOST_ACTIVATED_FACT = 11
+ORDER_COMMAND_FACT = 26
+ORDER_DISPATCHED_FACT = 27
+FILL_FACT = 31
+ORDER_FILLED_FACT = 35
+
 spec = importlib.util.spec_from_file_location("raw_measurement", ROOT / "tools/measure-raw-market.py")
 raw_measurement = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(raw_measurement)
@@ -69,6 +76,21 @@ def send_frame(connection, frame):
     connection.sendall(struct.pack("<I", len(frame)) + frame)
 
 
+def count_facts(records, kind):
+    return sum(struct.unpack_from("<H", row)[0] == kind for row in records)
+
+
+def wait_for_facts(connection, cursor, kind, count):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        cursor, records = read_committed(connection, cursor)
+        count -= count_facts(records, kind)
+        if count <= 0:
+            return cursor
+        time.sleep(0.001)
+    raise RuntimeError(f"Writer did not commit fact kind {kind}")
+
+
 def replay(connection, node, frames, speed, gateway):
     queue = deque()
     ready = Condition()
@@ -115,13 +137,21 @@ def replay(connection, node, frames, speed, gateway):
                     raise RuntimeError("unexpected Engine acknowledgment")
                 barriers.append(barrier)
             finished = time.monotonic_ns()
+            candidate_committed = None
+            candidate_barrier = None
             receipts = None
-            if index == 4 and gateway is not None:
-                relay_committed_commands(connection, gateway, (1, 2))
-                receipts = time.monotonic_ns()
+            if index == 4:
+                candidate_barrier = wait_for_facts(connection, barriers[0], ORDER_COMMAND_FACT,
+                                                   1 if gateway is None else 2)
+                candidate_committed = time.monotonic_ns()
+                if gateway is not None:
+                    relay_committed_commands(connection, gateway, (1, 2))
+                    receipts = time.monotonic_ns()
             samples.append(dict(raw_sha256=frame["raw_sha256"], frame=index, barriers=barriers,
                                 enqueued_ns=enqueued, started_ns=started, normalized_ns=normalized,
-                                finished_ns=finished, receipts_committed_ns=receipts))
+                                finished_ns=finished, candidate_committed_ns=candidate_committed,
+                                candidate_barrier=candidate_barrier,
+                                receipts_committed_ns=receipts))
     finally:
         thread.join()
     return samples, high_water, capacity
@@ -194,7 +224,7 @@ def main():
             send_frame(connection, b"")
             if _receive(connection, 1) != b"R":
                 raise RuntimeError("Engine rejected archived Book prefix")
-            cursor, _ = read_committed(connection, cursor)
+            cursor = wait_for_facts(connection, cursor, HOST_ACTIVATED_FACT, 1)
             samples, high_water, capacity = replay(connection, node, frames[1:], args.speed, gateway)
             end, records = read_committed(connection, cursor)
             connection.sendall(b"D")
@@ -219,23 +249,28 @@ def main():
         if line.startswith("hot_path "):
             _, name, start, end_ns, _ = line.split()
             trace.append((name, int(start), int(end_ns)))
+    anchor = next(row for row in samples if row["candidate_committed_ns"] is not None)
     intents = [(start, finish) for name, start, finish in trace if name == "python_decision"
-               and any(row["normalized_ns"] <= start <= finish <= row["finished_ns"] for row in samples)]
+               and anchor["normalized_ns"] <= start <= finish <= anchor["candidate_committed_ns"]]
     if len(intents) != 1:
         raise RuntimeError(f"expected one timed candidate, received {len(intents)}")
     publish, validated = intents[0]
-    anchor = next(row for row in samples if row["normalized_ns"] <= publish <= row["finished_ns"])
     writer_start = min(start for name, start, _ in trace
                        if name == "engine_canonical_commit" and anchor["normalized_ns"] <= start <= publish)
     summary = dict(speed=args.speed, frames=len(samples), queue_high_water=high_water, queue_capacity=capacity,
                    first_barrier=cursor, last_barrier=end, committed_records=len(records),
                    frames_per_second=len(samples) * 1e9 / (samples[-1]["finished_ns"] - samples[0]["enqueued_ns"]),
-                   candidate_barrier=anchor["barriers"][-1], candidate_raw_sha256=anchor["raw_sha256"],
+                   candidate_barrier=anchor["candidate_barrier"], candidate_raw_sha256=anchor["raw_sha256"],
                    python_candidate_ms=(validated-publish)/1e6, writer_to_candidate_ms=(validated-writer_start)/1e6,
                    queue_wait_ms=raw_measurement.percentiles([r["started_ns"]-r["enqueued_ns"] for r in samples]),
                    ingress_to_canonical_ms=raw_measurement.percentiles([r["normalized_ns"]-r["started_ns"] for r in samples]),
                    canonical_to_ack_ms=raw_measurement.percentiles([r["finished_ns"]-r["normalized_ns"] for r in samples]))
     if args.dispatch:
+        dispatches = count_facts(records, ORDER_DISPATCHED_FACT)
+        fills = count_facts(records, FILL_FACT)
+        filled_orders = count_facts(records, ORDER_FILLED_FACT)
+        if dispatches != 2 or filled_orders != 2:
+            raise RuntimeError("Writer did not commit both simulated orders through their fills")
         lines = (root / "gateway.log").read_text().splitlines()
         drops = [line for line in lines if line.startswith("hot_path_dropped ")]
         if drops != ["hot_path_dropped 0"]:
@@ -252,7 +287,8 @@ def main():
         request_ns = int(request_ns)
         if signed_identity != identity or not (anchor["finished_ns"] <= ready_ns <= request_ns <= anchor["receipts_committed_ns"]):
             raise RuntimeError("encoded request and committed receipts did not match candidate timing")
-        summary.update(okx_request_path=path, okx_request_bytes=len(body.encode()),
+        summary.update(committed_dispatches=dispatches, committed_fills=fills, filled_orders=filled_orders,
+                       okx_request_path=path, okx_request_bytes=len(body.encode()),
                        okx_request_sha256=hashlib.sha256(body.encode()).hexdigest(),
                        okx_body_encode_ms=(ready_ns-int(start_ns))/1e6,
                        okx_fixture_sign_ms=(request_ns-int(sign_ns))/1e6,

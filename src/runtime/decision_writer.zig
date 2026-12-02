@@ -17,6 +17,25 @@ const safety_snapshot_reserve = 1024 * 1024;
 
 // Capacity of the opaque seed in a persisted private checkpoint bundle.
 pub const max_private_resume_bytes = 192 * 1024;
+const assets = @import("../trading/asset_registry.zig");
+pub const DispatchEvidence = struct {
+    source: execution.CommittedCommand,
+    assets: [assets.max_entries]?assets.Entry,
+    venue: canonical.VenueIdentity,
+    ingress_sequence: u64,
+};
+pub const DispatchGroup = struct {
+    stream: u64,
+    domain: u128,
+    deployment_digest: [32]u8,
+    barrier: u64,
+    members: [canonical.max_order_commands_per_batch]?struct {
+        command_id: u64,
+        evidence: ?DispatchEvidence,
+    } = @splat(null),
+};
+pub const max_dispatch_handoff_bytes = snapshot_codec.maxBareSize(DispatchGroup);
+
 pub const PrivateRecoveryBoundary = struct {
     schema: u16 = 1,
     decision_stream: u64,
@@ -1033,6 +1052,58 @@ pub const Owner = struct {
         if (committed.committed_barrier != barrier or committed.last_sequence != barrier)
             return error.DecisionLogUnavailable;
         return self.snapshotEvidence(shard, destination);
+    }
+
+    /// Export the selected outbox rows and their current source facts from one
+    /// durable cutoff. The transaction scratch is idle during this Writer turn.
+    pub fn committedSimulationDispatch(self: *Owner, ids: []const u64, destination: []u8) ![]const u8 {
+        const shard = try self.source();
+        if (self.hasPendingCheckpoint() or self.ingressRecoveryPending() or !shard.deployment.sealed or
+            shard.authoritativeBarrier() != self.decision_journal.last_sequence)
+            return error.DecisionLogUnavailable;
+        var group: DispatchGroup = .{
+            .stream = self.stream.id,
+            .domain = shard.decision_domain_identity,
+            .deployment_digest = shard.deployment.header.?.expected_digest,
+            .barrier = shard.authoritativeBarrier(),
+        };
+        if (ids.len == 0 or ids.len > group.members.len) return error.InvalidDispatchBatch;
+        for (ids, 0..) |id, index| {
+            if (id == 0 or std.mem.indexOfScalar(u64, ids[0..index], id) != null) return error.InvalidDispatchBatch;
+            group.members[index] = .{ .command_id = id, .evidence = self.simulatedCommandEvidence(shard, id) };
+        }
+        const encode_start = trace.stamp(self.io);
+        const bytes = try snapshot_codec.encodeBare(destination, &group);
+        trace.record(self.io, "dispatch_evidence_codec_encode", encode_start, bytes.len);
+        return bytes;
+    }
+
+    fn simulatedCommandEvidence(self: *Owner, shard: *const trading.TradingShard, id: u64) ?DispatchEvidence {
+        const outbox_command = shard.oms.findCommand(id) orelse return null;
+        const account = outbox_command.authority.exchange_account;
+        const deployed = shard.deployment.account(account) orelse return null;
+        if (deployed.environment != .simulation) return null;
+        const account_view = if (account == shard.primary_account_identity) shard else view: {
+            shard.copyAccountViewInto(&self.transaction_scratch, account) catch return null;
+            break :view &self.transaction_scratch;
+        };
+        const evidence = execution.CommittedCommand.fromAccount(account_view, outbox_command, true) catch return null;
+        if (evidence.origin.decision_stream != self.stream.id or evidence.history_origin.decision_stream != self.stream.id)
+            return null;
+        var ingress_sequence: u64 = 0;
+        for (shard.canonical_ingress_cursors[0..shard.canonical_ingress_cursor_count]) |cursor| {
+            if (cursor.scope.venue == deployed.venue and cursor.scope.account == account and cursor.identity.stream == 1)
+                ingress_sequence = @max(ingress_sequence, cursor.identity.sequence);
+        }
+        const registry = account_view.activatedAssets();
+        var result: DispatchEvidence = .{
+            .source = evidence,
+            .assets = @splat(null),
+            .venue = deployed.venue,
+            .ingress_sequence = ingress_sequence,
+        };
+        for (registry.entries[0..registry.count], 0..) |entry, index| result.assets[index] = entry;
+        return result;
     }
 
     /// A read-only, schema-checked copy for the execution role. The source

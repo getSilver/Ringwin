@@ -11,6 +11,8 @@ const simulated = @import("../adapters/simulated/simulated_venue.zig");
 const decision_writer = @import("decision_writer.zig");
 const production_engine = @import("production_engine.zig");
 const production_gateway = @import("production_gateway.zig");
+const canonical = @import("../model/canonical_event.zig");
+const snapshot_codec = @import("../persistence/snapshot_codec.zig");
 const dispatch_snapshot_limit = @import("../persistence/durable_store.zig").max_snapshot_bytes;
 
 pub const max_control_queue = 8;
@@ -20,7 +22,7 @@ pub const Role = enum { engine, market_feed, execution_gateway, telemetry, contr
 pub const Phase = enum { stopped, starting, ready, recovering, trading, draining, forced_stop, failed };
 pub const RolePhase = enum { stopped, starting, ready, recovering, draining, forced_stop, failed };
 pub const Venue = enum { simulated };
-pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', recover_venue = 'U', dispatch_snapshot = 'X', dispatch_committed = 'Y', take_order_query = 'J', query_committed_order = 'Z', settle_order_query = 'K' };
+pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', recover_venue = 'U', query_snapshot = 'X', dispatch_evidence = 'V', dispatch_committed = 'Y', take_order_query = 'J', query_committed_order = 'Z', settle_order_query = 'K' };
 pub const Status = enum(u8) { hello = 'H', ready = 'R', risk_enabled = 'A', draining = 'G', stopped = 'T', forced_stop = 'F', failed = 'X', recovery_only = 'V' };
 
 pub const BoundedQueue = struct {
@@ -542,7 +544,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 }
                 try output.interface.flush();
             },
-            .dispatch_snapshot => {
+            .query_snapshot => {
                 const current = if (live_engine) |*e| e else return error.EngineUnavailable;
                 if (draining or current.owner.hasPendingCheckpoint() or current.owner.ingressRecoveryPending())
                     return error.DecisionSnapshotUnavailable;
@@ -554,19 +556,46 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 try output.interface.writeAll(bytes);
                 try output.interface.flush();
             },
+            .dispatch_evidence => {
+                const active_engine = live_engine orelse return error.EngineUnavailable;
+                if (draining) return error.InvalidRoleTransition;
+                var ids: [canonical.max_order_commands_per_batch]u64 = undefined;
+                const count = try readFrameInt(&stream, init.io, u8);
+                if (count == 0 or count > ids.len) return error.InvalidDispatchBatch;
+                for (ids[0..count]) |*id| id.* = try readFrameInt(&stream, init.io, u64);
+                var storage: [decision_writer.max_dispatch_handoff_bytes]u8 = undefined;
+                const encode_start = trace.stamp(init.io);
+                const bytes = try active_engine.owner.committedSimulationDispatch(ids[0..count], &storage);
+                trace.record(init.io, "dispatch_evidence_encode", encode_start, bytes.len);
+                var output = stream.writer(init.io, &.{});
+                try output.interface.writeInt(u32, @intCast(bytes.len), .little);
+                try output.interface.writeAll(bytes);
+                try output.interface.flush();
+            },
             .dispatch_committed => {
                 const gateway = live_gateway orelse return error.ExecutionGatewayUnavailable;
                 if (draining) return error.InvalidRoleTransition;
-                const id = try readFrameInt(&stream, init.io, u64);
                 const size = try readFrameInt(&stream, init.io, u32);
-                if (id == 0 or size == 0 or size > dispatch_snapshot_limit) return error.InvalidDispatchSnapshot;
-                const snapshot = try init.gpa.alloc(u8, size);
-                defer init.gpa.free(snapshot);
+                var storage: [decision_writer.max_dispatch_handoff_bytes]u8 = undefined;
+                if (size == 0 or size > storage.len) return error.InvalidDispatchEvidence;
+                const bytes = storage[0..size];
                 const read_start = trace.stamp(init.io);
-                try readExact(&stream, init.io, snapshot);
-                trace.record(init.io, "snapshot_socket_read", read_start, size);
-                const batch = try gateway.dispatch(init.io, snapshot, id);
-                try business.writeBatch(stream, init.io, &batch);
+                try readExact(&stream, init.io, bytes);
+                trace.record(init.io, "dispatch_evidence_socket_read", read_start, size);
+                const decode_start = trace.stamp(init.io);
+                const group = try snapshot_codec.decodeBare(bytes, decision_writer.DispatchGroup);
+                const count = try gateway.acceptDispatchGroup(&group);
+                trace.record(init.io, "dispatch_evidence_decode", decode_start, size);
+                for (group.members[0..count]) |*entry| {
+                    const batch: canonical.AdapterOutputBatch = if (entry.*.?.evidence) |*evidence|
+                        gateway.dispatch(init.io, evidence) catch |err| rejected: {
+                            std.debug.print("committed dispatch {d}: {s}\n", .{ entry.*.?.command_id, @errorName(err) });
+                            break :rejected .{};
+                        }
+                    else
+                        .{};
+                    try business.writeBatch(stream, init.io, &batch);
+                }
             },
             .take_order_query => {
                 const current = if (live_engine) |*e| e else return error.EngineUnavailable;
