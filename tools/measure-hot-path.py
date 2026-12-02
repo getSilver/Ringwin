@@ -12,6 +12,7 @@ import platform
 import signal
 import subprocess
 import sys
+import tarfile
 from time import monotonic_ns
 
 
@@ -74,15 +75,26 @@ def main():
     parser.add_argument("ringwin", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--runs", type=int, default=20)
+    parser.add_argument("--source-archive", type=Path, help="git archive used to populate the working directory")
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be positive")
     scenario, ringwin = (path.resolve() for path in (args.scenario, args.ringwin))
     args.output.mkdir(parents=True)
     stages, sizes = defaultdict(list), []
+    if args.source_archive:
+        with tarfile.open(args.source_archive) as archive:
+            revision = archive.pax_headers["comment"]
+        worktree = None
+        source_archive_sha256 = hashlib.sha256(args.source_archive.read_bytes()).hexdigest()
+    else:
+        revision = capture(["git", "rev-parse", "HEAD"])
+        worktree = capture(["git", "status", "--porcelain"])
+        source_archive_sha256 = None
     metadata = dict(
-        revision=capture(["git", "rev-parse", "HEAD"]),
-        worktree=capture(["git", "status", "--porcelain"]),
+        revision=revision,
+        worktree=worktree,
+        source_archive_sha256=source_archive_sha256,
         os=platform.platform(),
         machine=platform.node(),
         logical_cpus=os.cpu_count(),
