@@ -180,6 +180,19 @@ def instance_frames(request, *, engine_session=False, opening_fees=None):
     bridge.write_frame(sys.stdout.buffer, bridge.HOST_HEARTBEAT, session, 2, struct.pack("<QQ", cursor, 0))
     batch, incoming, outgoing, callbacks, suppressed = 1, 3, 3, 0, 0
     subscriptions = {(s["event_type"], s["schema_version"]) for s in manifest["subscriptions"]}
+
+    def replay_event(record):
+        nonlocal callbacks
+        before = instance.next_intent_sequence
+        outputs = instance.on_event(api.Event(record.shard_sequence, record.event_type,
+                                              record.schema_version, record.payload))
+        if opening_fees is not None:
+            package.require(not outputs, "fee-checked strategy needs reconciled checkpoint before active replay")
+        count = api.validate_outputs(outputs, before, instance.next_intent_sequence, manifest, binding)
+        callbacks += 1
+        package.require(callbacks <= manifest["limits"]["max_warmup_events"], "warmup event budget exhausted")
+        return count
+
     while cursor < barrier:
         kind, actual, sequence, payload = yield
         package.require(kind == bridge.INPUT_BATCH and actual == session and sequence == incoming,
@@ -190,14 +203,7 @@ def instance_frames(request, *, engine_session=False, opening_fees=None):
             package.require(len(record.payload) <= manifest["limits"]["max_input_record_bytes"], "input capacity exceeded")
             if (record.event_type, record.schema_version) not in subscriptions:
                 continue
-            before = instance.next_intent_sequence
-            outputs = instance.on_event(api.Event(record.shard_sequence, record.event_type,
-                                                  record.schema_version, record.payload))
-            if opening_fees is not None:
-                package.require(not outputs, "fee-checked strategy needs reconciled checkpoint before active replay")
-            suppressed += api.validate_outputs(outputs, before, instance.next_intent_sequence, manifest, binding)
-            callbacks += 1
-            package.require(callbacks <= manifest["limits"]["max_warmup_events"], "warmup event budget exhausted")
+            suppressed += replay_event(record)
         cursor, batch, incoming = last, batch + 1, incoming + 1
         bridge.write_frame(sys.stdout.buffer, bridge.HOST_HEARTBEAT, session, outgoing,
                            struct.pack("<QQ", cursor, 0 if engine_session else suppressed))
@@ -279,6 +285,9 @@ def instance_frames(request, *, engine_session=False, opening_fees=None):
             package.require(len(record.payload) <= manifest["limits"]["max_input_record_bytes"], "input capacity exceeded")
             if (record.event_type, record.schema_version) not in subscriptions:
                 continue
+            if activation == 0 or record.shard_sequence < activation_barrier:
+                replay_event(record)
+                continue
             before = instance.next_intent_sequence
             previous = validated_snapshot(instance, manifest) if engine_session else None
             event = api.Event(record.shard_sequence, record.event_type, record.schema_version, record.payload)
@@ -290,8 +299,6 @@ def instance_frames(request, *, engine_session=False, opening_fees=None):
             outputs = (funded_callback(event, funds) if funds is not None and funded_callback is not None
                        else instance.on_event(event))
             api.validate_outputs(outputs, before, instance.next_intent_sequence, manifest, binding)
-            if activation == 0 or record.shard_sequence < activation_barrier:
-                continue
             if record.shard_sequence == activation_barrier:
                 package.require(record.event_type == 9 and all(type(o) is api.OrderQuery for o in outputs),
                                 "activation cutoff is read-only")

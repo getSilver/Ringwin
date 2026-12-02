@@ -464,8 +464,7 @@ fn restartHost(init: std.process.Init, path: []const u8, owner: *Owner, host: *f
         .strategy_cursor = host.cursor,
         .next_intent_sequence = next_intent_sequence,
     };
-    try host.process.requestCheckpoint(init.io, 2, metadata);
-    const checkpoint = try host.process.receiveCheckpoint(init.io, &checkpoint_storage);
+    const checkpoint = try host.readCheckpoint(init.io, 2, metadata, &checkpoint_storage);
     try root.writeFile(init.io, .{ .sub_path = "checkpoint.bin", .data = checkpoint });
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(checkpoint, &digest, .{});

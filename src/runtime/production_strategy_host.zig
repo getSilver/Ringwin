@@ -216,6 +216,12 @@ pub const Host = struct {
         }
     }
 
+    pub fn readCheckpoint(self: *Host, io: std.Io, identity: u64, metadata: checkpoints.Metadata, storage: []u8) ![]const u8 {
+        if (self.phase != .active or self.pending()) return error.InvalidState;
+        try self.pipe.process.requestCheckpoint(io, identity, metadata);
+        return self.pipe.process.receiveCheckpoint(io, storage);
+    }
+
     pub fn pending(self: *const Host) bool {
         return self.pipe.job != null;
     }
@@ -457,12 +463,13 @@ pub const Host = struct {
             const frame = output.bytes[0..output.len];
             const payload: ?trading.CorePayload = if (bridge.Gateway.isOrderQuery(frame)) blk: {
                 if (!publication.cycle_event or !self.order_queries_declared) return error.InvalidOrderQuerySource;
-                if (!caught_up) break :blk null;
                 const reference = self.gateway.authorizeCycleOrderReference(frame, received_ns) catch |err| switch (err) {
                     error.Stale => break :blk null,
                     else => return err,
                 };
-                try self.queueQuery(shard, reference.request);
+                // Bind the query to the delivered view. takeOrderQuery rechecks
+                // that the same order is still queryable in the current Writer.
+                try self.queueQuery(&self.replay.shard, reference.request);
                 break :blk null;
             } else if (bridge.Gateway.isOrderCancel(frame)) blk: {
                 if (publication.suppress or !publication.cycle_event or !self.order_cancels_declared) return error.InvalidOrderCancelSource;
@@ -600,7 +607,11 @@ const Delivery = struct {
             if (sequence <= self.host.cursor) continue;
             var payload: [event_capacity]u8 = undefined;
             var event = try self.project(record, input, instrument, had_depth, sequence, &payload);
-            if (event == null and (!self.suppress or self.activation != null) and self.subscribed(.cycle_projection)) {
+            // Cycle views describe the current cutoff, including all decisions
+            // committed from the previous ACK. Book observations keep every cutoff.
+            if (event == null and sequence == self.through and (!self.suppress or self.activation != null) and
+                self.subscribed(.cycle_projection))
+            {
                 if (try cycles.encode(&replay.shard, self.host.gateway.config.authorization.strategy_identity, self.activation != null, payload[0 .. payload.len - 192])) |projection_bytes| {
                     event = .{
                         .event_type = .cycle_projection,
