@@ -1,12 +1,48 @@
 # 02 Linux 热路径量测记录
 
+## 目标 Linux 复跑（2026-12-02）
+
+通过 SSH 在 `8.133.180.119` 的私有目录 `/tmp/rw02.zZE5oS` 执行。目标为 Debian 11 / Linux 5.10.0-15-amd64 / x86_64，状态和 ELF 均落在 `/dev/vda1` 的 ext4。机器为 Intel(R) Xeon(R) Platinum，2 个逻辑 CPU，1740 MiB 内存，无 swap。以 root 控制现有 role，栈上限 512 MiB。Python 3.9.2、SQLite 3.34.1、cryptography 44.0.3，Python 依赖仅放在本次目录。
+
+运行包含一次单轮验收和二十轮采样。两个 ELF 的哈希与下方固定版本一致。运行归档包含采样脚本更新 `d9539149d1a75be3fccf17f394f9e39b60a0ab19`，SHA-256 为 `fe843913622fee9ec499a847937a92bcb36e69bd03374329d9b6797e7198651a`。用 `git archive -o source.tar.gz <运行归档提交>` 导出，解压到工作目录，脚本附加 `--source-archive /path/to/source.tar.gz` 即可在无 Git 目标机复跑。
+
+20 轮均验证现有模拟开平仓生命周期及回报提交，采样丢失为零。有效窗口累计 203.632 s，总耗时 486.272 s。120 个规范 trade、80 条命令，分别为 0.59 条 trade/s 和 0.39 条命令/s。快照为 3,802,434–3,812,629 字节，共 80 样本。窗口包含两组串行派发与中间 checkpoint。
+
+| 区间 | 样本数 | p50（ms） | p99（ms） | p99.9（ms） |
+| --- | ---: | ---: | ---: | ---: |
+| CoreDecisionLatency · 有候选的规范 trade | 40 | 130.503 | 2152.908 | 2152.908 |
+| CoreDecisionLatency · 无意图，至 Writer/Host 完成 | 80 | 100.553 | 145.053 | 145.053 |
+| PythonDecisionLatency · pipe 发布至末个候选验证 | 40 | 8.350 | 34.690 | 34.690 |
+| 规范 trade 至发送前持久屏障 | 80 | 2876.680 | 4462.002 | 4462.002 |
+| 规范 trade 提交 | 120 | 61.445 | 71.174 | 71.401 |
+| Host pipe 发布至 ACK | 760 | 1.096 | 42.793 | 44.920 |
+| Writer 候选复制 | 1220 | 27.444 | 33.043 | 45.134 |
+| Writer 日志扫描与追加 | 1220 | 4.166 | 23.653 | 40.552 |
+| Writer 同步提交 | 1220 | 3.358 | 4.926 | 23.523 |
+| 快照复制、封存与编码 | 80 | 63.081 | 73.819 | 73.819 |
+| 完整快照 Unix socket 传输 | 80 | 8.942 | 10.621 | 10.621 |
+| 快照 socket 写入 | 80 | 8.918 | 10.547 | 10.547 |
+| 快照 socket 读取 | 80 | 4.027 | 4.989 | 4.989 |
+| Gateway 快照解码及恢复检查 | 80 | 105.946 | 148.035 | 148.035 |
+| Gateway 路由与权威视图准备 | 80 | 42.606 | 76.099 | 76.099 |
+| Gateway 发送前追加与同步提交 | 80 | 6.298 | 29.333 | 29.333 |
+| Gateway accepted 提交 | 80 | 5.960 | 8.013 | 8.013 |
+| 快照开始传输至收到回报 | 80 | 202.498 | 264.621 | 264.621 |
+| Writer 回报提交 | 80 | 1112.580 | 1288.308 | 1288.308 |
+
+第 5 条开仓 trade 的决策 p50 为 126.084 ms，第 6 条平仓 trade 为 2110.386 ms。最慢平仓样本的 2152.908 ms 中，规范 trade 提交耗时 62.334 ms，提交完成到 pipe 写入前耗时 2083.421 ms，pipe 发布到候选验证耗时 7.153 ms。当前插桩把这段尾延迟定位在写入 pipe 前，区间内部仍待细分。
+
+小样本区间的 p99.9 等于样本最大值。快照 socket 写入与读取区间重叠，端到端传输使用配对后的行。积压只有负载提供的界限，单次投放一个输入，每个意图组两个命令，最多一个在途派发。运行队列水位和开环饱和能力仍无样本。Writer 及 Host 管理仍在协调器内，Book 在计时前加载，原始接收、规范化、实时盘口更新到候选和真实 Venue 报文序列化均未覆盖。InternalOrderLatency 无有效样本，表中的发送前持久屏障只供模拟派发复测。
+
+原始记录下载到本地 `.scratch/build/hot-path/target-baseline-trace.log`，SHA-256 为 `b5077dd1153f60fde54cdfc23eecdd92ad5bf154368fbbadb27070e2df4fcf9c`。同目录含 `target-baseline-summary.json` 和 `target-baseline-environment.json`。
+
 ## 版本与构建
 
-- 源码基点 `6a27940e2801ff34a4eaed76b2d7b8eda6ba5fe5`。被测插桩源码 `338824deb5d5bbf9c508b624f75c52c365c607f2`。两个入口的 Zig 源码来自同一版本，Python 运行目录使用该版本的干净 checkout。
+- 源码基点 `6a27940e2801ff34a4eaed76b2d7b8eda6ba5fe5`。被测插桩源码 `338824deb5d5bbf9c508b624f75c52c365c607f2`。两个入口的 Zig 源码和 Python 运行代码均固定在该版本，目标机的归档加入后续报告和量测脚本更新。
 - Windows Zig `0.17.0-dev.315+5b647b792` 交叉构建，目标 `x86_64-linux-gnu`，`ReleaseSafe`，链接栈设置 64 MiB。只构建下列两个入口。
 - ELF SHA-256：`ringwin` 为 `d13f614903bc6f621aa37e58406018f74f091e82ed4ea88e7ea4147939bb4774`，`scenario` 为 `6aec7bee105d9c0c6dd2dcb25d37b39d54831a96baa41b7695df7fb577d43e06`。
 - 2026-12-02 本地运行环境为 WSL1，Ubuntu 20.04.3，Linux `4.4.0-17763-Microsoft`，x86_64，i5-4200U（2 核、4 线程），约 8 GiB 内存。场景状态目录位于 WSL `lxfs`，ELF 从 Windows D 盘 `drvfs` 启动。尝试默认 8 MiB 栈及 WSL root 下的 512 MiB 栈。隔离 CPython 3.11.11 使用 SQLite 3.45.3、OpenSSL 3.5.9、cryptography 44.0.3。
-- 历史开发验证目标 Debian 11 / ext4 拒绝本次 SSH 公钥登录（`Permission denied (publickey,password)`），本次无该目标的运行证据。
+- 历史开发验证目标 Debian 11 / ext4 拒绝本次 SSH 公钥登录（`Permission denied (publickey,password)`），该次尝试未取得目标机证据，上方密码登录复跑已补齐本负载的目标机样本。
 
 ## 固定输入和取样口径
 
@@ -16,7 +52,7 @@
 
 Writer 使用 Linux 文件 DurableStore 决策流，Gateway 使用自己的文件 DurableStore 控制流。Writer 同步提交后才取得可发布状态。Gateway 先追加并同步提交 send attempt，调用 SimulatedVenue，随后提交 accepted 记录。文件适配器执行 segment 和 manifest 同步，manifest 通过 rename 发布并同步目录。WSL1 的目录同步可能沿用文件适配器现有的 `sync()` 兼容分支。节点断电耐久性未量测。
 
-## 采样范围与本次结果
+## WSL1 尝试与覆盖范围
 
 | 区间 | 有效场景的样本口径 | 本次 |
 | --- | --- | --- |

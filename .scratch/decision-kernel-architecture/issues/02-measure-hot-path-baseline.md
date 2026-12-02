@@ -16,11 +16,12 @@ Parent: [模块地图](../map.md) · [原规格](01-decision-kernel-architecture
 
 ## 验收条件
 
-- [ ] 基线记录源码版本、构建、目标平台、机器、文件系统、执行环境、输入负载、并发度、持续时间及持久化合同。
+- [x] 基线记录源码版本、构建、目标平台、机器、文件系统、执行环境、输入负载、并发度、持续时间及持久化合同。
 - [ ] 报告给出 CoreDecisionLatency、PythonDecisionLatency 和 InternalOrderLatency 各自可用的样本范围，以及 p50、p99、p99.9、吞吐和积压。缺失的量测区间明确记录。
 - [ ] 分段记录接收与规范化、Book 到意图、Python 等待、Writer 候选复制与日志扫描及同步提交、快照大小与编解码和传输、Gateway 恢复及发送前提交。基线版本固定，可供改动后用同一负载复测。
 
 ## 实施记录
 
-已交付定向构建、分段采样与复跑脚本。目标 Linux 登录被拒绝，本地 WSL1 运行未取得完整样本。
-验收条件仍待验证。参见[量测记录与复跑命令](../hot-path-baseline.md)。
+目标 Debian 11 / ext4 完成一次单轮验收和二十轮固定负载量测，取得分段耗时与串行吞吐。
+独立 MarketFeed / Engine 角色、实时 Book 到候选、真实订单报文端点和队列水位仍缺本负载证据，
+工单保留在 Frontier。参见[量测记录与复跑命令](../hot-path-baseline.md)。
