@@ -1,5 +1,6 @@
 //! Execution role for committed DecisionDomain commands in a simulation deployment.
 const std = @import("std");
+const trace = @import("hot_path_trace.zig");
 const canonical = @import("../model/canonical_event.zig");
 const durable = @import("../persistence/durable_store.zig");
 const execution = @import("../execution/execution_gateway.zig");
@@ -80,9 +81,12 @@ pub const GatewayRole = struct {
     }
 
     pub fn dispatch(self: *GatewayRole, io: std.Io, snapshot: []const u8, id: u64) !canonical.AdapterOutputBatch {
+        const restore_start = trace.stamp(io);
         const barrier = try self.restoreCommitted(snapshot);
+        trace.record(io, "gateway_restore", restore_start, snapshot.len);
         const command = self.shard.oms.findCommand(id) orelse return error.UnknownCommand;
         const account = command.authority.exchange_account;
+        const route_start = trace.stamp(io);
         const index = try self.prepareRoute(command);
         const pos = self.view.currentNetExchangePosition(command.instrument) orelse return error.InvalidDispatchSnapshot;
         const monotonic = self.setReceiptTimes(io, index);
@@ -97,6 +101,7 @@ pub const GatewayRole = struct {
             .exchange_position = pos,
             .authority_barrier = barrier,
         });
+        trace.record(io, "gateway_route_authority", route_start, id);
         if (try self.gateway.sendFromShard(&self.shard, id, monotonic) != .accepted) return error.DispatchNotAccepted;
         var batch = (try self.adapters[index].adapter().tryDrain()) orelse return error.MissingVenueResult;
         for (batch.events[0..batch.len]) |*record| {

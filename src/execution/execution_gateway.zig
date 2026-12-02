@@ -2,6 +2,7 @@ const canonical = @import("../model/canonical_event.zig");
 const oms = @import("oms.zig");
 const venue = @import("venue_adapter.zig");
 const std = @import("std");
+const trace = @import("../runtime/hot_path_trace.zig");
 const trading = @import("../trading/trading_shard.zig");
 const shard_event = @import("../trading/trading_shard_event.zig");
 const durable = @import("../persistence/durable_store.zig");
@@ -990,6 +991,7 @@ pub const Gateway = struct {
         if (dispatchBudgetFull(self.accepted_dispatch_count, self.uncertain_dispatch_count)) return error.NotSent;
         var payload_buffer: [trading.journal.max_payload_size]u8 = undefined;
         const payload = snapshot_codec.encodeBare(&payload_buffer, proof) catch return error.NotSent;
+        const attempt_start = trace.stamp(committed.io);
         committed.store.append(committed.io, .{ .stream = committed.stream, .record = .{
             .type_id = dispatch_record_type,
             .schema_version = production_contract.journal_schema_version,
@@ -1010,6 +1012,7 @@ pub const Gateway = struct {
             try self.markUncertain(proof);
             return error.NotSent;
         };
+        trace.record(committed.io, "gateway_attempt_commit", attempt_start, command_id);
         self.durable_dispatch.?.next_sequence = std.math.add(u64, committed.next_sequence, 1) catch {
             self.latchAccount(refs.exchange_account);
             return error.NotSent;
@@ -1019,6 +1022,7 @@ pub const Gateway = struct {
             return error.NotSent;
         };
         if (result == .accepted) {
+            const accepted_start = trace.stamp(committed.io);
             self.commitDispatchRecord(accepted_record_type, proof.now_monotonic_ns, payload) catch {
                 const index = self.acceptedDispatchIndex(origin, refs.exchange_account, command_id).?;
                 self.accepted_dispatch_count -= 1;
@@ -1027,6 +1031,7 @@ pub const Gateway = struct {
                 try self.markUncertain(proof);
                 return error.NotSent;
             };
+            trace.record(committed.io, "gateway_accepted_commit", accepted_start, command_id);
         } else try self.markUncertain(proof);
         return result;
     }

@@ -1,5 +1,6 @@
 //! Formal engine delivery of committed Writer records to a locally provisioned StrategyHost.
 const std = @import("std");
+const trace = @import("hot_path_trace.zig");
 const lifecycle = @import("../strategy/strategy_host_lifecycle.zig");
 const bridge = @import("../strategy/strategy_host_gateway.zig");
 const checkpoints = @import("../strategy/strategy_host_recovery.zig");
@@ -524,10 +525,12 @@ const Delivery = struct {
         var bytes: [input_capacity]u8 = undefined;
         const timestamp = now(self.io);
         const batch = try self.host.gateway.encodeBatch(&bytes, self.host.process.next_input_batch, first, sequence, timestamp, events);
+        const publish = trace.stamp(self.io);
         try self.host.process.sendInput(self.io, batch, timestamp);
         try self.host.gateway.recordPublished(self.host.process.next_input_batch - 1, sequence, timestamp);
         const cycle_event = events.len == 1 and events[0].event_type == .cycle_projection;
         const outputs = try self.host.process.receiveBatchAck(self.io, now(self.io), if (self.suppress and !cycle_event) 0 else output_limit);
+        trace.record(self.io, "host_pipe_ack", publish, outputs);
         if (self.suppress and sequence == self.host.gateway.config.authorization.activation_barrier)
             try self.host.gateway.activate(&self.owner.shard, &self.owner.decision_journal);
         self.output_count = 0;
@@ -550,6 +553,8 @@ const Delivery = struct {
                 self.output_count += 1;
             }
         }
+        if (self.output_count != 0)
+            trace.record(self.io, "python_decision", publish, self.output_count);
         self.host.gateway.retainLatestPublication();
         self.host.delivered_events += events.len;
         self.host.cursor = sequence;

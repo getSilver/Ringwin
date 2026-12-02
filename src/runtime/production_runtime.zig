@@ -4,6 +4,7 @@
 //! remain outside the engine process.
 
 const std = @import("std");
+const trace = @import("hot_path_trace.zig");
 const builtin = @import("builtin");
 const business = @import("../testing/support/linux_role_business.zig");
 const simulated = @import("../adapters/simulated/simulated_venue.zig");
@@ -300,6 +301,8 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
     else
         null;
     defer if (live_gateway) |gateway| gateway.close(init);
+    if (live_gateway != null) trace.begin(init);
+    defer trace.finish(init);
     try installTermHandler();
     const address = try std.Io.net.UnixAddress.init(socket_path);
     std.Io.Dir.cwd().deleteFile(init.io, socket_path) catch |err| switch (err) {
@@ -539,7 +542,9 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 if (id == 0 or size == 0 or size > dispatch_snapshot_limit) return error.InvalidDispatchSnapshot;
                 const snapshot = try init.gpa.alloc(u8, size);
                 defer init.gpa.free(snapshot);
+                const read_start = trace.stamp(init.io);
                 try readExact(&stream, init.io, snapshot);
+                trace.record(init.io, "snapshot_socket_read", read_start, size);
                 const batch = try gateway.dispatch(init.io, snapshot, id);
                 try business.writeBatch(stream, init.io, &batch);
             },

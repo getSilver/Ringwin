@@ -2,6 +2,7 @@
 //! share one committed decision stream before the Gateway may observe state.
 
 const std = @import("std");
+const trace = @import("../hot_path_trace.zig");
 const durable = @import("../../persistence/durable_store.zig");
 const journal = @import("../../persistence/journal.zig");
 const trading = @import("../../trading/trading_shard.zig");
@@ -699,9 +700,11 @@ pub const Owner = struct {
 
     // History staging finishes before this single-writer scratch is reused.
     noinline fn applyCommittedCandidate(self: *Owner, input: trading.CanonicalEvent) !?trading.OrderCommand {
+        const copy_start = trace.stamp(self.io);
         const candidate = &self.transaction_scratch;
         @memcpy(std.mem.asBytes(candidate), std.mem.asBytes(&self.shard));
         var candidate_journal = self.decision_journal;
+        trace.record(self.io, "writer_candidate_copy", copy_start, 0);
         const before = candidate_journal.last_sequence;
         var rejected: ?anyerror = null;
         const command = trading.applyStableOnCandidate(candidate, &self.shard, &candidate_journal, input) catch |err| blk: {
@@ -719,6 +722,7 @@ pub const Owner = struct {
             self.closeAdmission();
             return error.PrivateRecoveryCapacity;
         };
+        const scan_start = trace.stamp(self.io);
         var reader = journal.Reader.init(candidate_journal.bytes()) catch {
             self.closeAdmission();
             return error.DecisionLogUnavailable;
@@ -735,10 +739,13 @@ pub const Owner = struct {
                 };
             },
         };
+        trace.record(self.io, "writer_scan_append", scan_start, candidate_journal.last_sequence - before);
+        const commit_start = trace.stamp(self.io);
         self.store.commit(self.io, self.stream, candidate_journal.last_sequence) catch {
             self.closeAdmission();
             return error.DecisionLogUnavailable;
         };
+        trace.record(self.io, "writer_sync_commit", commit_start, 0);
         @memcpy(std.mem.asBytes(&self.shard), std.mem.asBytes(candidate));
         self.decision_journal = candidate_journal;
         if (rejected) |err| return err;

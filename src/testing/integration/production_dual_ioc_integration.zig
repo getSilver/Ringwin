@@ -1,5 +1,6 @@
 //! Offline normal-cycle exercise of the formal Host and committed Writer.
 const std = @import("std");
+const trace = @import("../../runtime/hot_path_trace.zig");
 const builtin = @import("builtin");
 const engine = @import("../../runtime/production_engine.zig");
 const formal = @import("../../runtime/production_strategy_host.zig");
@@ -121,6 +122,9 @@ fn exercise(init: std.process.Init, python: []const u8, executable_gateway: ?[]c
         null;
     defer if (remote) |*process| process.close(init.io);
 
+    if (remote != null and !query) trace.begin(init);
+    defer trace.finish(init);
+    const window = trace.stamp(io);
     try store.dir.rename("fees-2.json", store.dir, "manual-fees.json", io);
     for (1..6) |step| {
         const approval_path = "approved-evaluations/98765.json";
@@ -177,6 +181,7 @@ fn exercise(init: std.process.Init, python: []const u8, executable_gateway: ?[]c
     else
         try fillPair(gpa, owner, gateway, &adapters, approved.request.legs, true);
 
+    trace.record(io, "scenario_window", window, 4);
     for (approved.request.legs) |leg| try accounts.reconcileDomainAccount(owner, leg.account, gateway);
     for (approved.request.legs, [_]u64{ 1, 3 }, [_]i128{ 394, 594 }) |leg, asset, expected| {
         const economics = &owner.shard.accountState(leg.account).?.economic_projection;
@@ -570,14 +575,19 @@ const RemoteGateway = struct {
         const first: u64 = if (reducing) 3 else 1;
         for (legs, 0..) |leg, index| {
             const order = owner.shard.oms.orderById(first + index).?;
+            const encode_start = trace.stamp(owner.io);
             const snapshot = try owner.committedSnapshot(storage);
+            trace.record(owner.io, "snapshot_encode", encode_start, snapshot.len);
+            const send_start = trace.stamp(owner.io);
             var writer = self.stream.writer(owner.io, &.{});
             try writer.interface.writeByte('Y');
             try writer.interface.writeInt(u64, first + index, .little);
             try writer.interface.writeInt(u32, @intCast(snapshot.len), .little);
             try writer.interface.writeAll(snapshot);
             try writer.interface.flush();
+            trace.record(owner.io, "snapshot_socket_write", send_start, snapshot.len);
             const batch = try business.readBatch(self.stream, owner.io);
+            trace.record(owner.io, "gateway_handoff_to_receipts", send_start, first + index);
             var lots: i128 = 0;
             var sequence: u64 = 0;
             for (batch.slice()) |record| {
@@ -594,10 +604,12 @@ const RemoteGateway = struct {
                 }
             }
             try std.testing.expectEqual(@as(i128, 10000), lots);
+            const receipt_start = trace.stamp(owner.io);
             owner.applyAdapterBatch(batch) catch |err| {
                 std.debug.print("routed receipt commit command={d} barrier={d}: {s}\n", .{ first + index, owner.shard.authoritativeBarrier(), @errorName(err) });
                 return err;
             };
+            trace.record(owner.io, "writer_receipt_commit", receipt_start, first + index);
             const state = owner.shard.accountState(leg.account).?;
             const position: i64 = if (reducing) 0 else if (index == 0) 10000 else -10000;
             try std.testing.expectEqual(position, state.economic_projection.portfolioLayer(10).?.positionForInstrument(leg.instrument).quantity);
@@ -676,8 +688,11 @@ fn publishTrade(owner: *Owner, host: *formal.Host, step: u64) !void {
         .source_time_utc_ns = at,
     } });
     scopeInstrument(&trade, 101, 1, 9000);
+    const decision_start = trace.stamp(owner.io);
     _ = try owner.apply(trade);
+    trace.record(owner.io, "canonical_trade_commit", decision_start, step);
     try host.pump(owner);
+    trace.record(owner.io, "trade_to_writer_and_host_complete", decision_start, step);
     try std.testing.expectEqual(owner.shard.authoritativeBarrier(), host.cursor);
 }
 
