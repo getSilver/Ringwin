@@ -273,6 +273,7 @@ const UncertainDispatch = struct {
     prior_reconciliation_id: u64 = 0,
     reconciliation_id: u64 = 0,
     reconciliation_status: ?oms.ReconciliationStatus = null,
+    attempt_confirmed: bool = true,
     recovered_proof: ?DispatchProof = null,
 };
 const DispatchResolution = struct {
@@ -629,6 +630,12 @@ pub const Gateway = struct {
         self.uncertain_dispatch_count += 1;
     }
 
+    fn markUncertainAfterFailedCommit(self: *Gateway, proof: DispatchProof) !void {
+        try self.markUncertain(proof);
+        const index = self.uncertainIndex(proof.origin, proof.context.account, proof.command.command_id).?;
+        self.uncertain_dispatches[index].attempt_confirmed = false;
+    }
+
     fn uncertainIndex(self: *const Gateway, origin: DispatchOrigin, account: canonical.ExchangeAccountIdentity, command_id: u64) ?usize {
         for (self.uncertain_dispatches[0..self.uncertain_dispatch_count], 0..) |known, index|
             if (std.meta.eql(known.origin, origin) and known.account == account and known.command_id == command_id) return index;
@@ -893,7 +900,7 @@ pub const Gateway = struct {
             const payload = snapshot_codec.encodeBare(&bytes, proof) catch continue;
             self.commitDispatchRecord(dispatch_record_type, proof.now_monotonic_ns, payload) catch {
                 self.latchAccount(proof.context.account);
-                try self.markUncertain(proof);
+                try self.markUncertainAfterFailedCommit(proof);
                 continue;
             };
             // A committed attempt remains Unknown across any crash before its
@@ -1003,6 +1010,12 @@ pub const Gateway = struct {
             oms_command.risk_decision_identity == 0 or oms_command.reservation_identity == 0 or
             oms_command.risk_decision_identity >= oms_command.reservation_identity or oms_command.reservation_identity > source.barrier)
             return error.NotSent;
+        for ([_]oms.FactRef{
+            refs.trading_authorization, refs.primary_lease, refs.risk_lease,         refs.capability,
+            refs.instrument_rules,      refs.margin_rules,  refs.instrument_trading, refs.config,
+        }) |ref| {
+            if (ref.barrier > source.barrier) return error.NotSent;
+        }
         const decision = source.risk_decision;
         const reservation_fact = source.risk_reservation;
         if (decision.sequence != oms_command.risk_decision_identity or reservation_fact.sequence != oms_command.reservation_identity or
@@ -1141,7 +1154,7 @@ pub const Gateway = struct {
         };
         committed.store.commit(committed.io, committed.stream, committed.next_sequence) catch {
             self.latchAccount(refs.exchange_account);
-            try self.markUncertain(proof);
+            try self.markUncertainAfterFailedCommit(proof);
             return error.NotSent;
         };
         trace.record(committed.io, "gateway_attempt_commit", attempt_start, command_id);
@@ -1386,16 +1399,23 @@ pub const Gateway = struct {
         return null;
     }
 
-    /// An attempted send with no durable outcome can be reported to the
-    /// original Writer using the wire identity from the durable attempt.
-    pub fn uncertainClientOrderId(self: *const Gateway, source: *const CommittedCommand) ?canonical.ClientOrderId {
+    /// A confirmed attempt can outlive the Writer's receipt. Keep its wire
+    /// identity when the same command is still pending at the Writer.
+    pub fn missingReceiptClientOrderId(self: *const Gateway, source: *const CommittedCommand) ?canonical.ClientOrderId {
         if (!source.matchesPendingOrder()) return null;
-        const index = self.uncertainIndex(source.origin, source.origin.account, source.command.command_id) orelse return null;
-        const attempt = self.uncertain_dispatches[index];
-        const proof = attempt.recovered_proof orelse return null;
+        const account = source.origin.account;
+        const id = source.command.command_id;
+        const proof = if (self.acceptedDispatchIndex(source.origin, account, id)) |index|
+            self.accepted_dispatches[index].proof
+        else attempt: {
+            const index = self.uncertainIndex(source.origin, account, id) orelse return null;
+            const dispatch = self.uncertain_dispatches[index];
+            if (!dispatch.attempt_confirmed) return null;
+            break :attempt dispatch.recovered_proof orelse return null;
+        };
         var expected = source.command;
-        expected.client_order_id = attempt.client_order_id;
-        return if (std.meta.eql(expected, proof.command)) attempt.client_order_id else null;
+        expected.client_order_id = proof.command.client_order_id;
+        return if (std.meta.eql(expected, proof.command)) proof.command.client_order_id else null;
     }
 
     pub fn acceptedClientOrderId(self: *const Gateway, account: canonical.ExchangeAccountIdentity, command_id: u64) ?canonical.ClientOrderId {

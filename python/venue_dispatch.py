@@ -34,15 +34,15 @@ def relay_committed_commands(engine, gateway, command_ids):
     if not 0 < size <= MAX_DISPATCH_EVIDENCE_BYTES:
         raise ValueError("invalid committed dispatch evidence size")
     evidence = _receive(engine, size)
-    gateway.sendall(b"Y" + struct.pack("<I", size) + evidence)
-    barrier = 0
+    gateway.sendall(b"W" + struct.pack("<I", size) + evidence)
+    receipts = []
     unresolved = []
     for identity in ids:
-        receipts = _gateway_receipts(gateway)
-        if receipts:
-            barrier = _commit_receipts(engine, receipts, barrier)
-        else:
+        member_receipts = _gateway_receipts(gateway)
+        if not member_receipts:
             unresolved.append(identity)
+        receipts.extend(member_receipts)
+    barrier = _commit_receipts(engine, receipts)
     barrier = relay_order_queries(engine, gateway, barrier=barrier)
     if unresolved:
         raise RuntimeError(f"no dispatch receipt for committed commands {unresolved}")

@@ -18,7 +18,7 @@ const safety_snapshot_reserve = 1024 * 1024;
 // Capacity of the opaque seed in a persisted private checkpoint bundle.
 pub const max_private_resume_bytes = 192 * 1024;
 const assets = @import("../trading/asset_registry.zig");
-pub const DispatchEvidence = struct {
+pub const SimulationDispatchEvidence = struct {
     source: execution.CommittedCommand,
     assets: [assets.max_entries]?assets.Entry,
     venue: canonical.VenueIdentity,
@@ -31,7 +31,7 @@ pub const DispatchGroup = struct {
     barrier: u64,
     members: [canonical.max_order_commands_per_batch]?struct {
         command_id: u64,
-        evidence: ?DispatchEvidence,
+        evidence: ?SimulationDispatchEvidence,
     } = @splat(null),
 };
 pub const max_dispatch_handoff_bytes = snapshot_codec.maxBareSize(DispatchGroup);
@@ -1078,11 +1078,13 @@ pub const Owner = struct {
         return bytes;
     }
 
-    fn simulatedCommandEvidence(self: *Owner, shard: *const trading.TradingShard, id: u64) ?DispatchEvidence {
+    fn simulatedCommandEvidence(self: *Owner, shard: *const trading.TradingShard, id: u64) ?SimulationDispatchEvidence {
         const outbox_command = shard.oms.findCommand(id) orelse return null;
         const account = outbox_command.authority.exchange_account;
         const deployed = shard.deployment.account(account) orelse return null;
-        if (deployed.environment != .simulation) return null;
+        if (deployed.environment != .simulation or
+            shard.deployment.owner(account, outbox_command.instrument) != shard.decision_domain_identity)
+            return null;
         const account_view = if (account == shard.primary_account_identity) shard else view: {
             shard.copyAccountViewInto(&self.transaction_scratch, account) catch return null;
             break :view &self.transaction_scratch;
@@ -1096,7 +1098,7 @@ pub const Owner = struct {
                 ingress_sequence = @max(ingress_sequence, cursor.identity.sequence);
         }
         const registry = account_view.activatedAssets();
-        var result: DispatchEvidence = .{
+        var result: SimulationDispatchEvidence = .{
             .source = evidence,
             .assets = @splat(null),
             .venue = deployed.venue,

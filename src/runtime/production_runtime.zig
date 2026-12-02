@@ -22,7 +22,7 @@ pub const Role = enum { engine, market_feed, execution_gateway, telemetry, contr
 pub const Phase = enum { stopped, starting, ready, recovering, trading, draining, forced_stop, failed };
 pub const RolePhase = enum { stopped, starting, ready, recovering, draining, forced_stop, failed };
 pub const Venue = enum { simulated };
-pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', recover_venue = 'U', query_snapshot = 'X', dispatch_evidence = 'V', dispatch_committed = 'Y', take_order_query = 'J', query_committed_order = 'Z', settle_order_query = 'K' };
+pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', recover_venue = 'U', query_snapshot = 'X', dispatch_evidence = 'V', dispatch_committed = 'W', take_order_query = 'J', query_committed_order = 'Z', settle_order_query = 'K' };
 pub const Status = enum(u8) { hello = 'H', ready = 'R', risk_enabled = 'A', draining = 'G', stopped = 'T', forced_stop = 'F', failed = 'X', recovery_only = 'V' };
 
 pub const BoundedQueue = struct {

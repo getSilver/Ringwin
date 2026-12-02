@@ -27,6 +27,7 @@ ORDER_COMMAND_FACT = 26
 ORDER_DISPATCHED_FACT = 27
 FILL_FACT = 31
 ORDER_FILLED_FACT = 35
+OMS_INTENT_GROUP_FACT = 38
 
 spec = importlib.util.spec_from_file_location("raw_measurement", ROOT / "tools/measure-raw-market.py")
 raw_measurement = importlib.util.module_from_spec(spec)
@@ -141,8 +142,8 @@ def replay(connection, node, frames, speed, gateway):
             candidate_barrier = None
             receipts = None
             if index == 4:
-                candidate_barrier = wait_for_facts(connection, barriers[0], ORDER_COMMAND_FACT,
-                                                   1 if gateway is None else 2)
+                candidate_kind = ORDER_COMMAND_FACT if gateway is None else OMS_INTENT_GROUP_FACT
+                candidate_barrier = wait_for_facts(connection, barriers[0], candidate_kind, 1)
                 candidate_committed = time.monotonic_ns()
                 if gateway is not None:
                     relay_committed_commands(connection, gateway, (1, 2))

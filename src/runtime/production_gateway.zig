@@ -136,7 +136,7 @@ pub const GatewayRole = struct {
         return count;
     }
 
-    pub fn dispatch(self: *GatewayRole, io: std.Io, member: *const writer.DispatchEvidence) !canonical.AdapterOutputBatch {
+    pub fn dispatch(self: *GatewayRole, io: std.Io, member: *const writer.SimulationDispatchEvidence) !canonical.AdapterOutputBatch {
         const source = &member.source;
         const route_start = trace.stamp(io);
         const instrument = source.instrument;
@@ -166,18 +166,19 @@ pub const GatewayRole = struct {
         trace.record(io, "gateway_route_authority", route_start, source.command.command_id);
         const monotonic = self.setReceiptTimes(io, index);
         const first_sequence = adapter.next_event_identity;
-        const result = self.gateway.sendCommittedSimulation(source, monotonic) catch
-            return self.dispatchUnknown(adapter, source, first_sequence);
-        if (result != .accepted) return self.dispatchUnknown(adapter, source, first_sequence);
-        var batch = (try adapter.adapter().tryDrain()) orelse return error.MissingVenueResult;
+        const result = self.gateway.sendCommittedSimulation(source, monotonic) catch |err|
+            return self.dispatchUnknown(adapter, source, first_sequence, err);
+        if (result != .accepted) return self.dispatchUnknown(adapter, source, first_sequence, error.DispatchNotAccepted);
+        var batch = (try adapter.adapter().tryDrain()) orelse
+            return self.dispatchUnknown(adapter, source, first_sequence, error.MissingVenueResult);
         for (batch.events[0..batch.len]) |*record| {
             if (record.event == .fill) record.event.fill.venue_fill_time_utc_ns = adapter.receipt_times.source_utc_ns;
         }
         return batch;
     }
 
-    fn dispatchUnknown(self: *GatewayRole, adapter: *SimulatedVenue, source: *const execution.CommittedCommand, first_sequence: u64) !canonical.AdapterOutputBatch {
-        const client_order_id = self.gateway.uncertainClientOrderId(source) orelse return error.DispatchNotAccepted;
+    fn dispatchUnknown(self: *GatewayRole, adapter: *SimulatedVenue, source: *const execution.CommittedCommand, first_sequence: u64, cause: anyerror) !canonical.AdapterOutputBatch {
+        const client_order_id = self.gateway.missingReceiptClientOrderId(source) orelse return cause;
         return adapter.unknownDispatch(first_sequence, source.command.command_id, client_order_id);
     }
 
