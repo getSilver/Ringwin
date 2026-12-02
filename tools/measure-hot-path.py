@@ -2,12 +2,14 @@
 
 import argparse
 from collections import defaultdict
+from contextlib import suppress
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 from time import monotonic_ns
@@ -47,6 +49,12 @@ def collect(log, stages, sizes):
         raise SystemExit("routed workload differs from the frozen baseline")
     window_start, window_end, _ = windows[0]
     trades = {step: start for start, _, step in rows["trade_to_writer_and_host_complete"]}
+    for write, read in zip(rows["snapshot_socket_write"], rows["snapshot_socket_read"]):
+        start, _, sent = write
+        _, end, received = read
+        if sent != received or not window_start <= start <= end <= window_end:
+            raise SystemExit("snapshot transfer trace did not match the serial dispatch")
+        stages["snapshot_socket_transfer"].append(end - start)
     for _, end, command in rows["gateway_attempt_commit"]:
         stages["canonical_trade_to_gateway_attempt_committed"].append(end - trades[5 if command <= 2 else 6])
     for start, end, step in rows["trade_to_writer_and_host_complete"]:
@@ -74,7 +82,7 @@ def main():
     stages, sizes = defaultdict(list), []
     metadata = dict(
         revision=capture(["git", "rev-parse", "HEAD"]),
-        worktree=capture(["git", "status", "--porcelain", "--untracked-files=no"]),
+        worktree=capture(["git", "status", "--porcelain"]),
         os=platform.platform(),
         machine=platform.node(),
         logical_cpus=os.cpu_count(),
@@ -93,7 +101,16 @@ def main():
             raw.write(f"run {index + 1}\n")
             raw.flush()
             offset = raw.tell()
-            subprocess.run(command, env=env, stdout=raw, stderr=subprocess.STDOUT, check=True, timeout=120)
+            with subprocess.Popen(command, env=env, stdout=raw, stderr=subprocess.STDOUT,
+                                  start_new_session=True) as process:
+                try:
+                    status = process.wait(timeout=120)
+                    if status:
+                        raise subprocess.CalledProcessError(status, command)
+                except BaseException:
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    raise
             with (args.output / "trace.log").open() as recorded:
                 recorded.seek(offset)
                 collect(recorded.read(), stages, sizes)
