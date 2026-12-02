@@ -1,5 +1,46 @@
 # 02 Linux 热路径量测记录
 
+## 归档行情贯通回放（2026-12-02）
+
+在 `163.47.135.143` 的同一 Ubuntu 24.04 / ext4 目标机运行，由公开行情 scanner worker、独立 Linux Engine、真实 Python StrategyHost 和独立 Linux Execution Gateway 构成。快照与订阅前缀完成 Engine 恢复后，按采集间隔或 8 倍速送入相同的前 20 帧 OKX BTC-USDT 增量。每档五轮，每轮从新的文件 DurableStore 开始。策略在第一条增量产生一个双腿 IOC 意图组，随后其余 19 条只更新 Book。首个增量原文 SHA-256 始终为 `9dbb1da76dd07b6bfdc2649383a5056874608b196b2f90c84eb38279c5dccb83`。
+
+十轮共提交 200 条增量，形成 10 个意图组、20 条模拟订单命令。每轮两腿由 SimulatedVenue 出具回报并交回同一 Writer 提交。Gateway 提交发送尝试后，OKX 腿经正式 place 正文编码器，以本地夹具凭据和固定有效格式时间生成签名头，进入本地捕获。基准使用归档现货 Book 作为确定性触发输入，交易使用隔离环境内的两条模拟 IOC 腿，OKX 请求样本是 `BTC-USDT-SWAP`。正文长度为 198 字节。请求编码和签名有同一次运行的时间戳。网络发送、交易所验签和真实成交均在模拟边界之外。
+
+| 区间 | 每档样本数 | 原速 p50 / p99 / p99.9（ms） | 8 倍速 p50 / p99 / p99.9（ms） |
+| --- | ---: | ---: | ---: |
+| 回放队列等待 | 100 | 1224.341 / 1747.530 / 1802.660 | 2145.132 / 2610.751 / 2650.432 |
+| 原始帧至规范记录（含 RawIngress 同步） | 100 | 17.234 / 30.458 / 32.942 | 17.782 / 22.859 / 32.309 |
+| CoreDecisionLatency · 无候选，至 Engine 处理完成 | 95 | 33.482 / 42.046 / 42.046 | 33.495 / 46.627 / 46.627 |
+| CoreDecisionLatency · 有候选，至 Zig 验证 | 5 | 32.305 / 34.816 / 34.816 | 30.626 / 45.746 / 45.746 |
+| PythonDecisionLatency · pipe 发布至候选验证 | 5 | 4.912 / 8.600 / 8.600 | 4.678 / 8.594 / 8.594 |
+| Writer 候选复制 | 225 | 6.175 / 7.908 / 9.903 | 6.154 / 8.988 / 10.130 |
+| Writer 日志扫描与追加 | 225 | 4.765 / 27.255 / 30.685 | 4.754 / 25.767 / 40.216 |
+| Writer 同步提交 | 225 | 3.651 / 7.598 / 63.198 | 3.719 / 8.177 / 9.044 |
+| Gateway 接收快照正文 | 10 | 1.488 / 2.569 / 2.569 | 1.764 / 2.890 / 2.890 |
+| Gateway 快照解码与恢复检查 | 10 | 67.116 / 84.705 / 84.705 | 70.711 / 83.176 / 83.176 |
+| Gateway 发送前提交 | 10 | 7.972 / 11.579 / 11.579 | 8.478 / 14.832 / 14.832 |
+| OKX 订单正文编码 | 5 | 0.033 / 0.036 / 0.036 | 0.037 / 0.039 / 0.039 |
+| OKX 夹具签名头 | 5 | 0.096 / 0.126 / 0.126 | 0.115 / 0.130 / 0.130 |
+| 模拟 InternalOrderLatency · 回放入队至 OKX 请求就绪 | 5 | 431.893 / 472.661 / 472.661 | 423.827 / 502.169 / 502.169 |
+| 回放入队至两腿模拟回报提交 | 5 | 1792.282 / 1902.616 / 1902.616 | 1889.307 / 1932.477 / 1932.477 |
+
+20 次 Gateway 快照正文接收均为 3,803,871 字节。Writer 快照编码耗时见下节的 Debian 串行基线。本轮独立 Engine 记录了规范事件提交和 Host 处理，快照阶段记录了 Gateway 接收、解码与恢复。
+
+原速与 8 倍速的回放队列最高水位均为 **19 帧**（每轮投放 20 帧），五轮累计窗口分别为 13.869 和 14.021 s，吞吐分别为 7.210 和 7.132 帧/s。队列从回放投放到消费开始计时，回报提交期间消费者串行等待。Host pipe 与 Gateway 控制请求每次只有一个在途。生产网卡、内核及 WebSocket 库内部队列没有量测。候选、编码和签名每档只有 5 个样本，p99 和 p99.9 均为样本最大值。
+
+回放源码固定在 `e700ffa1b4051b06388b8090b6307c0cb17f4ab3`。Zig `0.17.0-dev.315+5b647b792`，`x86_64-linux-gnu / ReleaseSafe`，链接栈 64 MiB，运行栈上限 512 MiB，Python 3.12.3。Engine/Gateway 共用 ELF SHA-256 `82456dadd5624a05b6371026b75ddbadfc43bc45a9ec66195104ab367877df17`。scanner 和 provision 使用本次此前定向构建，SHA-256 分别为 `3378b9a516e72ff1747ff591b4a95964a9f5df46118e855d1948a44894041850` 和 `48a0732ab2a5e7eef3f0cdab4f6af73c325521bea8bffd753bb776651f19b72b`。输入使用下节固定的原始归档。逐帧记录和两侧 role 日志保存至本地 `.scratch/build/hot-path/book-wire-evidence.tar.gz`，SHA-256 为 `dd7f4d6e21170c242335f16ed1b0c5dc2dcbd6c34291503a9f46759621212a4b`，目标目录为 `/tmp/rwb.QDHuFu`。
+
+复跑从解压后的 `evidence-live` 读取归档，三个 ELF 采用以下定向构建。每个运行输出目录需使用新路径。Linux role 控制进程使用 root，工作目录应足够短以放置 Unix socket。
+
+```sh
+zig build-exe src/main.zig -target x86_64-linux-gnu -O ReleaseSafe --stack 67108864 '-femit-bin=.scratch/build/engine'
+python tools/zig-entry.py build-exe src/runtime/scanner_market_node.zig -target x86_64-linux-gnu -O ReleaseSafe --stack 67108864 '-femit-bin=.scratch/build/scanner'
+python tools/zig-entry.py build-exe src/testing/acceptance/platform/production_engine_fixture.zig -target x86_64-linux-gnu -O ReleaseSafe --stack 67108864 '-femit-bin=.scratch/build/provision'
+ulimit -s 524288
+python3 tools/measure-book-role.py .scratch/build/engine .scratch/build/provision .scratch/build/scanner evidence-live .scratch/build/book-normal --dispatch
+python3 tools/measure-book-role.py .scratch/build/engine .scratch/build/provision .scratch/build/scanner evidence-live .scratch/build/book-burst --dispatch --speed 8
+```
+
 ## OKX 原始行情目标机验收（2026-12-02）
 
 在 `163.47.135.143` 的 Ubuntu 24.04 / Linux 6.8.0-31-generic / x86_64 上执行。状态与制品位于 `/dev/vda1` 的 ext4，6 个逻辑 CPU（Xeon E5-2697 v3），3914 MiB 内存。Python 3.12.3 和隔离目录中的 websockets 15.0.1 运行单订阅、单 scanner worker，使用公开接口。
