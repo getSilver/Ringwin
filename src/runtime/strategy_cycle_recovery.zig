@@ -2,7 +2,7 @@
 //! authority. This owns no balances, orders, occupancy, or reusable send permit.
 const std = @import("std");
 const trading = @import("../trading/trading_shard.zig");
-const owner_module = @import("demo/demo_authority.zig");
+const decision_writer = @import("decision_writer.zig");
 const codec = @import("../strategy/strategy_host_recovery.zig");
 const lifecycle = @import("../strategy/strategy_host_lifecycle.zig");
 const history = @import("../persistence/business_history.zig");
@@ -31,7 +31,7 @@ pub const Leg = struct {
 };
 
 pub const Recovery = opaque {
-    pub fn begin(gpa: std.mem.Allocator, owner: *owner_module.Owner, strategy: u128, session: @import("../strategy/strategy_host_ipc.zig").Session) !*Recovery {
+    pub fn begin(gpa: std.mem.Allocator, owner: *decision_writer.Owner, strategy: u128, session: @import("../strategy/strategy_host_ipc.zig").Session) !*Recovery {
         const state = try gpa.create(State);
         errdefer gpa.destroy(state);
         state.* = try State.begin(owner, strategy, session);
@@ -44,15 +44,15 @@ pub const Recovery = opaque {
         state.allocator.destroy(state);
     }
 
-    pub fn currentUtc(self: *Recovery, owner: *const owner_module.Owner) !u64 {
+    pub fn currentUtc(self: *Recovery, owner: *const decision_writer.Owner) !u64 {
         return self.internal().currentUtc(owner);
     }
 
-    pub fn qualify(self: *Recovery, gpa: std.mem.Allocator, owner: *const owner_module.Owner, container: []const u8, expected: codec.Metadata, bindings: []const Binding, clock: Clock) !Ticket {
+    pub fn qualify(self: *Recovery, gpa: std.mem.Allocator, owner: *const decision_writer.Owner, container: []const u8, expected: codec.Metadata, bindings: []const Binding, clock: Clock) !Ticket {
         return self.internal().qualify(gpa, owner, container, expected, bindings, clock);
     }
 
-    pub fn activate(self: *Recovery, owner: *owner_module.Owner) !lifecycle.Activation {
+    pub fn activate(self: *Recovery, owner: *decision_writer.Owner) !lifecycle.Activation {
         return self.internal().activate(owner);
     }
 
@@ -71,19 +71,12 @@ const State = struct {
     consumed: bool = false,
     ticket: ?Ticket = null,
 
-    pub fn currentUtc(self: *State, owner: *const owner_module.Owner) !u64 {
-        try stable(owner);
-        const now = try latestUtc(owner);
-        var reader = try trading.journal.Reader.init(owner.decision_journal.bytes());
-        if (reader.next_sequence - 1 > self.clock_barrier) return error.RecoveryClockUnavailable;
-        var previous = self.minimum_utc_ns;
-        while (true) switch (try reader.next()) {
-            .record => |record| if (record.sequence > self.clock_barrier and record.flags & trading.journal.input_flag != 0 and record.time_presence.wall) {
-                if (record.wall_time < previous) return error.RecoveryClockUnavailable;
-                previous = record.wall_time;
-            },
-            .end => break,
-        };
+    pub fn currentUtc(self: *State, owner: *const decision_writer.Owner) !u64 {
+        try owner.requireStableRecovery();
+        const now = try latestUtc(owner, try owner.committedTailUtc(.{
+            .barrier = self.clock_barrier,
+            .utc_ns = self.minimum_utc_ns,
+        }));
         if (now < self.minimum_utc_ns) return error.RecoveryClockUnavailable;
         self.minimum_utc_ns = now;
         self.clock_barrier = owner.shard.authoritativeBarrier();
@@ -92,8 +85,8 @@ const State = struct {
 
     /// The caller first restores Owner and withdraws opening authorization.
     /// Revocation itself is committed through Owner before any new Host starts.
-    pub fn begin(owner: *owner_module.Owner, strategy: u128, session: @import("../strategy/strategy_host_ipc.zig").Session) !State {
-        try stable(owner);
+    pub fn begin(owner: *decision_writer.Owner, strategy: u128, session: @import("../strategy/strategy_host_ipc.zig").Session) !State {
+        try owner.requireStableRecovery();
         const authority = owner.shard.strategyAuthority(strategy);
         if (!authority.strategy_active or session.generation == 0 or session.fencing == 0 or
             session.fencing != owner.shard.fencing_token or owner.shard.operational_state.trading_authorized)
@@ -109,14 +102,14 @@ const State = struct {
         } else if (authority.host_activation_seen and std.meta.eql(authority.host_activation_session, session)) {
             return error.OldHostSession;
         }
-        return .{ .strategy = strategy, .session = session, .fence = owner.shard.authoritativeBarrier(), .clock_barrier = owner.shard.authoritativeBarrier(), .minimum_utc_ns = try latestUtc(owner) };
+        return .{ .strategy = strategy, .session = session, .fence = owner.shard.authoritativeBarrier(), .clock_barrier = owner.shard.authoritativeBarrier(), .minimum_utc_ns = try latestUtc(owner, try owner.committedTailUtc(null)) };
     }
 
     /// Validate the exact checkpoint returned by the recovered Host. All active
     /// core cycles must be represented; private Completed cannot release a key.
-    pub fn qualify(self: *State, gpa: std.mem.Allocator, owner: *const owner_module.Owner, container: []const u8, expected: codec.Metadata, bindings: []const Binding, clock: Clock) !Ticket {
+    pub fn qualify(self: *State, gpa: std.mem.Allocator, owner: *const decision_writer.Owner, container: []const u8, expected: codec.Metadata, bindings: []const Binding, clock: Clock) !Ticket {
         self.ticket = null;
-        try stable(owner);
+        try owner.requireStableRecovery();
         if (!owner.shard.strategyAuthority(self.strategy).strategy_active or owner.shard.strategyFenced(self.strategy)) return error.StrategyCutoverFenced;
         if (self.consumed or clock != .utc or expected.strategy_instance != self.strategy or
             self.session.fencing != owner.shard.fencing_token or
@@ -247,9 +240,9 @@ const State = struct {
 
     /// Stable core activation is committed before an IPC activation can be sent.
     /// Neither this method nor replay resumes opening authorization.
-    pub fn activate(self: *State, owner: *owner_module.Owner) !lifecycle.Activation {
+    pub fn activate(self: *State, owner: *decision_writer.Owner) !lifecycle.Activation {
         const ticket = self.ticket orelse return error.RecoveryNotQualified;
-        try stable(owner);
+        try owner.requireStableRecovery();
         if (!owner.shard.strategyAuthority(self.strategy).strategy_active or owner.shard.strategyFenced(self.strategy)) return error.StrategyCutoverFenced;
         if (self.consumed or owner.shard.operational_state.trading_authorized or
             self.session.fencing != owner.shard.fencing_token or
@@ -280,23 +273,8 @@ pub const Ticket = struct {
     metadata: codec.Metadata,
 };
 
-fn stable(owner: *const owner_module.Owner) !void {
-    if (!owner.ready or owner.closed or owner.shard.recovery_admission_pending or owner.store.safetyGate() != .open or owner.decision_journal.last_sequence != owner.shard.authoritativeBarrier()) return error.CoreRecoveryIncomplete;
-    if (owner.shard.deployment.sealed) {
-        const anchor = owner.deployment_anchor orelse return error.DeploymentAnchorRequired;
-        if (!std.mem.eql(u8, &anchor, &owner.shard.deployment.header.?.expected_digest)) return error.DeploymentDigestMismatch;
-    }
-}
-
-fn latestUtc(owner: *const owner_module.Owner) !u64 {
-    var reader = try trading.journal.Reader.init(owner.decision_journal.bytes());
-    var now: ?u64 = null;
-    while (true) switch (try reader.next()) {
-        .record => |record| if (record.flags & trading.journal.input_flag != 0 and record.time_presence.wall) {
-            now = @max(now orelse 0, record.wall_time);
-        },
-        .end => break,
-    };
+fn latestUtc(owner: *const decision_writer.Owner, tail_utc: ?u64) !u64 {
+    var now = tail_utc;
     // A rotated journal can be empty; committed account cursors retain UTC
     // evidence, never a machine-local monotonic timestamp from another boot.
     if (owner.shard.reconciliation_cursor) |cursor| now = @max(now orelse 0, cursor.through_utc_ns);
@@ -306,7 +284,7 @@ fn latestUtc(owner: *const owner_module.Owner) !u64 {
     return now orelse error.RecoveryClockUnavailable;
 }
 
-fn verifyAccount(owner: *const owner_module.Owner, account: u128, fence: u64, next_intent: u64, strategy: u128) !void {
+fn verifyAccount(owner: *const decision_writer.Owner, account: u128, fence: u64, next_intent: u64, strategy: u128) !void {
     const state = owner.shard.accountState(account) orelse return error.UnknownRecoveryAccount;
     const cursor = state.reconciliation_cursor orelse return error.AccountRecoveryIncomplete;
     const archive = state.reconciliation_archive orelse return error.AccountRecoveryIncomplete;
@@ -333,7 +311,7 @@ fn intentHistoryRequest(root: history.Root, strategy: u128, sequence: u64) histo
     };
 }
 
-fn verifyArchivedSequence(owner: *const owner_module.Owner, root: history.Root, strategy: u128, next: u64) !void {
+fn verifyArchivedSequence(owner: *const decision_writer.Owner, root: history.Root, strategy: u128, next: u64) !void {
     const request = intentHistoryRequest(root, strategy, next);
     const result = try owner.store.queryOrderHistory(owner.io, request);
     try history.verifyFreshIntentSequence(request, &result.proof, root);
@@ -363,7 +341,7 @@ test "09b cold sequence boundary covers multiple leaves and proof failures" {
     }
 }
 
-fn verifyIssued(owner: *const owner_module.Owner, strategy: u128, record: @import("../trading/cycle_occupancy.zig").Record, binding: Binding, state: std.json.Value) !void {
+fn verifyIssued(owner: *const decision_writer.Owner, strategy: u128, record: @import("../trading/cycle_occupancy.zig").Record, binding: Binding, state: std.json.Value) !void {
     const issued = try field(state, "issued");
     const pending = try field(state, "pending");
     if (issued != .array or issued.array.items.len > 256 or pending != .array or pending.array.items.len > 256) return error.InvalidCycleCheckpoint;
@@ -459,9 +437,9 @@ test "09b known rejected proposals retain identity without requiring an accepted
     defer gpa.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try gpa.create(owner_module.Owner);
+    const owner = try gpa.create(decision_writer.Owner);
     defer gpa.destroy(owner);
-    try owner_module.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try multi.initializePythonOwner(owner);
     var group: trading.oms.IntentGroup = .{ .first_intent_sequence = 1, .count = 2 };
     for ([_]u128{ 20, 30 }, [_]u128{ 101, 102 }, 0..) |account, instrument, index| group.members[index] = .{
@@ -524,9 +502,9 @@ fn exerciseCoreRecovery(fault: ?@import("../persistence/durable_store.zig").Faul
     defer gpa.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try gpa.create(owner_module.Owner);
+    const owner = try gpa.create(decision_writer.Owner);
     defer gpa.destroy(owner);
-    try owner_module.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try multi.initializePythonOwner(owner);
     const session: @import("../strategy/strategy_host_ipc.zig").Session = .{ .fencing = owner.shard.fencing_token, .shard = 0, .generation = 2 };
     try std.testing.expectError(error.CoreRecoveryIncomplete, Recovery.begin(gpa, owner, 9, session));
@@ -586,7 +564,7 @@ fn exerciseCoreRecovery(fault: ?@import("../persistence/durable_store.zig").Faul
         return;
     }
     const activation = try recovered.activate(owner);
-    const applied = try owner.shard.appliedHostActivationForStrategy(&owner.decision_journal, 9);
+    const applied = try owner.appliedHostActivation(9);
     try std.testing.expectEqual(ticket.core_barrier + 1, activation.barrier);
     try std.testing.expectEqual(applied.authorization.activation_identity, activation.activation_identity);
     try std.testing.expect(!owner.shard.operational_state.trading_authorized);

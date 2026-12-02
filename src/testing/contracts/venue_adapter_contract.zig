@@ -5,7 +5,7 @@ const canonical = @import("../../model/canonical_event.zig");
 const simulated = @import("../../adapters/simulated/simulated_venue.zig");
 const venue = @import("../../execution/venue_adapter.zig");
 
-pub fn activateTestAssets(owner: *@import("../../runtime/demo/demo_authority.zig").Owner) !void {
+pub fn activateTestAssets(owner: *@import("../../runtime/decision_writer.zig").Owner) !void {
     for (@import("../../trading/asset_registry.zig").testDefinitions(6, 8)) |definition|
         _ = try owner.apply(.{ .core = .{ .identity = definition.asset, .payload = .{ .asset_definition_activated = definition } } });
 }
@@ -26,7 +26,7 @@ pub fn activatedTestAssetsWithScales(usdt_scale: u8, btc_scale: u8) !@import("..
 /// The same Owner/Core/store contract consumes a fault from any real adapter.
 pub fn exerciseEconomicFaultRecovery(batch: canonical.AdapterOutputBatch) !void {
     const durable = @import("../../persistence/durable_store.zig");
-    const demo = @import("../../runtime/demo/demo_authority.zig");
+    const decision_writer = @import("../../runtime/decision_writer.zig");
     const trading = @import("../../trading/trading_shard.zig");
     const allocator = std.heap.page_allocator;
     const memory = try allocator.create(durable.MemoryAdapter);
@@ -34,9 +34,9 @@ pub fn exerciseEconomicFaultRecovery(batch: canonical.AdapterOutputBatch) !void 
     memory.* = .init();
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     try activateTestAssets(owner);
     _ = try owner.apply(.{ .core = .{ .identity = 1, .payload = .{ .instrument_rules_activated = .{ .version = 1, .instrument_identity = 3, .quantity_denominator = 10_000, .reservation_model = .leveraged, .product = .isolated_linear, .venue = batch.events[0].envelope.venue } } } });
     _ = try owner.apply(.{ .core = .{ .identity = 2, .payload = .{ .margin_rules_activated = .{ .version = 1 } } } });
@@ -51,9 +51,9 @@ pub fn exerciseEconomicFaultRecovery(batch: canonical.AdapterOutputBatch) !void 
     try std.testing.expectEqualDeep(economics_before, owner.shard.economicSummary());
     try std.testing.expectEqual(@as(u64, 1), owner.shard.economic_fault_count);
     try std.testing.expect(owner.shard.oms.recovery_only);
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const bytes = try allocator.create([durable.max_snapshot_bytes]u8);
     defer allocator.destroy(bytes);

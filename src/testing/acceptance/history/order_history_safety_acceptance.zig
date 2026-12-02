@@ -2,12 +2,13 @@
 const std = @import("std");
 const acceptance = @import("order_gateway_archive_acceptance.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const trading = @import("../../../trading/trading_shard.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
 
-fn recoverOwnerInto(destination: *demo.Owner, harness: *acceptance.ArchiveHarness) !void {
-    try demo.Owner.recoverInto(destination, harness.backend.interface(), undefined, harness.stream);
+fn recoverOwnerInto(destination: *decision_writer.Owner, harness: *acceptance.ArchiveHarness) !void {
+    try decision_writer.Owner.recoverInto(destination, harness.backend.interface(), undefined, harness.stream);
 }
 
 fn place(sequence: u64) trading.oms.IntentGroup {
@@ -93,7 +94,7 @@ test "Owner synchronous safety Fill preserves occupied lanes on duplicates confl
         if (mode == .unavailable) {
             const admissions = harness.owner.shard.deferred_history_admissions[0..2].*;
             try harness.owner.checkpoint();
-            const recovered = try allocator.create(demo.Owner);
+            const recovered = try allocator.create(decision_writer.Owner);
             defer allocator.destroy(recovered);
             try recoverOwnerInto(recovered, harness);
             try std.testing.expectEqualDeep(main, recovered.shard.pending_history_candidate.?);
@@ -152,7 +153,7 @@ test "Owner preserves deferred history while canonical fills progress and both p
     try std.testing.expectEqual(@as(i64, 20), try harness.owner.shard.economic_projection.appliedCanonicalFillQuantity(next.order_id));
     try std.testing.expectEqual(@as(i64, 0), harness.owner.shard.oms.orderById(next.order_id).?.cumulative_quantity);
     const digest = harness.owner.shard.canonicalStateDigest();
-    const tail_recovered = try allocator.create(demo.Owner);
+    const tail_recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(tail_recovered);
     try @call(.never_inline, recoverOwnerInto, .{ tail_recovered, harness });
     try std.testing.expectEqualSlices(u8, &digest, &tail_recovered.shard.canonicalStateDigest());
@@ -161,7 +162,7 @@ test "Owner preserves deferred history while canonical fills progress and both p
     try std.testing.expectError(error.HistoryLookupDeferred, harness.owner.apply(fixture.atGroup(24, .{ .identity = 104, .payload = .{ .oms_intent_group = place(104) } })));
     try std.testing.expectEqualSlices(u8, &digest, &harness.owner.shard.canonicalStateDigest());
     try harness.owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     var transferred = false;
     errdefer if (!transferred) allocator.destroy(recovered);
     try @call(.never_inline, recoverOwnerInto, .{ recovered, harness });
@@ -217,7 +218,7 @@ test "Owner preserves deferred history while canonical fills progress and both p
     }
     try std.testing.expectEqual(@as(u8, 64), harness.owner.shard.deferred_history_admission_count);
     var full_digest = harness.owner.shard.canonicalStateDigest();
-    const altered_owner = try allocator.create(demo.Owner);
+    const altered_owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(altered_owner);
     @memcpy(std.mem.asBytes(altered_owner), std.mem.asBytes(harness.owner));
     var altered_retry = deferred_report;
@@ -230,7 +231,7 @@ test "Owner preserves deferred history while canonical fills progress and both p
     try harness.owner.checkpoint();
     // Checkpoint maintenance is itself an ordered authoritative fact.
     full_digest = harness.owner.shard.canonicalStateDigest();
-    const admission_recovered = try allocator.create(demo.Owner);
+    const admission_recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(admission_recovered);
     try @call(.never_inline, recoverOwnerInto, .{ admission_recovered, harness });
     try std.testing.expectEqualSlices(u8, &full_digest, &admission_recovered.shard.canonicalStateDigest());

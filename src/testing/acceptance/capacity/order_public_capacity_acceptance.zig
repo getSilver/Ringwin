@@ -7,15 +7,16 @@ const fixture = @import("../../support/trading_shard_fixture.zig");
 const history = @import("../../../persistence/business_history.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 
 fn verifyRecoveredCapacity(cycle: *Cycle) !void {
     const allocator = std.testing.allocator;
     try cycle.harness.owner.checkpointWithScratch(cycle.checkpoint_scratch);
     try cycle.harness.gateway.checkpointDurableDispatch();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.recoverInto(owner, cycle.harness.backend.interface(), undefined, cycle.harness.stream);
+    try decision_writer.Owner.recoverInto(owner, cycle.harness.backend.interface(), undefined, cycle.harness.stream);
     try std.testing.expectEqualSlices(u8, &cycle.harness.owner.shard.canonicalStateDigest(), &owner.shard.canonicalStateDigest());
     try std.testing.expectEqual(cycle.harness.owner.shard.oms.next_order_id, owner.shard.oms.next_order_id);
     const gateway = try allocator.create(execution.Gateway);
@@ -160,9 +161,9 @@ fn verifyArchivedGroupRecovery(cycle: *Cycle, original: trading.oms.IntentGroup,
     const sends = cycle.simulator.sends;
     try cycle.harness.owner.checkpointWithScratch(cycle.checkpoint_scratch);
     try cycle.harness.gateway.checkpointDurableDispatch();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.recoverInto(owner, cycle.harness.backend.interface(), undefined, cycle.harness.stream);
+    try decision_writer.Owner.recoverInto(owner, cycle.harness.backend.interface(), undefined, cycle.harness.stream);
     try std.testing.expectEqualSlices(u8, &cycle.harness.owner.shard.canonicalStateDigest(), &owner.shard.canonicalStateDigest());
     const gateway = try allocator.create(execution.Gateway);
     defer allocator.destroy(gateway);
@@ -431,9 +432,9 @@ test "Owner completes interrupted predecessor archive before committing another 
         cycle.harness.backend.closed = false;
         cycle.harness.backend.stage = .none;
         const store = cycle.harness.backend.interface();
-        const owner = try allocator.create(demo.Owner);
+        const owner = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(owner);
-        try demo.Owner.recoverInto(owner, store, undefined, cycle.harness.stream);
+        try decision_writer.Owner.recoverInto(owner, store, undefined, cycle.harness.stream);
         const gateway = try allocator.create(execution.Gateway);
         defer allocator.destroy(gateway);
         gateway.init();
@@ -455,9 +456,9 @@ test "Owner completes interrupted predecessor archive before committing another 
             try std.testing.expect(owner.shard.oms.orderById(second) == null);
             try std.testing.expectEqual(@as(u16, 0), gateway.accepted_dispatch_count);
             try std.testing.expectEqual(@as(u16, 0), gateway.uncertain_dispatch_count);
-            const recovered = try allocator.create(demo.Owner);
+            const recovered = try allocator.create(decision_writer.Owner);
             defer allocator.destroy(recovered);
-            try demo.Owner.recoverInto(recovered, store, undefined, cycle.harness.stream);
+            try decision_writer.Owner.recoverInto(recovered, store, undefined, cycle.harness.stream);
             try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         }
         try std.testing.expectEqual(sends, cycle.simulator.sends);

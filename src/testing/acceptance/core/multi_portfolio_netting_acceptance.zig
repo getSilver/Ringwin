@@ -3,7 +3,7 @@ const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const trading = @import("../../../trading/trading_shard.zig");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const host = @import("../../../strategy/strategy_host_gateway.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
@@ -17,9 +17,9 @@ test "04 account summary includes funded portfolios without duplicating account 
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try @import("multi_portfolio_authority_acceptance.zig").initializeEconomicsOwner(owner);
     const summary = try coordination.shardSummaryFromShardForAccount(&owner.shard, 20, .shard_0, 1, 1);
     try std.testing.expectEqual(@as(i128, 600), summary.cash_atoms);
@@ -27,11 +27,11 @@ test "04 account summary includes funded portfolios without duplicating account 
     try std.testing.expectEqual(@as(i128, 1_000), owner.shard.accountState(20).?.economic_projection.exchange.settlement_balance_atoms);
 }
 
-fn apply(owner: *demo.Owner, account: ?u128, payload: trading.CorePayload) !void {
+fn apply(owner: *decision_writer.Owner, account: ?u128, payload: trading.CorePayload) !void {
     _ = try owner.apply(fixture.atGroup(45, .{ .identity = owner.shard.authoritativeBarrier() + 10_000, .account_scope = account, .payload = payload }));
 }
 
-noinline fn placeGroups(owner: *demo.Owner, comptime forced_case: bool) !void {
+noinline fn placeGroups(owner: *decision_writer.Owner, comptime forced_case: bool) !void {
     try gateway_fixture.prepareTrading(owner, 0, 1);
     for ([_]u128{ 1, 5 }) |instrument| {
         const entry = owner.shard.registryInstrument(instrument) orelse return error.TestMissingInstrument;
@@ -91,7 +91,7 @@ noinline fn placeGroups(owner: *demo.Owner, comptime forced_case: bool) !void {
     }
 }
 
-fn broadcast(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner, payload: canonical.Payload) !canonical.EventRecord {
+fn broadcast(coordinator: *coordination.CoordinatorOwner, owners: []decision_writer.Owner, payload: canonical.Payload) !canonical.EventRecord {
     const ingress = coordinator.coordinator.venue_ingress;
     const sequence = ingress.sequence + 1;
     var record = fixture.canonicalAt(60, sequence, payload).venue;
@@ -110,7 +110,7 @@ fn broadcast(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner, 
     return record;
 }
 
-noinline fn verifyNativeMargin(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner, comptime recovery_case: bool) !void {
+noinline fn verifyNativeMargin(coordinator: *coordination.CoordinatorOwner, owners: []decision_writer.Owner, comptime recovery_case: bool) !void {
     const lease = owners[0].shard.risk_lease_atoms;
     const remaining = try owners[0].shard.riskLeaseRemainingAtoms();
     const template = owners[0].shard.registryInstrument(1) orelse return error.TestMissingNativeInstrument;
@@ -178,23 +178,23 @@ noinline fn verifyNativeMargin(coordinator: *coordination.CoordinatorOwner, owne
     try std.testing.expectEqualDeep(coordinator.coordinator.digest(), restored.coordinator.digest());
     for (owners) |*owner| {
         try owner.checkpoint();
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, owner.store, undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(recovered, owner.store, undefined, owner.stream);
         try std.testing.expectEqualDeep(owner.shard.canonicalStateDigest(), recovered.shard.canonicalStateDigest());
     }
     if (recovery_case) try proveNativeOwnerRecovery(coordinator, owners, original);
 }
 
-noinline fn proveNativeOwnerRecovery(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner, original: canonical.EventRecord) !void {
+noinline fn proveNativeOwnerRecovery(coordinator: *coordination.CoordinatorOwner, owners: []decision_writer.Owner, original: canonical.EventRecord) !void {
     const allocator = std.testing.allocator;
     const restored = try allocator.create(coordination.CoordinatorOwner);
     defer allocator.destroy(restored);
     try recoverCoordinatorInto(restored, coordinator);
-    const recovered = try allocator.alloc(demo.Owner, 4);
+    const recovered = try allocator.alloc(decision_writer.Owner, 4);
     defer allocator.free(recovered);
     for (recovered, owners) |*owner, *live| {
-        try demo.Owner.recoverInto(owner, live.store, undefined, live.stream);
+        try decision_writer.Owner.recoverInto(owner, live.store, undefined, live.stream);
         try std.testing.expectEqualDeep(live.shard.economicSummary(), owner.shard.economicSummary());
         try std.testing.expectEqual(@as(u64, 2), owner.shard.risk_lease_version);
         try std.testing.expectEqual(@as(usize, 0), owner.shard.oms.emitted().len);
@@ -232,7 +232,7 @@ noinline fn recoverCoordinatorInto(destination: *coordination.CoordinatorOwner, 
     destination.* = try coordination.CoordinatorOwner.recover(previous.stream, previous.store, undefined);
 }
 
-noinline fn verifySecondaryFee(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner) !void {
+noinline fn verifySecondaryFee(coordinator: *coordination.CoordinatorOwner, owners: []decision_writer.Owner) !void {
     const projection = &owners[0].shard.economic_projection;
     var origin: ?canonical.FeeOrigin = null;
     for (projection.applied_fills[0..projection.applied_fill_count]) |applied| {
@@ -272,9 +272,9 @@ noinline fn verifySecondaryFee(coordinator: *coordination.CoordinatorOwner, owne
     try std.testing.expectEqual(before_secondary - 1, owners[0].shard.economic_projection.portfolioLayer(15).?.settlement_balance_atoms);
     for (owners[1..], 1..) |*owner, index| try std.testing.expect(!try coordinator.deliverVenueFact(@enumFromInt(index), owner));
     try owners[0].checkpoint();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, owners[0].store, undefined, owners[0].stream);
+    try decision_writer.Owner.recoverInto(recovered, owners[0].store, undefined, owners[0].stream);
     try std.testing.expectEqualDeep(owners[0].shard.canonicalStateDigest(), recovered.shard.canonicalStateDigest());
 }
 
@@ -292,10 +292,10 @@ fn exercisePortfolioFills(comptime forced_case: bool, comptime recovery_case: bo
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owners = try allocator.alloc(demo.Owner, 4);
+    const owners = try allocator.alloc(decision_writer.Owner, 4);
     defer allocator.free(owners);
     for (owners, 0..) |*owner, index| {
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 + index });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 + index });
         try setup.initializeMultiPortfolio(owner, index);
     }
     var baseline: canonical.AccountBootstrapSnapshot = .{
@@ -377,7 +377,7 @@ fn exercisePortfolioFills(comptime forced_case: bool, comptime recovery_case: bo
     if (!recovery_case) try verifySecondaryFee(coordinator, owners);
 }
 
-noinline fn verifyPortfolioForced(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner, gateway: *execution.Gateway) !void {
+noinline fn verifyPortfolioForced(coordinator: *coordination.CoordinatorOwner, owners: []decision_writer.Owner, gateway: *execution.Gateway) !void {
     try owners[0].bindAccountCoordinator(coordinator);
     const before_a = owners[0].shard.economic_projection.portfolioLayer(11).?.*;
     const before_b = owners[0].shard.economic_projection.portfolioLayer(15).?.settlement_balance_atoms;
@@ -417,9 +417,9 @@ noinline fn verifyPortfolioForced(coordinator: *coordination.CoordinatorOwner, o
     try std.testing.expectEqual(@as(u128, 5), projection.applied_forced_executions[0].source.strategy);
     const forced_id = projection.applied_forced_executions[0].forced.identity;
     try owners[0].checkpoint();
-    const recovered_owner = try std.testing.allocator.create(demo.Owner);
+    const recovered_owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered_owner);
-    try demo.Owner.recoverInto(recovered_owner, owners[0].store, undefined, owners[0].stream);
+    try decision_writer.Owner.recoverInto(recovered_owner, owners[0].store, undefined, owners[0].stream);
     try std.testing.expectEqualDeep(owners[0].shard.canonicalStateDigest(), recovered_owner.shard.canonicalStateDigest());
     try coordinator.ackForcedDelivery(delivery, &owners[0]);
     try std.testing.expectEqual(@as(usize, 0), (try coordinator.coordinator.pendingForcedDeliveries()).len);
@@ -435,7 +435,7 @@ noinline fn verifyPortfolioForced(coordinator: *coordination.CoordinatorOwner, o
     try std.testing.expectEqual(sends_after, gateway.send_attempt_count);
     try owners[0].checkpoint();
     const after = owners[0].shard.canonicalStateDigest();
-    try demo.Owner.recoverInto(recovered_owner, owners[0].store, undefined, owners[0].stream);
+    try decision_writer.Owner.recoverInto(recovered_owner, owners[0].store, undefined, owners[0].stream);
     try std.testing.expectEqualDeep(after, recovered_owner.shard.canonicalStateDigest());
     try coordinator.checkpoint();
     const recovered_coordinator = try coordination.CoordinatorOwner.recover(coordinator.stream, coordinator.store, undefined);

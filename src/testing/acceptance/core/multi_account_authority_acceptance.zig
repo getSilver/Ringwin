@@ -1,7 +1,7 @@
 const std = @import("std");
 const trading = @import("../../../trading/trading_shard.zig");
 const allocation = @import("../../../trading/deployment_allocation.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const history = @import("../../../persistence/business_history.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
@@ -72,9 +72,9 @@ test "09a residual snapshot authenticates consumption source and amount" {
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try initializeResidualEconomicsOwner(owner);
     var event = feeEvent(owner, 1);
     event.venue.event.fee_adjustment.new_fee = .{ .asset = 0x425443, .atoms = 1 };
@@ -114,9 +114,9 @@ fn exerciseManualFreeze(append_fault: bool, commit_fault: bool) !void {
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try initializeResidualEconomicsOwner(owner);
     try std.testing.expectEqual(@as(i128, 0), try owner.shard.cycles.reservedAtoms(20, 10, 0x425443));
     const live = owner.shard.cycles.residual_lifecycle.find(9, 3, 0).?;
@@ -136,9 +136,9 @@ fn exerciseManualFreeze(append_fault: bool, commit_fault: bool) !void {
         fault_remaining = 1;
         owner.store = .{ .context = memory, .vtable = &failing };
         try std.testing.expectError(error.DecisionLogUnavailable, owner.apply(freeze));
-        const recovered_fault = try allocator.create(demo.Owner);
+        const recovered_fault = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(recovered_fault);
-        try demo.Owner.recoverInto(recovered_fault, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(recovered_fault, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqual(@as(i128, 0), try recovered_fault.shard.cycles.reservedAtoms(20, 10, 0x425443));
         try std.testing.expectEqual(@as(i128, 1), try recovered_fault.shard.cycles.outstandingAtoms(20, 10, 0x425443));
         return;
@@ -161,9 +161,9 @@ fn exerciseManualFreeze(append_fault: bool, commit_fault: bool) !void {
     _ = try owner.apply(freeze);
     try std.testing.expectEqual(@as(i128, 1), try owner.shard.cycles.reservedAtoms(20, 10, 0x425443));
     try owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqual(@as(i128, 1), try recovered.shard.cycles.reservedAtoms(20, 10, 0x425443));
     command.command_identity += 1;
     command.content_hash += 1;
@@ -324,9 +324,9 @@ fn exerciseAccountRecovery(scenario: Scenario) !void {
         file = adapter;
         store = adapter.interface();
     }
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, store, io, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, store, io, .{ .domain = .decision_log, .id = 91 });
     const shard = &owner.shard;
     const log = &owner.decision_journal;
     try initializeForScenario(owner, scenario);
@@ -374,9 +374,9 @@ fn exerciseAccountRecovery(scenario: Scenario) !void {
             try std.testing.expectError(error.DecisionLogUnavailable, owner.apply(closure));
             owner.store = store;
             try std.testing.expectEqualSlices(u8, &old, &shard.canonicalStateDigest());
-            const recovered = try allocator.create(demo.Owner);
+            const recovered = try allocator.create(decision_writer.Owner);
             defer allocator.destroy(recovered);
-            try demo.Owner.recoverInto(recovered, store, io, owner.stream);
+            try decision_writer.Owner.recoverInto(recovered, store, io, owner.stream);
             try std.testing.expectEqualSlices(u8, &old, &recovered.shard.canonicalStateDigest());
             try std.testing.expectEqual(@as(i128, 0), try recovered.shard.cycles.outstandingAtoms(20, 10, 0x425443));
             try std.testing.expectEqual(@as(u8, 1), recovered.shard.cycles.count);
@@ -437,9 +437,9 @@ fn exerciseAccountRecovery(scenario: Scenario) !void {
             owner.store = store;
             try std.testing.expect(owner.closed);
             try std.testing.expectEqualSlices(u8, &before, &owner.shard.canonicalStateDigest());
-            const recovered = try allocator.create(demo.Owner);
+            const recovered = try allocator.create(decision_writer.Owner);
             defer allocator.destroy(recovered);
-            try demo.Owner.recoverInto(recovered, store, io, owner.stream);
+            try decision_writer.Owner.recoverInto(recovered, store, io, owner.stream);
             try std.testing.expectEqualSlices(u8, &before, &recovered.shard.canonicalStateDigest());
             try std.testing.expectEqual(@as(u8, 1), recovered.shard.cycles.count);
             try std.testing.expectEqual(@as(u8, 0), recovered.shard.cycles.closed_count);
@@ -578,9 +578,9 @@ fn exerciseAccountRecovery(scenario: Scenario) !void {
         if (@import("builtin").os.tag == .linux) try adapter.initLinux(io, path) else try adapter.initWindowsVerification(io, path);
         store = adapter.interface();
     }
-    const recovered_owner = try allocator.create(demo.Owner);
+    const recovered_owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered_owner);
-    try demo.Owner.recoverInto(recovered_owner, store, io, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered_owner, store, io, owner.stream);
     try std.testing.expectEqualSlices(u8, &shard.canonicalStateDigest(), &recovered_owner.shard.canonicalStateDigest());
     if (scenario == .unknown) {
         try std.testing.expectError(error.CycleNotClosed, owner.shard.qualifyCycleClosure(9, 3));
@@ -614,13 +614,13 @@ fn exerciseAccountRecovery(scenario: Scenario) !void {
     }
 }
 
-pub fn initializeResidualEconomicsOwner(owner: *demo.Owner) !void {
+pub fn initializeResidualEconomicsOwner(owner: *decision_writer.Owner) !void {
     try initializeResidualOwnerScenario(owner, .cycle_spot_carry);
 }
-pub fn initializeResidualCreditEconomicsOwner(owner: *demo.Owner) !void {
+pub fn initializeResidualCreditEconomicsOwner(owner: *decision_writer.Owner) !void {
     try initializeResidualOwnerScenario(owner, .cycle_spot_carry_return);
 }
-fn initializeResidualOwnerScenario(owner: *demo.Owner, scenario: Scenario) !void {
+fn initializeResidualOwnerScenario(owner: *decision_writer.Owner, scenario: Scenario) !void {
     try initializeForScenario(owner, scenario);
     try exercisePartitionOrders(owner, scenario);
     try prepareCycleClosure(owner, scenario);
@@ -636,29 +636,29 @@ fn initializeResidualOwnerScenario(owner: *demo.Owner, scenario: Scenario) !void
     try owner.checkpoint();
 }
 
-pub fn initializePythonOwnerWithSettlement(owner: *demo.Owner, settlement: u64) !void {
+pub fn initializePythonOwnerWithSettlement(owner: *decision_writer.Owner, settlement: u64) !void {
     if (settlement != 1 and settlement != 3) return error.UnsupportedFixtureAsset;
     try initializeWithSettlement(owner, .joint, null, settlement, false, false);
     try prepareTradingForScenario(owner, .joint);
 }
 
-pub fn initializeSpotLinearOwnerWithSettlement(owner: *demo.Owner, settlement: u64) !void {
+pub fn initializeSpotLinearOwnerWithSettlement(owner: *decision_writer.Owner, settlement: u64) !void {
     if (settlement != 1 and settlement != 3) return error.UnsupportedFixtureAsset;
     try initializeWithSettlement(owner, .joint, null, settlement, true, false);
     try prepareTradingWithSpot(owner, .joint, true, false);
 }
 
-pub fn initializeMixedStablecoinOwner(owner: *demo.Owner) !void {
+pub fn initializeMixedStablecoinOwner(owner: *decision_writer.Owner) !void {
     try initializeWithSettlement(owner, .joint, null, 1, false, true);
     try prepareTradingWithSpot(owner, .joint, false, true);
 }
 
-pub fn initializePythonOwner(owner: *demo.Owner) !void {
+pub fn initializePythonOwner(owner: *decision_writer.Owner) !void {
     try initializeForScenario(owner, .joint);
     try prepareTradingForScenario(owner, .joint);
 }
 
-fn exerciseCarriedCycle(owner: *demo.Owner, fee_deficit: bool) !void {
+fn exerciseCarriedCycle(owner: *decision_writer.Owner, fee_deficit: bool) !void {
     const shard = &owner.shard;
     var next: trading.oms.IntentGroup = .{ .first_intent_sequence = 20001, .count = 2 };
     for ([_]u128{ 20, 30 }, [_]u128{ 101, 102 }, 0..) |account, instrument, index| next.members[index] = .{
@@ -759,25 +759,25 @@ fn exerciseCarriedCycle(owner: *demo.Owner, fee_deficit: bool) !void {
     try std.testing.expectEqual(@as(i128, 1), shard.economic_projection.portfolio.spotInventoryAtoms(0x425443));
 }
 
-pub fn initializePythonOwnerForConfiguration(owner: *demo.Owner, manifest: *const allocation.Configuration) !void {
+pub fn initializePythonOwnerForConfiguration(owner: *decision_writer.Owner, manifest: *const allocation.Configuration) !void {
     try initializeForScenarioWithConfiguration(owner, .joint, manifest);
     try prepareTradingForScenario(owner, .joint);
 }
 
-pub fn initializeSpotOwnerForConfiguration(owner: *demo.Owner, manifest: *const allocation.Configuration) !void {
+pub fn initializeSpotOwnerForConfiguration(owner: *decision_writer.Owner, manifest: *const allocation.Configuration) !void {
     try initializeForScenarioWithConfiguration(owner, .cycle_spot_zero, manifest);
     try prepareTradingForScenario(owner, .cycle_spot_zero);
 }
 
-fn initializeForScenario(owner: *demo.Owner, scenario: Scenario) !void {
+fn initializeForScenario(owner: *decision_writer.Owner, scenario: Scenario) !void {
     return initializeForScenarioWithConfiguration(owner, scenario, null);
 }
 
-fn initializeForScenarioWithConfiguration(owner: *demo.Owner, scenario: Scenario, manifest: ?*const allocation.Configuration) !void {
+fn initializeForScenarioWithConfiguration(owner: *decision_writer.Owner, scenario: Scenario, manifest: ?*const allocation.Configuration) !void {
     return initializeWithSettlement(owner, scenario, manifest, 1, false, false);
 }
 
-fn initializeWithSettlement(owner: *demo.Owner, scenario: Scenario, manifest: ?*const allocation.Configuration, settlement: u64, first_spot: bool, mixed: bool) !void {
+fn initializeWithSettlement(owner: *decision_writer.Owner, scenario: Scenario, manifest: ?*const allocation.Configuration, settlement: u64, first_spot: bool, mixed: bool) !void {
     const spot = scenario == .cycle_spot_zero or scenario == .cycle_spot_residual or carrying(scenario);
     const shard = &owner.shard;
     var rows = try configurationRows();
@@ -953,11 +953,11 @@ fn initializeWithSettlement(owner: *demo.Owner, scenario: Scenario, manifest: ?*
     try owner.sealBootstrap();
 }
 
-fn prepareTradingForScenario(owner: *demo.Owner, scenario: Scenario) !void {
+fn prepareTradingForScenario(owner: *decision_writer.Owner, scenario: Scenario) !void {
     return prepareTradingWithSpot(owner, scenario, false, false);
 }
 
-fn prepareTradingWithSpot(owner: *demo.Owner, scenario: Scenario, first_spot: bool, mixed: bool) !void {
+fn prepareTradingWithSpot(owner: *decision_writer.Owner, scenario: Scenario, first_spot: bool, mixed: bool) !void {
     const spot = scenario == .cycle_spot_zero or scenario == .cycle_spot_residual or carrying(scenario);
     const controls = [_]trading.CorePayload{
         .{ .control_command = .{ .command_identity = 900, .content_hash = 900, .target_identity = 1, .expected_version = 0, .expires_at = std.math.maxInt(u64), .kind = .start_recovery } },
@@ -1022,7 +1022,7 @@ fn prepareTradingWithSpot(owner: *demo.Owner, scenario: Scenario, first_spot: bo
     }
 }
 
-fn exercisePartitionOrders(owner: *demo.Owner, scenario: Scenario) !void {
+fn exercisePartitionOrders(owner: *decision_writer.Owner, scenario: Scenario) !void {
     const spot = scenario == .cycle_spot_zero or scenario == .cycle_spot_residual or carrying(scenario);
     const joint = scenario != .single and scenario != .shared_budget;
     try prepareTradingForScenario(owner, scenario);
@@ -1363,7 +1363,7 @@ fn exercisePartitionOrders(owner: *demo.Owner, scenario: Scenario) !void {
     if (scenario == .safety_reduce) try exerciseReductions(owner);
 }
 
-fn exerciseReductions(owner: *demo.Owner) !void {
+fn exerciseReductions(owner: *decision_writer.Owner) !void {
     var group: trading.oms.IntentGroup = .{ .first_intent_sequence = 1001, .count = 2 };
     for ([_]u128{ 20, 30 }, [_]u128{ 101, 102 }, 0..) |account, instrument, index| group.members[index] = .{
         .intent_sequence = 1001 + index,
@@ -1403,9 +1403,9 @@ test "09a fee adjustment reverses currency independently and preserves original 
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try initializeForScenario(owner, .cycle_spot_zero);
     try exercisePartitionOrders(owner, .cycle_spot_zero);
     var event = feeEvent(owner, 1);
@@ -1428,9 +1428,9 @@ test "09a fee adjustment reverses currency independently and preserves original 
     try std.testing.expectEqual(@as(i128, 1), owner.shard.economic_projection.portfolio.base_fee_atoms);
     try std.testing.expectEqualDeep(original, owner.shard.economic_projection.applied_fills[0]);
     try owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
 }
 
@@ -1442,10 +1442,10 @@ test "09a fee adjustment every append commit and checkpoint failure recovers com
         defer allocator.destroy(memory);
         memory.* = .init();
         defer memory.deinit();
-        const owner = try allocator.create(demo.Owner);
+        const owner = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(owner);
         const store = memory.interface();
-        try demo.Owner.bootstrapInto(owner, store, undefined, .{ .domain = .decision_log, .id = 91 });
+        try decision_writer.Owner.bootstrapInto(owner, store, undefined, .{ .domain = .decision_log, .id = 91 });
         try initializeForScenario(owner, .joint);
         try exercisePartitionOrders(owner, .joint);
         try owner.checkpoint();
@@ -1463,16 +1463,16 @@ test "09a fee adjustment every append commit and checkpoint failure recovers com
         owner.store = store;
         try std.testing.expect(owner.closed);
         if (cut != 3) try std.testing.expectEqualSlices(u8, &before, &owner.shard.canonicalStateDigest());
-        const recovered = try allocator.create(demo.Owner);
+        const recovered = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, store, undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(recovered, store, undefined, owner.stream);
         try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         try std.testing.expectEqual(@as(u8, if (cut == 3) 1 else 0), recovered.shard.economic_projection.fee_revision_count);
         try std.testing.expectEqual(@as(i128, if (cut == 3) 2 else 0), recovered.shard.economic_projection.portfolio.fee_atoms);
     }
 }
 
-fn feeEvent(owner: *demo.Owner, sequence: u64) trading.CanonicalEvent {
+fn feeEvent(owner: *decision_writer.Owner, sequence: u64) trading.CanonicalEvent {
     const adjustment: trading.canonical.Payload = .{ .fee_adjustment = .{
         .original = owner.shard.economic_projection.feeOrigin(1),
         .identity = 9900,
@@ -1495,7 +1495,7 @@ fn feeEvent(owner: *demo.Owner, sequence: u64) trading.CanonicalEvent {
     return event;
 }
 
-fn exerciseFeeRevisions(owner: *demo.Owner) !void {
+fn exerciseFeeRevisions(owner: *decision_writer.Owner) !void {
     var event = feeEvent(owner, 1);
     const original_fill = owner.shard.economic_projection.applied_fills[0];
     const account_b = owner.shard.accountState(30).?.economic_projection.semanticDigest();
@@ -1586,7 +1586,7 @@ fn exerciseFeeRevisions(owner: *demo.Owner) !void {
     }
 }
 
-fn prepareCycleClosure(owner: *demo.Owner, scenario: Scenario) !void {
+fn prepareCycleClosure(owner: *decision_writer.Owner, scenario: Scenario) !void {
     if (scenario == .cycle_spot_zero) {
         var correction = feeEvent(owner, 1);
         correction.venue.event.fee_adjustment.new_fee = .{ .asset = 0x425443, .atoms = 1 };
@@ -1667,7 +1667,7 @@ fn prepareCycleClosure(owner: *demo.Owner, scenario: Scenario) !void {
     for ([_]u128{ 20, 30 }) |account| try reconcileDomainAccount(owner, account, gateway);
 }
 
-fn exerciseClosedHistory(owner: *demo.Owner) !void {
+fn exerciseClosedHistory(owner: *decision_writer.Owner) !void {
     const allocator = std.testing.allocator;
     const gateway = try allocator.create(@import("../../../execution/execution_gateway.zig").Gateway);
     defer allocator.destroy(gateway);
@@ -1700,7 +1700,7 @@ fn verifyScopeRejections(shard: *trading.TradingShard) !void {
     try std.testing.expectEqualSlices(u8, &before, &shard.canonicalStateDigest());
 }
 
-fn exerciseDomainHistory(owner: *demo.Owner) !void {
+fn exerciseDomainHistory(owner: *decision_writer.Owner) !void {
     const gateway_module = @import("../../../execution/execution_gateway.zig");
     const allocator = std.testing.allocator;
     const memory = try allocator.create(durable.MemoryAdapter);
@@ -1734,7 +1734,7 @@ fn exerciseDomainHistory(owner: *demo.Owner) !void {
     try std.testing.expect(owner.shard.business_history_root.?.generation > root.generation);
 }
 
-pub fn reconcileDomainAccount(owner: *demo.Owner, account: u128, gateway: *@import("../../../execution/execution_gateway.zig").Gateway) !void {
+pub fn reconcileDomainAccount(owner: *decision_writer.Owner, account: u128, gateway: *@import("../../../execution/execution_gateway.zig").Gateway) !void {
     if (account == owner.shard.exchange_account_identity) return reconcileAccountView(owner, account, gateway, &owner.shard);
     for (owner.shard.secondary_accounts[0..owner.shard.secondary_account_count]) |*partition| {
         if (partition.identity == account) return reconcileAccountView(owner, account, gateway, &partition.state);
@@ -1742,7 +1742,7 @@ pub fn reconcileDomainAccount(owner: *demo.Owner, account: u128, gateway: *@impo
     return error.InvalidAccountView;
 }
 
-noinline fn reconcileAccountView(owner: *demo.Owner, account: u128, gateway: *@import("../../../execution/execution_gateway.zig").Gateway, state: anytype) !void {
+noinline fn reconcileAccountView(owner: *decision_writer.Owner, account: u128, gateway: *@import("../../../execution/execution_gateway.zig").Gateway, state: anytype) !void {
     const cursor = state.reconciliation_cursor;
     const window_id: u128 = if (cursor) |prior| prior.identity + 1 else 10000;
     const round: u64 = @intCast(window_id - 10000);
@@ -1814,7 +1814,7 @@ fn failNthCommit(context: *anyopaque, io: std.Io, stream: durable.StreamIdentity
     const memory: *durable.MemoryAdapter = @ptrCast(@alignCast(context));
     try memory.interface().commit(io, stream, barrier);
 }
-fn exerciseFailedGroup(owner: *demo.Owner, input: trading.CanonicalEvent, at_commit: bool) !void {
+fn exerciseFailedGroup(owner: *decision_writer.Owner, input: trading.CanonicalEvent, at_commit: bool) !void {
     const store = owner.store;
     var failing = store.vtable.*;
     if (at_commit) failing.commit = failNthCommit else failing.append = failNthAppend;
@@ -1824,9 +1824,9 @@ fn exerciseFailedGroup(owner: *demo.Owner, input: trading.CanonicalEvent, at_com
     try std.testing.expect(owner.closed);
     try std.testing.expectEqual(@as(u16, 0), owner.shard.oms.order_count);
     try std.testing.expectEqual(@as(u8, 0), owner.shard.cycles.count);
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, store, undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, store, undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try std.testing.expectEqual(@as(u16, 0), recovered.shard.oms.command_history_count);
     try std.testing.expectEqual(@as(i128, 0), (try recovered.shard.oms.reservationsForAccount(1, 20)).atoms);
@@ -1858,7 +1858,7 @@ const CountingAdapter = struct {
     fn stop(_: *anyopaque, _: @import("../../../execution/venue_adapter.zig").DrainDeadline) @import("../../../execution/venue_adapter.zig").StopError!void {}
 };
 
-fn applyAdapterInput(owner: *demo.Owner, input: trading.CanonicalEvent) !void {
+fn applyAdapterInput(owner: *decision_writer.Owner, input: trading.CanonicalEvent) !void {
     var batch: trading.canonical.AdapterOutputBatch = .{};
     try batch.append(input.venue);
     var implementation: CountingAdapter = .{ .account = input.venue.envelope.exchange_account.?, .pending = batch };
@@ -1867,7 +1867,7 @@ fn applyAdapterInput(owner: *demo.Owner, input: trading.CanonicalEvent) !void {
     try std.testing.expect((try adapter.tryDrain()) == null);
 }
 
-fn exerciseDispatch(owner: *demo.Owner, first_command: u64) !void {
+fn exerciseDispatch(owner: *decision_writer.Owner, first_command: u64) !void {
     const gateway_module = @import("../../../execution/execution_gateway.zig");
     const allocator = std.testing.allocator;
     const memory = try allocator.create(durable.MemoryAdapter);
@@ -1926,7 +1926,7 @@ fn exerciseDispatch(owner: *demo.Owner, first_command: u64) !void {
     }
 }
 
-fn exerciseSharedBudget(owner: *demo.Owner) !void {
+fn exerciseSharedBudget(owner: *decision_writer.Owner) !void {
     const reasons = @import("../../../trading/trading_shard_event.zig").RejectReason;
     for ([_]u128{ 101, 103 }) |instrument| {
         _ = try owner.apply(fixture.atGroup(45, .{ .identity = @intCast(1300 + instrument), .account_scope = 20, .payload = .{ .margin_rules_activated = .{
@@ -2094,9 +2094,9 @@ test "05a Owner requires an independently pinned complete deployment digest befo
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const rows = try configurationRows();
     const begin: trading.CanonicalEvent = .{ .core = .{ .identity = 1, .payload = .{ .deployment_configuration = rows[0] } } };
     try std.testing.expectError(error.DeploymentAnchorRequired, owner.apply(begin));
@@ -2107,9 +2107,9 @@ test "05a Owner requires an independently pinned complete deployment digest befo
     try std.testing.expectError(error.ImmutableDeploymentConfiguration, owner.pinDeploymentDigest(@splat(2)));
     try std.testing.expectError(error.InvalidDecisionDomain, owner.apply(.{ .core = .{ .identity = 13, .payload = .{ .decision_domain_bound = .{ .domain = 1, .stream = 92 } } } }));
     try owner.sealBootstrap();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expect(recovered.shard.deployment.sealed);
     try std.testing.expect(recovered.deployment_anchor == null);
     try recovered.pinDeploymentDigest(rows[0].begin.expected_digest);
@@ -2133,10 +2133,10 @@ test "05a uncommitted deployment seal never publishes and orphan tail remains cl
         defer allocator.destroy(memory);
         memory.* = .init();
         defer memory.deinit();
-        const owner = try allocator.create(demo.Owner);
+        const owner = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(owner);
         const store = memory.interface();
-        try demo.Owner.bootstrapInto(owner, store, undefined, .{ .domain = .decision_log, .id = 91 });
+        try decision_writer.Owner.bootstrapInto(owner, store, undefined, .{ .domain = .decision_log, .id = 91 });
         const rows = try configurationRows();
         try owner.pinDeploymentDigest(rows[0].begin.expected_digest);
         for (rows[0 .. rows.len - 1], 0..) |row, index| _ = try owner.apply(.{ .core = .{ .identity = index + 1, .payload = .{ .deployment_configuration = row } } });
@@ -2149,9 +2149,9 @@ test "05a uncommitted deployment seal never publishes and orphan tail remains cl
         try std.testing.expect(owner.closed);
         try std.testing.expect(!owner.shard.deployment.sealed);
         try std.testing.expectEqualSlices(u8, &before, &owner.shard.canonicalStateDigest());
-        const recovered = try allocator.create(demo.Owner);
+        const recovered = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, store, undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(recovered, store, undefined, owner.stream);
         try std.testing.expectEqualSlices(u8, &before, &recovered.shard.canonicalStateDigest());
         try std.testing.expect(!recovered.shard.deployment.sealed);
         try std.testing.expectEqual(at_commit, recovered.closed);
@@ -2183,9 +2183,9 @@ test "05a maximum complete deployment installs across checkpoints and is immutab
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try owner.pinDeploymentDigest(configuration.header.?.expected_digest);
     try owner.installDeployment(configuration);
     try std.testing.expect(owner.shard.deployment.sealed);
@@ -2197,9 +2197,9 @@ test "05a maximum complete deployment installs across checkpoints and is immutab
     const persisted = try memory.interface().recover(undefined, owner.stream);
     std.debug.print("05a maximum-manifest snapshot_bytes={d} checkpoint_generation={d}\n", .{ persisted.snapshot.len, owner.shard.checkpointGeneration() });
     try std.testing.expect(persisted.snapshot.len < durable.max_snapshot_bytes);
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try recovered.pinDeploymentDigest(configuration.header.?.expected_digest);
     try recovered.installDeployment(configuration);

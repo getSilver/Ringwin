@@ -1,7 +1,7 @@
 const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const history = @import("../../../persistence/business_history.zig");
@@ -32,9 +32,9 @@ fn exerciseColdFee(account: u128) !void {
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try closed_cycle.initializeResidualEconomicsOwner(owner);
     try std.testing.expectEqual(@as(u8, 0), owner.shard.cycles.count);
     const original = accountEconomics(&owner.shard, account).feeOrigin(1).?;
@@ -45,9 +45,9 @@ fn exerciseColdFee(account: u128) !void {
     _ = try owner.archiveFillHistoryForAccount(account, 1, gateway);
     try std.testing.expect(accountEconomics(&owner.shard, account).feeOrigin(1) == null);
     try owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expect(accountEconomics(&recovered.shard, account).feeOrigin(1) == null);
     var record = fixture.canonicalAt(80, 1, .{ .fee_adjustment = .{
         .identity = 800,

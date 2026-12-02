@@ -1,7 +1,7 @@
 const std = @import("std");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
 const trading = @import("../../../trading/trading_shard.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const domain_fixture = @import("multi_account_authority_acceptance.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
@@ -12,9 +12,9 @@ test "02 configured domain lease delivery retains target binding and independent
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try domain_fixture.initializePythonOwner(owner);
     const shard = &owner.shard;
     const before = shard.authoritativeBarrier();
@@ -77,9 +77,9 @@ test "02 configured domain lease delivery retains target binding and independent
     try std.testing.expectError(error.RiskLeaseOversubscribed, shard.apply(.{ .core = try coordination.riskLeaseEventForShard(increase, .shard_0, shard) }));
     try std.testing.expectEqualDeep(renewed_digest, shard.canonicalStateDigest());
     try owner.checkpoint();
-    const restored = try allocator.create(demo.Owner);
+    const restored = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(restored);
-    try demo.Owner.recoverInto(restored, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.recoverInto(restored, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try std.testing.expectEqual(@as(u64, 4), restored.shard.risk_lease_version);
     try std.testing.expectEqual(before + 40, restored.shard.risk_lease_valid_through_barrier);
     try std.testing.expectEqual(@as(i128, 35), restored.shard.accountState(30).?.risk_lease_atoms);

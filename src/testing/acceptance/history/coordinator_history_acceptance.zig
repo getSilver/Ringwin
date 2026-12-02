@@ -3,7 +3,7 @@ const std = @import("std");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
 const acceptance = @import("order_gateway_archive_acceptance.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const canonical = @import("../../../model/canonical_event.zig");
 const windows = @import("reconciliation_archive_acceptance.zig");
 const economics = @import("../../../portfolio/economics.zig");
@@ -17,7 +17,7 @@ pub fn createForcedHarness(index: usize) !*acceptance.ArchiveHarness {
     // Bounded synthetic disk for complete four-shard source/proof retention.
     harness.backend.memory.archive_quota = 128 * 1024 * 1024;
     harness.stream.id += 10000;
-    try demo.Owner.bootstrapInto(harness.owner, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.bootstrapInto(harness.owner, harness.backend.interface(), undefined, harness.stream);
     for (fixture.genesisEvents(.{ .strategy_identity = 1, .config_version = 1, .activation_identity = 1, .activation_barrier = 0 }, .leveraged)) |original| {
         var input = original;
         if (input.core.payload == .virtual_portfolio_activated) input.core.payload.virtual_portfolio_activated.portfolio_identity = index + 11;
@@ -44,9 +44,9 @@ pub fn createForcedHarness(index: usize) !*acceptance.ArchiveHarness {
 fn recoverShard(harness: *acceptance.ArchiveHarness) !void {
     try harness.owner.checkpoint();
     const before = harness.owner.shard.canonicalStateDigest();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
     try std.testing.expectEqualDeep(before, recovered.shard.canonicalStateDigest());
     @memcpy(std.mem.asBytes(harness.owner), std.mem.asBytes(recovered));
     harness.gateway.init();
@@ -83,10 +83,10 @@ test "08 forced archive publication Core Gateway checkpoint and query faults ret
         harness.backend.stage = stage;
         try std.testing.expectError(if (stage == .decision_commit) error.DecisionLogUnavailable else error.InjectedEio, harness.owner.archiveForcedExecutionHistory(8001, &coordinator, harness.gateway));
         try std.testing.expect(harness.owner.closed);
-        const restored = try std.testing.allocator.create(demo.Owner);
+        const restored = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(restored);
         const store = harness.backend.memory.interface();
-        try demo.Owner.recoverInto(restored, store, undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(restored, store, undefined, harness.stream);
         var after = restored.shard.economicSummary();
         after.ledger_transactions = before.ledger_transactions;
         try std.testing.expectEqualDeep(before, after);

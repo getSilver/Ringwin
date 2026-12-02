@@ -9001,7 +9001,7 @@ test "optimization owned Core and Venue rollback matches nested public candidate
 }
 
 test "03 canonical funding snapshot rejects forged deployment ownership evidence" {
-    const demo = @import("../runtime/demo/demo_authority.zig");
+    const decision_writer = @import("../runtime/decision_writer.zig");
     const durable = @import("../persistence/durable_store.zig");
     const fixture = @import("../testing/support/trading_shard_fixture.zig");
     const setup = @import("../testing/acceptance/core/shared_venue_delivery_acceptance.zig");
@@ -9010,9 +9010,9 @@ test "03 canonical funding snapshot rejects forged deployment ownership evidence
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
     try setup.initialize(owner, 0);
     var event = fixture.canonicalAt(30, 1, .{ .funding_settlement = .{
         .identity = 500,

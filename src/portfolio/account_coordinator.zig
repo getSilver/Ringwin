@@ -3819,7 +3819,7 @@ pub const CoordinatorOwner = struct {
 
     /// Local transport outcomes use the same durable shard apply boundary as
     /// Venue facts; the coordinator only checks the immutable owner binding.
-    pub fn applyGatewayOutcome(self: *const CoordinatorOwner, outcome: GatewayOutcome, owner: *@import("../runtime/demo/demo_authority.zig").Owner) !void {
+    pub fn applyGatewayOutcome(self: *const CoordinatorOwner, outcome: GatewayOutcome, owner: *@import("../runtime/decision_writer.zig").Owner) !void {
         _ = try self.coordinator.gateway_ownership.complete(outcome);
         const summary = self.coordinator.summaries[@intFromEnum(outcome.shard_id)];
         const shard = try owner.source();
@@ -3850,7 +3850,7 @@ pub const CoordinatorOwner = struct {
     }
 
     /// A safe terminal OMS qualification pins Unknown and unresolved references.
-    pub fn retireGateway(self: *CoordinatorOwner, shard_id: ShardId, command_id: u64, shard_owner: *const @import("../runtime/demo/demo_authority.zig").Owner) !void {
+    pub fn retireGateway(self: *CoordinatorOwner, shard_id: ShardId, command_id: u64, shard_owner: *const @import("../runtime/decision_writer.zig").Owner) !void {
         const shard = try shard_owner.source();
         const summary = self.coordinator.summaries[@intFromEnum(shard_id)];
         if (!summary.present or summary.value.virtual_portfolio != shard.portfolio_identity) return error.CrossShardDelivery;
@@ -3904,7 +3904,7 @@ pub const CoordinatorOwner = struct {
 
     /// Commit through the target single writer before acknowledging this delivery.
     /// Retry consumes the same immutable record; no transport method is called.
-    pub fn deliverVenueFact(self: *CoordinatorOwner, shard_id: ShardId, owner: *@import("../runtime/demo/demo_authority.zig").Owner) !bool {
+    pub fn deliverVenueFact(self: *CoordinatorOwner, shard_id: ShardId, owner: *@import("../runtime/decision_writer.zig").Owner) !bool {
         if (self.closed) return error.CoordinatorWriterClosed;
         const shard = try owner.source();
         const index = @intFromEnum(shard_id);
@@ -3927,7 +3927,7 @@ pub const CoordinatorOwner = struct {
     }
 
     /// Fixed shard order; a failed writer cannot prevent sibling safety delivery.
-    pub fn deliverAccountSafety(self: *const CoordinatorOwner, owners: [max_shards]*@import("../runtime/demo/demo_authority.zig").Owner, now_monotonic_ns: u64) ![max_shards]?anyerror {
+    pub fn deliverAccountSafety(self: *const CoordinatorOwner, owners: [max_shards]*@import("../runtime/decision_writer.zig").Owner, now_monotonic_ns: u64) ![max_shards]?anyerror {
         if (now_monotonic_ns == 0) return error.InvalidSafetyTime;
         for (owners, 0..) |owner, index| {
             const summary = self.coordinator.summaries[index];
@@ -3943,7 +3943,7 @@ pub const CoordinatorOwner = struct {
         return failures;
     }
 
-    fn deliverShardSafety(self: *const CoordinatorOwner, shard_id: ShardId, owner: *@import("../runtime/demo/demo_authority.zig").Owner, now_monotonic_ns: u64) !void {
+    fn deliverShardSafety(self: *const CoordinatorOwner, shard_id: ShardId, owner: *@import("../runtime/decision_writer.zig").Owner, now_monotonic_ns: u64) !void {
         const target = owner.shard.operational_state.target_identity;
         if (self.coordinator.margin_gate.identity != 0)
             try applySafety(owner, try accountGateEvent(.{ .shard_id = shard_id, .gate = self.coordinator.margin_gate }, target), now_monotonic_ns);
@@ -3962,7 +3962,7 @@ pub const CoordinatorOwner = struct {
         }
     }
 
-    fn applySafety(owner: *@import("../runtime/demo/demo_authority.zig").Owner, input: trading.CoreEvent, now_monotonic_ns: u64) !void {
+    fn applySafety(owner: *@import("../runtime/decision_writer.zig").Owner, input: trading.CoreEvent, now_monotonic_ns: u64) !void {
         var event = input;
         event.monotonic_time = now_monotonic_ns;
         event.time_presence.monotonic = true;
@@ -3970,7 +3970,7 @@ pub const CoordinatorOwner = struct {
     }
 
     /// Freeze instrument-specific contributions before the existing explicit allocation protocol.
-    pub fn acceptForcedVenueFact(self: *CoordinatorOwner, record: canonical.EventRecord, owners: [max_shards]*const @import("../runtime/demo/demo_authority.zig").Owner) !void {
+    pub fn acceptForcedVenueFact(self: *CoordinatorOwner, record: canonical.EventRecord, owners: [max_shards]*const @import("../runtime/decision_writer.zig").Owner) !void {
         if (record.event != .forced_execution) return error.InvalidVenueFact;
         const execution = record.event.forced_execution;
         try (canonical.ForcedExecutionSource{ .execution = execution, .envelope = record.envelope }).validate();
@@ -4093,7 +4093,7 @@ pub const CoordinatorOwner = struct {
         }
     }
 
-    pub fn acceptVenueFactFromOwners(self: *CoordinatorOwner, record: canonical.EventRecord, owners: [max_shards]*const @import("../runtime/demo/demo_authority.zig").Owner) !void {
+    pub fn acceptVenueFactFromOwners(self: *CoordinatorOwner, record: canonical.EventRecord, owners: [max_shards]*const @import("../runtime/decision_writer.zig").Owner) !void {
         if (record.event == .forced_execution) return self.acceptForcedVenueFact(record, owners);
         if (record.event == .fee_adjustment) {
             var target: ?u2 = null;
@@ -4137,7 +4137,7 @@ pub const CoordinatorOwner = struct {
         try self.acceptVenueFactTargets(record, if (target) |index| @as(u4, 1) << index else 0);
     }
 
-    fn feeOriginVerified(owner: *const @import("../runtime/demo/demo_authority.zig").Owner, record: canonical.EventRecord) !bool {
+    fn feeOriginVerified(owner: *const @import("../runtime/decision_writer.zig").Owner, record: canonical.EventRecord) !bool {
         const shard = try owner.source();
         const fee = record.event.fee_adjustment;
         const view = venueAccountView(shard, fee.exchange_account) orelse return false;
@@ -4156,7 +4156,7 @@ pub const CoordinatorOwner = struct {
 
     /// Resolve order events from Gateway's already durable, origin-qualified wire ID.
     /// No raw OMS client ID or shard-local order number is ownership evidence.
-    pub fn acceptVenueFactFromGateway(self: *CoordinatorOwner, record: canonical.EventRecord, gateway: *const @import("../execution/execution_gateway.zig").Gateway, owners: [max_shards]*const @import("../runtime/demo/demo_authority.zig").Owner) !void {
+    pub fn acceptVenueFactFromGateway(self: *CoordinatorOwner, record: canonical.EventRecord, gateway: *const @import("../execution/execution_gateway.zig").Gateway, owners: [max_shards]*const @import("../runtime/decision_writer.zig").Owner) !void {
         const client = switch (record.event) {
             .order_dispatch_result => |result| result.client_order_id,
             .fill => |fill| fill.client_order_id,
@@ -4343,7 +4343,7 @@ pub const CoordinatorOwner = struct {
         try self.apply(.{ .forced_history_checked = .{ .allocation = allocation, .proof = result.proof } });
     }
 
-    pub fn ackForcedDelivery(self: *CoordinatorOwner, delivery: Delivery, shard_owner: *const @import("../runtime/demo/demo_authority.zig").Owner) !void {
+    pub fn ackForcedDelivery(self: *CoordinatorOwner, delivery: Delivery, shard_owner: *const @import("../runtime/decision_writer.zig").Owner) !void {
         const shard = try shard_owner.source();
         const owner = self.coordinator.forced_source_owners[@intFromEnum(delivery.shard_id)];
         if (owner.portfolio != shard.portfolio_identity or (shard.decision_domain_identity != 0 and owner.decision_domain != shard.decision_domain_identity) or
@@ -4795,15 +4795,15 @@ test "03 malformed initial venue stream cannot bind a source or retain account a
     }
 }
 test "04 account scoped summaries keep secondary economics and OMS reservations separate" {
-    const DemoOwner = @import("../runtime/demo/demo_authority.zig").Owner;
+    const DecisionOwner = @import("../runtime/decision_writer.zig").Owner;
     const allocator = std.testing.allocator;
     const memory = try allocator.create(durable.MemoryAdapter);
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owner = try allocator.create(DemoOwner);
+    const owner = try allocator.create(DecisionOwner);
     defer allocator.destroy(owner);
-    try DemoOwner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try DecisionOwner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try @import("../testing/acceptance/core/multi_account_authority_acceptance.zig").initializePythonOwner(owner);
     var group: trading.oms.IntentGroup = .{ .first_intent_sequence = 1001, .count = 2 };
     for ([_]u128{ 20, 30 }, [_]u128{ 101, 102 }, 0..) |account, instrument, index| group.members[index] = .{

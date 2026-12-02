@@ -5,6 +5,7 @@ const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const failover = @import("../../../runtime/failover.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
@@ -100,7 +101,7 @@ fn ingestBootstrapRound(implementation: *okx.OkxVenueAdapter) !void {
     }
 }
 
-fn applyDrain(owner: *demo.Owner, adapter: venue.VenueAdapter) !bool {
+fn applyDrain(owner: *decision_writer.Owner, adapter: venue.VenueAdapter) !bool {
     const batch = (try adapter.tryDrain()) orelse return false;
     try owner.applyAdapterBatch(batch);
     return true;
@@ -257,9 +258,9 @@ fn executeRawPrivateFillRecovery() !void {
     var implementation = okx.OkxVenueAdapter.init(allocator, &chain, clock.interface(), profile(), rules());
     implementation.attachPrivateReconciler(&reconciler);
     const adapter = implementation.adapter();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     try @import("../../contracts/venue_adapter_contract.zig").activateTestAssets(owner);
     try adapter.start(.{ .venue = 1, .environment = .demo, .exchange_account = 2, .adapter_session = 1, .request_capacity = 4, .output_capacity = 4, .asset_definitions = owner.shard.activatedAssets(), .instrument_definitions = owner.shard.instrument_registry });
     try implementation.beginPrivateSession();
@@ -332,13 +333,13 @@ fn executeRawPrivateFillRecovery() !void {
     const tail_memory = try allocator.create(durable.MemoryAdapter);
     defer allocator.destroy(tail_memory);
     @memcpy(std.mem.asBytes(tail_memory), std.mem.asBytes(memory));
-    const after_report = try allocator.create(demo.Owner);
+    const after_report = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(after_report);
-    try demo.Owner.recoverInto(after_report, tail_memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(after_report, tail_memory.interface(), undefined, stream);
     const report_digest = after_report.shard.canonicalStateDigest();
-    const raw_replayed_after_report = try allocator.create(demo.Owner);
+    const raw_replayed_after_report = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(raw_replayed_after_report);
-    try demo.Owner.recoverInto(raw_replayed_after_report, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(raw_replayed_after_report, memory.interface(), undefined, stream);
     var tail_raw = try raw_ingress.DurableSink.init(memory.interface(), undefined, .{ .domain = .raw_ingress, .id = 3 });
     var tail_chain: live.Chain = .{ .mode = .demo_live, .qualification = qualification(), .raw_sink = tail_raw.interface(), .transport = transport.interface() };
     var tail_clock = Clock{};
@@ -405,9 +406,9 @@ fn executeRawPrivateFillRecovery() !void {
     try std.testing.expectEqual(@as(i64, 10_000), try after_report.shard.economic_projection.appliedCanonicalFillQuantity(@intCast(command.order_id)));
     const fill_digest = after_report.shard.canonicalStateDigest();
     try std.testing.expect(!std.mem.eql(u8, &report_digest, &fill_digest));
-    const after_fill = try allocator.create(demo.Owner);
+    const after_fill = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(after_fill);
-    try demo.Owner.recoverInto(after_fill, tail_memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(after_fill, tail_memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &fill_digest, &after_fill.shard.canonicalStateDigest());
     try std.testing.expectEqual(@as(i64, 10_000), try after_fill.shard.economic_projection.appliedCanonicalFillQuantity(@intCast(command.order_id)));
     // The recovered Owner remains behind its process admission fence. Continue
@@ -438,9 +439,9 @@ fn executeRawPrivateFillRecovery() !void {
     try std.testing.expectEqual(@as(usize, 2), consumer.proposals);
     try std.testing.expectEqual(@as(i64, 0), consumer.possible_quantity);
     const reconciled_digest = owner.shard.canonicalStateDigest();
-    const reconciled_owner = try allocator.create(demo.Owner);
+    const reconciled_owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(reconciled_owner);
-    try demo.Owner.recoverInto(reconciled_owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(reconciled_owner, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &reconciled_digest, &reconciled_owner.shard.canonicalStateDigest());
 
     const full_sequence = owner.shard.authoritativeBarrier() + 1;
@@ -464,9 +465,9 @@ fn executeRawPrivateFillRecovery() !void {
     try std.testing.expect(owner.shard.accountReconciliationPending());
     try expectAccountProjectionEqual(&account_before_refresh, &owner.shard.canonical_account);
     const pending_digest = owner.shard.canonicalStateDigest();
-    const pending_recovered = try allocator.create(demo.Owner);
+    const pending_recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(pending_recovered);
-    try demo.Owner.recoverInto(pending_recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(pending_recovered, memory.interface(), undefined, stream);
     try std.testing.expect(pending_recovered.shard.accountReconciliationPending());
     try expectAccountProjectionEqual(&account_before_refresh, &pending_recovered.shard.canonical_account);
     try std.testing.expectEqualSlices(u8, &pending_digest, &pending_recovered.shard.canonicalStateDigest());
@@ -524,9 +525,9 @@ fn executeRawPrivateFillRecovery() !void {
     try std.testing.expectEqual(@as(i64, 1_000), owner.shard.economicSummary().portfolio.rebate_atoms);
 
     const live_digest = owner.shard.canonicalStateDigest();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &live_digest, &(try recovered.source()).canonicalStateDigest());
     const Replay = struct {
         count: u64 = 0,
@@ -582,9 +583,9 @@ fn checkReadyEconomicFault(fee: ?[]const u8, asset: []const u8, expected: canoni
     var implementation = okx.OkxVenueAdapter.init(allocator, &chain, clock.interface(), profile(), rules());
     implementation.attachPrivateReconciler(&reconciler);
     const adapter = implementation.adapter();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     for (@import("../../../trading/asset_registry.zig").testDefinitions(6, 8)) |original_definition| {
         var definition = original_definition;
         if (ownership == .external_single_limit and definition.asset == 0x425443) definition.max_single_atoms = 40000;
@@ -662,9 +663,9 @@ fn checkReadyEconomicFault(fee: ?[]const u8, asset: []const u8, expected: canoni
         try std.testing.expectError(error.DecisionLogUnavailable, owner.applyAdapterBatch(output));
         try std.testing.expectError(error.DecisionLogUnavailable, owner.source());
         try std.testing.expectEqualDeep(economic_before, owner.shard.economicSummary());
-        const failed_recovery = try allocator.create(demo.Owner);
+        const failed_recovery = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(failed_recovery);
-        try std.testing.expectError(error.DecisionLogUnavailable, demo.Owner.recoverInto(failed_recovery, memory.interface(), undefined, stream));
+        try std.testing.expectError(error.DecisionLogUnavailable, decision_writer.Owner.recoverInto(failed_recovery, memory.interface(), undefined, stream));
         const pending_raw = try memory.interface().recover(undefined, .{ .domain = .raw_ingress, .id = 1 });
         try std.testing.expectEqual(ingress.raw_evidence.stream_sequence, pending_raw.committed_barrier);
         try std.testing.expectEqual(pending_raw.last_sequence, pending_raw.committed_barrier);
@@ -732,9 +733,9 @@ fn checkReadyEconomicFault(fee: ?[]const u8, asset: []const u8, expected: canoni
     try std.testing.expect(!owner.shard.operational_state.effectiveTradingAuthority());
     try std.testing.expectEqualDeep(economic_before, owner.shard.economicSummary());
     try std.testing.expectEqual(@as(i64, 0), try owner.shard.economic_projection.appliedCanonicalFillQuantity(command.order_id));
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expect(recovered.shard.oms.recovery_only);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const snapshot_buffer = try std.heap.page_allocator.alloc(u8, durable.max_snapshot_bytes);
@@ -818,9 +819,9 @@ test "OKX activated high precision account facts survive Owner replay without ol
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     for (@import("../../../trading/asset_registry.zig").testDefinitions(12, 9)) |definition|
         _ = try owner.apply(.{ .core = .{ .identity = definition.asset, .payload = .{ .asset_definition_activated = definition } } });
     const economics_before = owner.shard.economicSummary();
@@ -872,9 +873,9 @@ test "OKX activated high precision account facts survive Owner replay without ol
     try std.testing.expect(!owner.shard.genesisReady());
     try std.testing.expectEqual(@as(u64, 0), owner.shard.economic_fault_count);
     try owner.sealBootstrap();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try std.testing.expectEqualDeep(owner.shard.activatedAssets(), recovered.shard.activatedAssets());
     const trading = @import("../../../trading/trading_shard.zig");
@@ -887,7 +888,7 @@ test "OKX activated high precision account facts survive Owner replay without ol
     try std.testing.expectEqual(@as(u64, 1), chain.next_attempt_id);
 }
 
-fn bootstrapNativePrivateAccount(owner: *demo.Owner, implementation: *okx.OkxVenueAdapter, cash_text: []const u8) !void {
+fn bootstrapNativePrivateAccount(owner: *decision_writer.Owner, implementation: *okx.OkxVenueAdapter, cash_text: []const u8) !void {
     const adapter = implementation.adapter();
     try implementation.beginPrivateSession();
     const bootstrap = [_][]const u8{
@@ -942,9 +943,9 @@ fn runNativeSettlementFees(case: NativeSettlementCase, arrival: NativeArrival, w
     memory.* = .init();
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     var definitions = @import("../../../trading/asset_registry.zig").testDefinitions(if (inexact) 6 else if (wide) 18 else 12, if (with_rest) 9 else 8);
     if (wide) {
         definitions[0].max_single_atoms = 100_000_000_000_000_000_000;
@@ -1184,9 +1185,9 @@ fn runNativeSettlementFees(case: NativeSettlementCase, arrival: NativeArrival, w
         try std.testing.expectEqualSlices(u8, &fault_digest, &owner.shard.canonicalStateDigest());
     }
     try owner.shard.assertClosures();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const bytes = try std.heap.page_allocator.alloc(u8, durable.max_snapshot_bytes);
     defer std.heap.page_allocator.free(bytes);
@@ -1241,9 +1242,9 @@ fn checkNativeBaseFees(nonunit: bool, mode: enum { normal, legacy_precision, con
     memory.* = .init();
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     const wide = mode == .wide;
     const cumulative = mode == .cumulative;
     var definitions = @import("../../../trading/asset_registry.zig").testDefinitions(if (wide) 14 else 12, if (wide) 18 else if (mode == .legacy_precision) 8 else 9);
@@ -1546,9 +1547,9 @@ fn checkNativeBaseFees(nonunit: bool, mode: enum { normal, legacy_precision, con
         }
     }
     try owner.shard.assertClosures();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const bytes = try std.heap.page_allocator.alloc(u8, durable.max_snapshot_bytes);
     defer std.heap.page_allocator.free(bytes);
@@ -1599,9 +1600,9 @@ test "activated balance limits reject cumulative Suspense growth before Owner co
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     var definitions = @import("../../../trading/asset_registry.zig").testDefinitions(6, 8);
     for (&definitions) |*definition| {
         definition.max_single_atoms = 100;
@@ -1629,9 +1630,9 @@ test "activated balance limits reject cumulative Suspense growth before Owner co
     try std.testing.expect(owner.closed);
     try std.testing.expectEqualDeep(before, owner.shard.economicSummary());
     try std.testing.expectEqualSlices(u8, &digest, &owner.shard.canonicalStateDigest());
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &digest, &recovered.shard.canonicalStateDigest());
     const bytes = try allocator.alloc(u8, durable.max_snapshot_bytes);
     defer allocator.free(bytes);
@@ -1694,9 +1695,9 @@ fn checkNativeThirdFees(mode: enum { normal, wide, unknown, inexact, conflict, c
     memory.* = .init();
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     const pair = @import("../../../trading/asset_registry.zig").testDefinitions(12, 9);
     var definitions: [3]canonical.AssetDefinition = .{ pair[0], pair[1], pair[0] };
     const third: canonical.AssetIdentity = 0x424e42;
@@ -1878,9 +1879,9 @@ fn checkNativeThirdFees(mode: enum { normal, wide, unknown, inexact, conflict, c
         }
     }
     try owner.shard.assertClosures();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const bytes = try std.heap.page_allocator.alloc(u8, durable.max_snapshot_bytes);
     defer std.heap.page_allocator.free(bytes);
@@ -1927,9 +1928,9 @@ fn checkNativeFundingBills(mode: enum { normal, unknown, inexact, range, conflic
     memory.* = .init();
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     const definitions = @import("../../../trading/asset_registry.zig").testDefinitions(12, 9);
     const policy: demo.Policy = .{ .schema = 3, .startup = .virgin, .asset_definitions = &definitions, .lot_size = .{ .coefficient = 1, .scale = 7 }, .exchange_account = 2, .portfolio_identity = 1, .strategy_identity = 40, .activation_identity = 50, .config_version = 1, .portfolio_allocation_atoms = 90_000_000_000_000, .risk_limit_atoms = 80_000_000_000_000, .price_tick_atoms = 250_000_000_000, .native_settlement_atoms = true, .decision_stream_id = 91, .dispatch_stream_id = 92, .decision_domain = 1, .node_identity = 1 };
     try policy.activateAssetsForOfflineValidation(owner);
@@ -2071,9 +2072,9 @@ fn checkNativeFundingBills(mode: enum { normal, unknown, inexact, range, conflic
             break;
         }
     };
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const bytes = try std.heap.page_allocator.alloc(u8, durable.max_snapshot_bytes);
     defer std.heap.page_allocator.free(bytes);
@@ -2142,9 +2143,9 @@ fn checkPrivateCheckpointHorizon() !void {
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 941 };
     const raw_stream: durable.StreamIdentity = .{ .domain = .raw_ingress, .id = 942 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     var definitions = @import("../../../trading/asset_registry.zig").testDefinitions(12, 8);
     const policy: demo.Policy = .{
         .schema = 3,
@@ -2208,12 +2209,12 @@ fn checkPrivateCheckpointHorizon() !void {
     try std.testing.expectEqual(@as(u8, 8), owner.shard.canonical_ingress_cursor_count);
     const private_boundary = owner.private_boundary.?;
     try std.testing.expectEqual(@as(u64, 8), private_boundary.adapter_session);
-    var committed = try recovery.CommittedInputs.init(memory.interface(), undefined, stream);
+    var committed = try recovery.CommittedInputs.init(owner);
     try std.testing.expectEqual(@as(usize, 0), committed.count);
     try std.testing.expectEqual(private_boundary.decision_barrier + 2, committed.next_sequence);
-    const restarted = try allocator.create(demo.Owner);
+    const restarted = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(restarted);
-    try demo.Owner.recoverWithIngressInto(restarted, memory.interface(), undefined, stream, raw_stream);
+    try decision_writer.Owner.recoverWithIngressInto(restarted, memory.interface(), undefined, stream, raw_stream);
     var replay_reconciler: private.Reconciler = .{};
     var replay_adapter = okx.OkxVenueAdapter.init(allocator, &chain, clock.interface(), implementation.profile, rules());
     replay_adapter.attachPrivateReconciler(&replay_reconciler);
@@ -2253,9 +2254,9 @@ fn checkPrivateCheckpointPartialFrame() !void {
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 941 };
     const raw_stream: durable.StreamIdentity = .{ .domain = .raw_ingress, .id = 942 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     var definitions = @import("../../../trading/asset_registry.zig").testDefinitions(12, 8);
     const policy: demo.Policy = .{
         .schema = 3,
@@ -2355,11 +2356,11 @@ fn checkPrivateCheckpointPartialFrame() !void {
     try std.testing.expect(incomplete.closed);
     try std.testing.expectEqualDeep(pre_frame_boundary, owner.private_boundary.?);
     try std.testing.expectEqual(@as(i128, 0), owner.shard.economicSummary().portfolio.fee_atoms);
-    var partial_index = try recovery.CommittedInputs.init(memory.interface(), undefined, stream);
+    var partial_index = try recovery.CommittedInputs.init(owner);
     try std.testing.expectEqual(@as(usize, 1), partial_index.count);
-    const restarted = try allocator.create(demo.Owner);
+    const restarted = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(restarted);
-    try demo.Owner.recoverWithIngressInto(restarted, memory.interface(), undefined, stream, raw_stream);
+    try decision_writer.Owner.recoverWithIngressInto(restarted, memory.interface(), undefined, stream, raw_stream);
     try std.testing.expectError(error.PrivateRecoveryBoundaryUnavailable, restarted.completeIngressRecovery());
     try std.testing.expect(restarted.shard.recovery_admission_pending);
     var replay_reconciler: private.Reconciler = .{};

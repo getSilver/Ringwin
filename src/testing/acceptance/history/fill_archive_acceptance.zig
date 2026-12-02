@@ -3,6 +3,7 @@ const std = @import("std");
 const acceptance = @import("order_gateway_archive_acceptance.zig");
 const canonical = @import("../../../model/canonical_event.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const trading = @import("../../../trading/trading_shard.zig");
@@ -65,9 +66,9 @@ test "Owner fill archive preserves Core fill economic coverage through cold proo
     try std.testing.expectEqualDeep(exchange, harness.owner.shard.economic_projection.exchange);
     try std.testing.expectEqualDeep(ledger_summary, harness.owner.shard.economic_projection.ledger_summary);
     try harness.owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try std.testing.expectEqual(@as(i64, 2), try recovered.shard.economic_projection.appliedCanonicalFillQuantity(command.order_id));
     try std.testing.expectEqual(@as(i64, 0), recovered.shard.oms.orderById(command.order_id).?.cumulative_quantity);
@@ -295,9 +296,9 @@ test "Owner reclaims eighteen partial fill windows without losing per order quan
     // The bounded detail view retains sixteen entries while the complete
     // authoritative high-water count still covers all thirty-six archived fills.
     try std.testing.expectEqual(@as(u64, 36), harness.owner.shard.open_economic_fact_count);
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
     try std.testing.expectEqual(@as(u64, 36), recovered.shard.open_economic_fact_count);
     const gateway = try allocator.create(execution.Gateway);
     defer allocator.destroy(gateway);
@@ -420,9 +421,9 @@ test "07 Owner archives repeated third asset fees and rebates with complete ledg
     _ = try harness.owner.apply(account_window);
     _ = try harness.owner.archiveReconciliationWindowHistory(10000, harness.gateway);
     try harness.owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try std.testing.expectEqualDeep(native, recovered.shard.economic_projection.portfolio.nativeAsset(third).?);
     try std.testing.expectEqualDeep(exchange_native, recovered.shard.economic_projection.exchange.nativeAsset(third).?);
@@ -461,10 +462,10 @@ test "Owner fill archive publication and Gateway failure boundaries retain recov
         try std.testing.expectEqualDeep(exchange, harness.owner.shard.economic_projection.exchange);
         try std.testing.expectEqual(committed, harness.owner.shard.business_history_root != null);
         try std.testing.expectEqual(@as(u8, if (committed) 0 else 1), harness.owner.shard.economic_projection.applied_fill_count);
-        const recovered = try allocator.create(demo.Owner);
+        const recovered = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(recovered);
         const store = harness.backend.memory.interface();
-        try demo.Owner.recoverInto(recovered, store, undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, store, undefined, harness.stream);
         const gateway = try allocator.create(execution.Gateway);
         defer allocator.destroy(gateway);
         gateway.init();
@@ -521,9 +522,9 @@ test "Owner order then fill then order archive lineage recovers old ownership wi
     try std.testing.expectEqual(@as(u16, 0), harness.gateway.accepted_dispatch_count);
     try harness.owner.checkpoint();
     try harness.gateway.checkpointDurableDispatch();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
     const gateway = try allocator.create(execution.Gateway);
     defer allocator.destroy(gateway);
     gateway.init();

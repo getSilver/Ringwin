@@ -2,7 +2,7 @@
 const std = @import("std");
 const trading = @import("../../../trading/trading_shard.zig");
 const canonical = trading.canonical;
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
@@ -52,7 +52,7 @@ pub const Adapter = struct {
 
 const Harness = struct {
     memory: *durable.MemoryAdapter,
-    owner: *demo.Owner,
+    owner: *decision_writer.Owner,
     gateway: *execution.Gateway,
     adapters: [2]Adapter = .{ .{ .account = 20 }, .{ .account = 30 } },
     now: u64 = 0,
@@ -63,11 +63,11 @@ const Harness = struct {
         errdefer allocator.destroy(self.memory);
         self.memory.* = .init();
         errdefer self.memory.deinit();
-        self.owner = try allocator.create(demo.Owner);
+        self.owner = try allocator.create(decision_writer.Owner);
         errdefer allocator.destroy(self.owner);
         self.gateway = try allocator.create(execution.Gateway);
         errdefer allocator.destroy(self.gateway);
-        try demo.Owner.bootstrapInto(self.owner, self.memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+        try decision_writer.Owner.bootstrapInto(self.owner, self.memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
         try accounts.initializePythonOwner(self.owner);
         var group: trading.oms.IntentGroup = .{ .first_intent_sequence = 1, .count = 2 };
         for ([_]u128{ 20, 30 }, [_]u128{ 101, 102 }, 0..) |account, instrument, index| group.members[index] = .{
@@ -173,9 +173,9 @@ test "06 second IOC transport failure preserves first send and both reservations
 
 fn expectRecoveredNoResend(h: *Harness) !void {
     const allocator = std.testing.allocator;
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.recoverInto(owner, h.memory.interface(), undefined, h.owner.stream);
+    try decision_writer.Owner.recoverInto(owner, h.memory.interface(), undefined, h.owner.stream);
     try std.testing.expectEqualSlices(u8, &h.owner.shard.canonicalStateDigest(), &owner.shard.canonicalStateDigest());
     const gateway = try allocator.create(execution.Gateway);
     defer allocator.destroy(gateway);
@@ -282,9 +282,9 @@ fn exerciseLateFills(cancel_in_flight: bool) !void {
     try std.testing.expectError(error.UnreconciledDispatch, h.gateway.reconcileRecoveredDispatch(&h.owner.shard, 2));
     try std.testing.expectError(error.NotSent, h.gateway.sendFromShard(&h.owner.shard, 2, h.now));
     try h.owner.checkpoint();
-    const unknown_owner = try std.testing.allocator.create(demo.Owner);
+    const unknown_owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(unknown_owner);
-    try demo.Owner.recoverInto(unknown_owner, h.memory.interface(), undefined, h.owner.stream);
+    try decision_writer.Owner.recoverInto(unknown_owner, h.memory.interface(), undefined, h.owner.stream);
     try std.testing.expectError(error.UnknownCycle, h.gateway.queryCycleOrder(&unknown_owner.shard, 9, 2, 2, 5));
     try std.testing.expectError(error.UnknownCycleOrder, h.gateway.queryCycleOrder(&unknown_owner.shard, 9, 1, 3, 5));
     try std.testing.expectEqual(venue.SendResult.accepted, try h.gateway.queryCycleOrder(&unknown_owner.shard, 9, 1, 2, 5));
@@ -355,9 +355,9 @@ fn exerciseLateFills(cancel_in_flight: bool) !void {
     try std.testing.expectEqual(@as(u8, 1), h.owner.shard.cycles.count);
     try std.testing.expectError(error.FillArchivePinned, h.owner.archiveFillHistory(1, h.gateway));
     try h.owner.checkpoint();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, h.memory.interface(), undefined, h.owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, h.memory.interface(), undefined, h.owner.stream);
     try std.testing.expectEqualSlices(u8, &h.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try std.testing.expectEqual(.accepted, try h.gateway.queryCycleOrder(&recovered.shard, 9, 1, 2, 6));
     try std.testing.expectEqualDeep(try canonical.VenueOrderRef.init(21, "dual-ioc"), h.adapters[1].query.?.venue_order.?);
@@ -438,9 +438,9 @@ test "versioned Host limit price reaches both Gateway routes with each leg tick"
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try accounts.initializePythonOwner(owner);
 
     const accounts_to_send = [_]u128{ 20, 30 };

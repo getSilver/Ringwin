@@ -1,4 +1,5 @@
 const std = @import("std");
+const decision_writer = @import("../../runtime/decision_writer.zig");
 const engine = @import("../../trading/trading_shard.zig");
 const shard_event = @import("../../trading/trading_shard_event.zig");
 const fixture = @import("../support/trading_shard_fixture.zig");
@@ -268,8 +269,8 @@ const assertReplayEquivalentConfigured = fixture.assertReplayEquivalentConfigure
 const applyHealthyPrelude = fixture.applyHealthyPrelude;
 const atGroup = fixture.atGroup;
 
-fn bootstrapOwnerInto(owner: *@import("../../runtime/demo/demo_authority.zig").Owner, store: @import("../../persistence/durable_store.zig").Store, stream: @import("../../persistence/durable_store.zig").StreamIdentity) !void {
-    try @import("../../runtime/demo/demo_authority.zig").Owner.bootstrapInto(owner, store, undefined, stream);
+fn bootstrapOwnerInto(owner: *@import("../../runtime/decision_writer.zig").Owner, store: @import("../../persistence/durable_store.zig").Store, stream: @import("../../persistence/durable_store.zig").StreamIdentity) !void {
+    try @import("../../runtime/decision_writer.zig").Owner.bootstrapInto(owner, store, undefined, stream);
 }
 
 fn createScenario() !*LiveRun {
@@ -468,14 +469,13 @@ test "global shard barrier continues snapshot tail replay and preserves failed a
 }
 
 test "Owner native settlements retain partial cost remainder reversal and classified cash exactly once" {
-    const demo = @import("../../runtime/demo/demo_authority.zig");
     const durable = @import("../../persistence/durable_store.zig");
     const memory = try std.testing.allocator.create(durable.MemoryAdapter);
     defer std.testing.allocator.destroy(memory);
     memory.* = .initWithAllocator(std.testing.allocator);
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 999 };
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
     try @call(.never_inline, bootstrapOwnerInto, .{ owner, memory.interface(), stream });
     const native = @import("../../trading/asset_registry.zig").testDefinitions(12, 9);
@@ -560,9 +560,9 @@ test "Owner native settlements retain partial cost remainder reversal and classi
     const once = owner.shard.canonicalStateDigest();
     _ = try owner.apply(forced);
     try std.testing.expectEqualSlices(u8, &once, &owner.shard.canonicalStateDigest());
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const bytes = try std.testing.allocator.alloc(u8, durable.max_snapshot_bytes);
     defer std.testing.allocator.free(bytes);
@@ -573,7 +573,6 @@ test "Owner native settlements retain partial cost remainder reversal and classi
 }
 
 test "Owner rejects tighter native bounds without losing committed registry or recoverable holdings" {
-    const demo = @import("../../runtime/demo/demo_authority.zig");
     const durable = @import("../../persistence/durable_store.zig");
     const assets = @import("../../trading/asset_registry.zig");
     for ([_]bool{ false, true }) |third_asset| {
@@ -582,7 +581,7 @@ test "Owner rejects tighter native bounds without losing committed registry or r
         memory.* = .initWithAllocator(std.testing.allocator);
         defer memory.deinit();
         const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 990 };
-        const owner = try std.testing.allocator.create(demo.Owner);
+        const owner = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(owner);
         try @call(.never_inline, bootstrapOwnerInto, .{ owner, memory.interface(), stream });
         if (third_asset) {
@@ -620,9 +619,9 @@ test "Owner rejects tighter native bounds without losing committed registry or r
         try std.testing.expectEqualDeep(before_registry, owner.shard.activatedAssets());
         try std.testing.expectEqualDeep(before_economics, owner.shard.economicSummary());
         try std.testing.expect(owner.shard.asset_configuration_failed and owner.shard.oms.recovery_only and !owner.closed);
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+        try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
         try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         const bytes = try std.testing.allocator.alloc(u8, durable.max_snapshot_bytes);
         defer std.testing.allocator.free(bytes);

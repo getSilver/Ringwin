@@ -1,6 +1,6 @@
 const std = @import("std");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const allocation = @import("../../../trading/deployment_allocation.zig");
 const trading = @import("../../../trading/trading_shard.zig");
@@ -18,7 +18,7 @@ test "04 Owner retains native configuration and semantic authority ignores indep
     defer allocator.free(memories);
     for (memories) |*memory| memory.* = .initWithAllocator(allocator);
     defer for (memories) |*memory| memory.deinit();
-    const owners = try allocator.alloc(demo.Owner, 2);
+    const owners = try allocator.alloc(decision_writer.Owner, 2);
     defer allocator.free(owners);
     const configurations = [_]canonical.VenueAccountConfigurationSnapshot{
         .{ .identity = 700, .exchange_account = 2, .value = .{ .account = .{
@@ -44,7 +44,7 @@ test "04 Owner retains native configuration and semantic authority ignores indep
         } } },
     };
     for (owners, memories, 0..) |*owner, *memory, index| {
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
         try initialize(owner, 0);
         const order = if (index == 0) [_]usize{ 0, 1, 2 } else [_]usize{ 0, 2, 1 };
         for (order, 0..) |configuration_index, position| {
@@ -59,9 +59,9 @@ test "04 Owner retains native configuration and semantic authority ignores indep
         try std.testing.expectEqual(@as(u8, 3), owner.shard.canonical_account.configuration_count);
         try owner.checkpoint();
         const checkpoint_digest = owner.shard.canonicalStateDigest();
-        const restored = try allocator.create(demo.Owner);
+        const restored = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(restored);
-        try demo.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqual(@as(u8, 3), restored.shard.canonical_account.configuration_count);
         try std.testing.expectEqualDeep(checkpoint_digest, restored.shard.canonicalStateDigest());
     }
@@ -69,15 +69,15 @@ test "04 Owner retains native configuration and semantic authority ignores indep
     try std.testing.expect(!std.mem.eql(u8, &owners[0].shard.canonicalStateDigest(), &owners[1].shard.canonicalStateDigest()));
 }
 
-pub fn initialize(owner: *demo.Owner, index: usize) !void {
+pub fn initialize(owner: *decision_writer.Owner, index: usize) !void {
     return initializeOwner(owner, index, false);
 }
 
-pub fn initializeMultiPortfolio(owner: *demo.Owner, index: usize) !void {
+pub fn initializeMultiPortfolio(owner: *decision_writer.Owner, index: usize) !void {
     return initializeOwner(owner, index, true);
 }
 
-fn initializeOwner(owner: *demo.Owner, index: usize, multiple_portfolios: bool) !void {
+fn initializeOwner(owner: *decision_writer.Owner, index: usize, multiple_portfolios: bool) !void {
     const domain = index + 1;
     const stream = index + 9101;
     const portfolio = index + 11;
@@ -147,11 +147,11 @@ test "03 one VenueAdapter broadcasts original facts through four durable Owners"
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owners = try allocator.alloc(demo.Owner, 4);
+    const owners = try allocator.alloc(decision_writer.Owner, 4);
     defer allocator.free(owners);
     var coordinator = try coordination.CoordinatorOwner.init(.init(2, 100, 100), .{ .domain = .control, .id = 9199 }, memory.interface(), undefined);
     for (owners, 0..) |*owner, index| {
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
         try initialize(owner, index);
         try coordinator.apply(.{ .publish_summary = .{ .identity = index + 1, .summary = try coordination.shardSummaryFromShard(&owner.shard, @enumFromInt(index), 1, index + 1) } });
     }
@@ -250,11 +250,11 @@ test "03 one VenueAdapter broadcasts original facts through four durable Owners"
     const quarantined = try coordination.CoordinatorOwner.recover(coordinator.stream, memory.interface(), undefined);
     try std.testing.expect(quarantined.closed);
     try std.testing.expectEqual(@as(i128, 19), owners[0].shard.economic_projection.portfolio.settlement_balance_atoms);
-    const restored = try allocator.create(demo.Owner);
+    const restored = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(restored);
     for (owners) |*owner| {
         try owner.checkpoint();
-        try demo.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqualDeep(owner.shard.economicSummary(), restored.shard.economicSummary());
         try std.testing.expectEqualDeep(owner.shard.canonical_account.digest(), restored.shard.canonical_account.digest());
         try std.testing.expectEqualDeep(
@@ -272,9 +272,9 @@ test "03 immutable deployment ownership attributes canonical funding" {
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
     try initialize(owner, 0);
     var event = fixture.canonicalAt(30, 1, .{ .funding_settlement = .{
         .identity = 500,
@@ -292,9 +292,9 @@ test "03 immutable deployment ownership attributes canonical funding" {
     try std.testing.expectEqual(@as(i128, -3), owner.shard.economic_projection.portfolio.funding_atoms);
     try std.testing.expectEqual(@as(i128, 0), owner.shard.economic_projection.suspense_settlement_atoms);
     try owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqual(@as(i128, 22), recovered.shard.economic_projection.portfolio.settlement_balance_atoms);
     try std.testing.expectEqual(@as(i128, -3), recovered.shard.economic_projection.portfolio.funding_atoms);
     var foreign = event;

@@ -1,7 +1,7 @@
 const std = @import("std");
 const fixtures = @import("../core/multi_account_authority_acceptance.zig");
 const trading = @import("../../../trading/trading_shard.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const history = @import("../../../persistence/business_history.zig");
@@ -17,9 +17,9 @@ fn exerciseFeeRefund(frozen: bool) !void {
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try fixtures.initializeResidualEconomicsOwner(owner);
     if (frozen) {
         const live = owner.shard.cycles.residual_lifecycle.find(9, 3, 0).?;
@@ -76,9 +76,9 @@ fn exerciseFeeRefund(frozen: bool) !void {
     }
     try std.testing.expectEqualSlices(u8, &unrelated, &owner.shard.accountState(30).?.economic_projection.semanticDigest());
     try owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
 }
 
@@ -88,9 +88,9 @@ test "owned residual finer lot sale keeps real Fill quantity without creating gr
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try fixtures.initializeResidualEconomicsOwner(owner);
     var group: trading.oms.IntentGroup = .{ .first_intent_sequence = 21001, .count = 2 };
     group.members[0] = .{ .portfolio = 10, .intent_sequence = 21001, .strategy_instance = 9, .exchange_account = 20, .instrument = 103, .operation = .place, .side = .sell, .quantity = 1, .limit_price = .{ .instrument = 103, .rules_version = 1, .ticks = 100000000 } };
@@ -139,9 +139,9 @@ test "owned residual finer lot sale keeps real Fill quantity without creating gr
     try owner.applyAdapterBatch(batch);
     try std.testing.expectEqualSlices(u8, &before, &owner.shard.economic_projection.semanticDigest());
     try owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
 }
 
@@ -151,9 +151,9 @@ test "owned residual pre carry fee refund creates original cycle credit without 
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try fixtures.initializeResidualCreditEconomicsOwner(owner);
     const original = owner.shard.economic_projection.feeOrigin(1).?;
     const gateway = try allocator.create(@import("../../../execution/execution_gateway.zig").Gateway);
@@ -200,8 +200,8 @@ test "owned residual pre carry fee refund creates original cycle credit without 
     }
     try std.testing.expectEqualSlices(u8, &unrelated, &owner.shard.accountState(30).?.economic_projection.semanticDigest());
     try owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
 }

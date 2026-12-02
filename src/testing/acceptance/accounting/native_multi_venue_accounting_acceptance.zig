@@ -2,7 +2,7 @@
 const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const durable = @import("../../../persistence/durable_store.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
 const raw = @import("../../../persistence/raw_ingress.zig");
@@ -49,7 +49,7 @@ const Io = struct {
     }
 };
 
-fn drain(owner: *demo.Owner, adapter: venue.VenueAdapter) !void {
+fn drain(owner: *decision_writer.Owner, adapter: venue.VenueAdapter) !void {
     while (try adapter.tryDrain()) |batch| try owner.applyAdapterBatch(batch);
 }
 
@@ -73,9 +73,9 @@ fn exercise(comptime kind: Kind, case: Case) ![32]u8 {
     memory.* = .init();
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     const definitions = @import("../../../trading/asset_registry.zig").testDefinitions(12, 9);
     for (definitions) |definition| _ = try owner.apply(.{ .core = .{ .identity = definition.asset, .payload = .{ .asset_definition_activated = definition } } });
     var extra = definitions[0];
@@ -200,9 +200,9 @@ fn exercise(comptime kind: Kind, case: Case) ![32]u8 {
         memory.injectFaultAt(.eio, if (case == .store_append) .append else .commit);
         try std.testing.expectError(error.DecisionLogUnavailable, owner.applyAdapterBatch(batch));
         try std.testing.expectEqualDeep(before, owner.shard.economicSummary());
-        const rejected = try allocator.create(demo.Owner);
+        const rejected = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(rejected);
-        try std.testing.expectError(error.DecisionLogUnavailable, demo.Owner.recoverInto(rejected, memory.interface(), undefined, stream));
+        try std.testing.expectError(error.DecisionLogUnavailable, decision_writer.Owner.recoverInto(rejected, memory.interface(), undefined, stream));
         const preserved = try memory.interface().recover(undefined, .{ .domain = .raw_ingress, .id = 1 });
         try std.testing.expectEqual(preserved.last_sequence, preserved.committed_barrier);
         try std.testing.expect(preserved.committed_barrier != 0);
@@ -252,9 +252,9 @@ fn exercise(comptime kind: Kind, case: Case) ![32]u8 {
         try std.testing.expectEqual(@as(u64, 1), owner.shard.economic_fault_count);
     }
     const final_digest = owner.shard.canonicalStateDigest();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &final_digest, &recovered.shard.canonicalStateDigest());
     const snapshot = try allocator.alloc(u8, durable.max_snapshot_bytes);
     defer allocator.free(snapshot);

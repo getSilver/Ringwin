@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const durable = @import("../../../persistence/durable_store.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const trading = @import("../../../trading/trading_shard.zig");
 const canonical = @import("../../../model/canonical_event.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
@@ -19,7 +20,7 @@ fn require(ok: bool) !void {
     if (!ok) return error.WindowsCapacityInvariant;
 }
 
-fn initializeOwner(owner: *demo.Owner, shard: usize) !void {
+fn initializeOwner(owner: *decision_writer.Owner, shard: usize) !void {
     for (fixture.genesisEvents(.{ .strategy_identity = 1, .config_version = 1, .activation_identity = 1, .activation_barrier = 0 }, .cash)) |original| {
         var input = original;
         if (input.core.payload == .virtual_portfolio_activated) input.core.payload.virtual_portfolio_activated.portfolio_identity = 11 + shard;
@@ -76,7 +77,7 @@ const Cycle = struct {
     decision_stream: durable.StreamIdentity,
     dispatch_stream: durable.StreamIdentity,
     ingress_stream: durable.StreamIdentity,
-    owner: *demo.Owner,
+    owner: *decision_writer.Owner,
     gateway: *execution.Gateway,
     scratch: []u8,
     simulator: OfflineVenue = .{},
@@ -110,7 +111,7 @@ const Cycle = struct {
         }
         if (builtin.os.tag == .linux) try self.file.initLinux(io, path) else try self.file.initWindowsVerification(io, path);
         errdefer self.file.close(io);
-        self.owner = try allocator.create(demo.Owner);
+        self.owner = try allocator.create(decision_writer.Owner);
         errdefer allocator.destroy(self.owner);
         self.gateway = try allocator.create(execution.Gateway);
         errdefer allocator.destroy(self.gateway);
@@ -124,11 +125,11 @@ const Cycle = struct {
             defer directory.close(io);
             var entries = directory.iterate();
             if (try entries.next(io) != null) return error.SeedDirectoryNotEmpty;
-            try demo.Owner.bootstrapInto(self.owner, store, io, self.decision_stream);
+            try decision_writer.Owner.bootstrapInto(self.owner, store, io, self.decision_stream);
             try initializeOwner(self.owner, shard);
         } else {
             const started = std.Io.Clock.awake.now(io).nanoseconds;
-            try demo.Owner.recoverInto(self.owner, store, io, self.decision_stream);
+            try decision_writer.Owner.recoverInto(self.owner, store, io, self.decision_stream);
             self.recovery_ns = std.Io.Clock.awake.now(io).nanoseconds - started;
         }
         // Offline simulation authority only: the report explicitly records
@@ -158,7 +159,7 @@ const Cycle = struct {
             try self.owner.bindRecoveryIngress(store, self.ingress_stream);
             const Replay = struct {
                 fn consume(ptr: *anyopaque, _: u64, _: @import("../../../adapters/okx/okx_public_market.zig").RawIngressRecord, bytes: []const u8) !void {
-                    const target: *demo.Owner = @ptrCast(@alignCast(ptr));
+                    const target: *decision_writer.Owner = @ptrCast(@alignCast(ptr));
                     var batch: canonical.AdapterOutputBatch = .{};
                     try batch.append(try codec.decodeBare(bytes, canonical.EventRecord));
                     try target.applyAdapterBatch(batch);

@@ -3,7 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const observation = @import("../capacity/core_observation_capacity_acceptance.zig");
 const durable = @import("../../../persistence/durable_store.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const trading = @import("../../../trading/trading_shard.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const codec = @import("../../../persistence/snapshot_codec.zig");
@@ -17,7 +17,7 @@ const RouteContext = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     file: *durable.LinuxFileAdapter,
-    owner: *demo.Owner,
+    owner: *decision_writer.Owner,
     gateway: *execution.Gateway,
     scratch: []u8,
     feed: observation.OfflineFeed,
@@ -47,7 +47,7 @@ const RouteContext = struct {
             var entries = directory.iterate();
             if (try entries.next(io) != null) return error.SeedDirectoryNotEmpty;
         }
-        self.owner = try allocator.create(demo.Owner);
+        self.owner = try allocator.create(decision_writer.Owner);
         errdefer allocator.destroy(self.owner);
         self.gateway = try allocator.create(execution.Gateway);
         errdefer allocator.destroy(self.gateway);
@@ -57,14 +57,14 @@ const RouteContext = struct {
         self.gateway.dispatch_snapshot_buffer = self.scratch;
         const decision: durable.StreamIdentity = .{ .domain = .decision_log, .id = 100 + route };
         if (seed) {
-            try demo.Owner.bootstrapInto(self.owner, self.file.interface(), io, decision);
+            try decision_writer.Owner.bootstrapInto(self.owner, self.file.interface(), io, decision);
             try observation.initializeRoute(self.owner, &self.feed, &self.adapter, self.gateway, route);
             try observation.placeSelected(self.owner, &self.feed, &self.adapter, self.gateway, route);
             try self.owner.checkpointWithScratch(self.scratch);
             try self.gateway.checkpointDurableDispatchWithBuffer(self.scratch);
         } else {
             const start = std.Io.Clock.awake.now(io).nanoseconds;
-            try demo.Owner.recoverInto(self.owner, self.file.interface(), io, decision);
+            try decision_writer.Owner.recoverInto(self.owner, self.file.interface(), io, decision);
             try self.adapter.adapter().start(.{ .venue = observation.venues[route], .environment = .simulation, .exchange_account = 100 + route, .adapter_session = 1, .request_capacity = 1, .output_capacity = 1 });
             try self.gateway.add(.{ .account = 100 + route, .adapter = self.adapter.adapter(), .venue_identity = observation.venues[route], .environment = .simulation, .supported_products = 3, .capability = .{ .version = 1, .rules_version = 1, .config_version = 1, .session = 1, .supports_venue_reduce_only = true } });
             try self.gateway.attachRecoveredDurableDispatch(self.file.interface(), io, .{ .domain = .control, .id = 400 + route });

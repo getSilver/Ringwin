@@ -1119,7 +1119,7 @@ test "Binance activated amount range retains raw fault and stops risk" {
 }
 
 test "Binance scoped Spot snapshots stay unresolved without combined product and bill proof through Owner recovery" {
-    const demo = @import("../../runtime/demo/demo_authority.zig");
+    const decision_writer = @import("../../runtime/decision_writer.zig");
     const durable = @import("../../persistence/durable_store.zig");
     const ingress = @import("../../persistence/raw_ingress.zig");
     const fixture = @import("../../testing/support/trading_shard_fixture.zig");
@@ -1139,9 +1139,9 @@ test "Binance scoped Spot snapshots stay unresolved without combined product and
         memory.* = .initWithAllocator(allocator);
         defer memory.deinit();
         const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-        const owner = try allocator.create(demo.Owner);
+        const owner = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(owner);
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
         const assets = @import("../../trading/asset_registry.zig").testDefinitions(12, 9);
         for (assets) |definition| _ = try owner.apply(.{ .core = .{ .identity = definition.asset, .payload = .{ .asset_definition_activated = definition } } });
         for (fixture.genesisEvents(.{ .strategy_identity = 40, .config_version = 1, .activation_identity = 50, .activation_barrier = 1 }, .cash)) |original| {
@@ -1239,9 +1239,9 @@ test "Binance scoped Spot snapshots stay unresolved without combined product and
         try std.testing.expectEqualDeep(before, owner.shard.economicSummary());
         try std.testing.expect(!owner.shard.operational_state.effectiveTradingAuthority());
         if (case != .missing_range) try std.testing.expect(owner.shard.oms.recovery_only and owner.shard.economic_fault_count != 0);
-        const recovered = try allocator.create(demo.Owner);
+        const recovered = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+        try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
         try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         const snapshot = try allocator.alloc(u8, durable.max_snapshot_bytes);
         defer allocator.free(snapshot);

@@ -3,7 +3,7 @@ const std = @import("std");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
 const acceptance = @import("../history/order_gateway_archive_acceptance.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const history = @import("../../../persistence/business_history.zig");
 const raw = @import("../../../persistence/raw_ingress.zig");
 const market = @import("../../../adapters/okx/okx_public_market.zig");
@@ -37,9 +37,9 @@ const Sweep = struct {
 fn recoverAndSweep(harness: *acceptance.ArchiveHarness, ingress: durable.StreamIdentity) !void {
     try harness.owner.checkpoint();
     const digest = harness.owner.shard.canonicalStateDigest();
-    const restored = try std.testing.allocator.create(demo.Owner);
+    const restored = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(restored);
-    try demo.Owner.recoverInto(restored, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.recoverInto(restored, harness.backend.interface(), undefined, harness.stream);
     try std.testing.expectEqualDeep(digest, restored.shard.canonicalStateDigest());
     try std.testing.expect(restored.shard.recovery_admission_pending);
     try restored.bindRecoveryIngress(harness.backend.interface(), ingress);

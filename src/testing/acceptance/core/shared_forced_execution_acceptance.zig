@@ -22,7 +22,7 @@ test "03 forced canonical source preserves unknown economic evidence" {
 }
 const coordination = @import("../../../portfolio/account_coordinator.zig");
 const durable = @import("../../../persistence/durable_store.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const setup = @import("shared_venue_delivery_acceptance.zig");
 
 test "03 incomplete forced source is durable account Suspense without ledger mutation" {
@@ -30,12 +30,12 @@ test "03 incomplete forced source is durable account Suspense without ledger mut
     defer std.testing.allocator.destroy(memory);
     memory.* = .initWithAllocator(std.testing.allocator);
     defer memory.deinit();
-    const owners = try std.testing.allocator.alloc(demo.Owner, 4);
+    const owners = try std.testing.allocator.alloc(decision_writer.Owner, 4);
     defer std.testing.allocator.free(owners);
     var coordinator = try coordination.CoordinatorOwner.init(.init(2, 100, 100), .{ .domain = .control, .id = 9399 }, memory.interface(), undefined);
     var before: [4][32]u8 = undefined;
     for (owners, 0..) |*owner, index| {
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 + index });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 + index });
         try setup.initialize(owner, index);
         try coordinator.apply(.{ .publish_summary = .{ .identity = index + 1, .summary = try coordination.shardSummaryFromShard(&owner.shard, @enumFromInt(index), 1, index + 1) } });
         before[index] = owner.shard.canonicalStateDigest();
@@ -92,7 +92,7 @@ test "03 complete forced source closes only its instrument through typed allocat
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owners = try allocator.alloc(demo.Owner, 4);
+    const owners = try allocator.alloc(decision_writer.Owner, 4);
     defer allocator.free(owners);
     var bootstrap: canonical.AccountBootstrapSnapshot = .{ .identity = 90, .exchange_account = 2, .scope = .{ .balances_complete = true, .positions_complete = true, .margins_complete = true }, .source_stream = 999, .source_sequence = 0, .balance_count = 1, .position_count = 0, .margin_count = 8 };
     const zero: canonical.AssetAmount = .{ .asset = 1, .atoms = 0 };
@@ -103,7 +103,7 @@ test "03 complete forced source closes only its instrument through typed allocat
     baseline.venue.envelope.identity.stream = 999;
     baseline.venue.envelope.source_stream = 999;
     for (owners, 0..) |*owner, index| {
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
         try setup.initialize(owner, index);
         _ = try owner.apply(baseline);
         if (index == 0) try gateway_fixture.admit(owner, index);
@@ -154,7 +154,7 @@ test "03 complete forced source closes only its instrument through typed allocat
     const applied_economics = owners[0].shard.economicSummary();
     try owners[0].checkpoint();
     const after = owners[0].shard.canonicalStateDigest();
-    try demo.Owner.recoverInto(&owners[0], memory.interface(), undefined, owners[0].stream);
+    try decision_writer.Owner.recoverInto(&owners[0], memory.interface(), undefined, owners[0].stream);
     try std.testing.expectEqualDeep(after, owners[0].shard.canonicalStateDigest());
     try std.testing.expectEqualDeep(applied_economics, owners[0].shard.economicSummary());
     try coordinator.checkpoint();
@@ -177,7 +177,7 @@ test "03 complete forced source closes only its instrument through typed allocat
     try proveForcedGateRecovery(&recovered, owners, record.envelope.identity.sequence + 2);
 }
 
-fn broadcastRecovery(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner, sequence: u64, payload: canonical.Payload) !void {
+fn broadcastRecovery(coordinator: *coordination.CoordinatorOwner, owners: []decision_writer.Owner, sequence: u64, payload: canonical.Payload) !void {
     var record = fixture.canonicalAt(60, sequence, payload).venue;
     record.envelope.scope = .account;
     record.envelope.instrument = null;
@@ -186,7 +186,7 @@ fn broadcastRecovery(coordinator: *coordination.CoordinatorOwner, owners: []demo
     for (owners, 0..) |*owner, index| try std.testing.expect(try coordinator.deliverVenueFact(@enumFromInt(index), owner));
 }
 
-fn proveForcedGateRecovery(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner, first_sequence: u64) !void {
+fn proveForcedGateRecovery(coordinator: *coordination.CoordinatorOwner, owners: []decision_writer.Owner, first_sequence: u64) !void {
     // The archived forced source alone cannot reopen the ingress gate.
     try std.testing.expectError(error.AccountDeliveryPending, coordinator.resolveVenueGate(9000));
     for (owners, 0..) |*owner, index| try std.testing.expect(try coordinator.deliverVenueFact(@enumFromInt(index), owner));

@@ -6,7 +6,7 @@ const codec = @import("../../persistence/canonical_event_codec.zig");
 const durable = @import("../../persistence/durable_store.zig");
 const journal = @import("../../persistence/journal.zig");
 const trading = @import("../../trading/trading_shard.zig");
-const demo = @import("../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../runtime/decision_writer.zig");
 const okx = @import("okx_venue_adapter.zig");
 const private = @import("okx_private_reconciliation.zig");
 const live = @import("../../runtime/demo/okx_live_chain.zig");
@@ -67,30 +67,28 @@ pub const CommittedInputs = struct {
     streams: [16]canonical.EventIdentity = undefined,
     stream_count: usize = 0,
     next_sequence: u64 = 1,
-    boundary: ?demo.PrivateRecoveryBoundary = null,
-    private_seed: [demo.max_private_resume_bytes]u8 = undefined,
+    boundary: ?decision_writer.PrivateRecoveryBoundary = null,
+    private_seed: [decision_writer.max_private_resume_bytes]u8 = undefined,
     resume_len: usize = 0,
 
-    pub fn init(store: durable.Store, io: std.Io, decision_stream: durable.StreamIdentity) !CommittedInputs {
-        if (decision_stream.domain != .decision_log or !store.supportsSegmentReplay() or store.safetyGate() != .open)
-            return error.PrivateRecoveryHistoryUnavailable;
-        const recovered = try store.recover(io, decision_stream);
-        if (recovered.gate != .open or recovered.committed_barrier == 0 or recovered.last_sequence != recovered.committed_barrier)
-            return error.PrivateRecoveryHistoryUnavailable;
+    /// Index private inputs from the Writer's committed checkpoint and suffix.
+    pub fn init(owner: *const decision_writer.Owner) !CommittedInputs {
+        const recovered = try owner.privateRecoveryHistory();
         var result: CommittedInputs = .{};
-        const view = try demo.recoverPrivateCheckpoint(store, io, decision_stream);
-        if (view.boundary) |boundary| {
-            if (recovered.committed_barrier - boundary.decision_barrier > 1024) return error.PrivateRecoveryCapacity;
+        const consumer: durable.SegmentConsumer = .{ .ptr = &result, .consume_fn = segment };
+        if (recovered.checkpoint.boundary) |boundary| {
+            if (recovered.barrier - boundary.decision_barrier > 1024) return error.PrivateRecoveryCapacity;
             result.boundary = boundary;
-            @memcpy(result.private_seed[0..view.seed.len], view.seed);
-            result.resume_len = view.seed.len;
+            const seed = recovered.checkpoint.seed;
+            @memcpy(result.private_seed[0..seed.len], seed);
+            result.resume_len = seed.len;
             result.next_sequence = try std.math.add(u64, boundary.decision_barrier, 1);
             try result.rememberSequence(.{ .stream = boundary.canonical_stream, .sequence = boundary.canonical_sequence });
-            try store.replaySegmentsAfter(io, decision_stream, boundary.decision_barrier, recovery_byte_budget, .{ .ptr = &result, .consume_fn = segment });
+            try owner.replayCommittedSegmentsAfter(boundary.decision_barrier, recovery_byte_budget, consumer);
         } else {
-            try store.replaySegments(io, decision_stream, .{ .ptr = &result, .consume_fn = segment });
+            try owner.replayCommittedSegments(consumer);
         }
-        if (result.next_sequence != (try std.math.add(u64, recovered.committed_barrier, 1))) return error.PrivateRecoveryHistoryUnavailable;
+        if (result.next_sequence != (try std.math.add(u64, recovered.barrier, 1))) return error.PrivateRecoveryHistoryUnavailable;
         return result;
     }
 
@@ -162,7 +160,7 @@ pub const CommittedInputs = struct {
         self.count += 1;
     }
 
-    pub fn applyBatch(self: *CommittedInputs, owner: *demo.Owner, batch: canonical.AdapterOutputBatch) !void {
+    pub fn applyBatch(self: *CommittedInputs, owner: *decision_writer.Owner, batch: canonical.AdapterOutputBatch) !void {
         for (batch.slice()) |record| {
             // Recovery control requests reconstruct only the decoder state;
             // their historical authorization facts belong to the Owner journal.
@@ -181,12 +179,10 @@ pub const CommittedInputs = struct {
 
 /// Capture only a complete raw frame after its complete canonical drain has
 /// committed. This is an explicit checkpoint, never a canonical cursor guess.
-pub fn checkpointPrivate(owner: *demo.Owner, implementation: *okx.OkxVenueAdapter, decoder: *const DecoderReplay, sink: *raw.DurableSink) !void {
-    errdefer {
-        owner.closed = true;
-        owner.shard.recovery_admission_pending = true;
-    }
-    if (owner.checkpoint_pending or owner.closed or !owner.ready or !decoder.complete(implementation, false))
+pub fn checkpointPrivate(owner: *decision_writer.Owner, implementation: *okx.OkxVenueAdapter, decoder: *const DecoderReplay, sink: *raw.DurableSink) !void {
+    errdefer owner.closeAdmission();
+    const shard = owner.source() catch return error.PrivateRecoveryBoundaryUnavailable;
+    if (owner.hasPendingCheckpoint() or !decoder.complete(implementation, false))
         return error.PrivateRecoveryBoundaryUnavailable;
     const reconciler = implementation.reconciler orelse return error.MissingPrivateReconciler;
     const raw_sequence = try std.math.sub(u64, sink.next_sequence, 1);
@@ -194,10 +190,10 @@ pub fn checkpointPrivate(owner: *demo.Owner, implementation: *okx.OkxVenueAdapte
     var seed_buffer: [okx.max_resume_checkpoint_bytes]u8 = undefined;
     const seed = try implementation.exportResumeCheckpoint(&seed_buffer);
     const binding = implementation.binding orelse return error.InvalidBinding;
-    if (binding.account != owner.shard.exchange_account_identity or implementation.next_event_sequence <= 1)
+    if (binding.account != shard.exchange_account_identity or implementation.next_event_sequence <= 1)
         return error.PrivateRecoveryBoundaryUnavailable;
     var matching_cursor = false;
-    for (owner.shard.canonical_ingress_cursors[0..owner.shard.canonical_ingress_cursor_count]) |cursor| {
+    for (shard.canonical_ingress_cursors[0..shard.canonical_ingress_cursor_count]) |cursor| {
         if (cursor.identity.stream == binding.session and cursor.identity.sequence == implementation.next_event_sequence - 1)
             matching_cursor = true;
     }
@@ -222,10 +218,11 @@ pub fn checkpointPrivate(owner: *demo.Owner, implementation: *okx.OkxVenueAdapte
             };
         }
     };
-    const after = if (owner.private_boundary) |boundary| boundary.decision_barrier else 0;
-    const floor = if (owner.private_boundary) |boundary| (if (boundary.canonical_stream == binding.session) boundary.canonical_sequence else 0) else 0;
+    const boundary = owner.privateRecoveryBoundary();
+    const after = if (boundary) |prior| prior.decision_barrier else 0;
+    const floor = if (boundary) |prior| (if (prior.canonical_stream == binding.session) prior.canonical_sequence else 0) else 0;
     var continuity: Continuity = .{ .stream = binding.session, .next = try std.math.add(u64, floor, 1) };
-    try owner.store.replaySegmentsAfter(owner.io, owner.stream, after, recovery_byte_budget, .{ .ptr = &continuity, .consume_fn = Continuity.consume });
+    try owner.replayCommittedSegmentsAfter(after, recovery_byte_budget, .{ .ptr = &continuity, .consume_fn = Continuity.consume });
     if (continuity.next != implementation.next_event_sequence) return error.PrivateRecoveryBoundaryUnavailable;
     const recovered = try sink.store.recover(sink.io, sink.stream);
     if (recovered.gate != .open or recovered.last_sequence != raw_sequence or recovered.committed_barrier != raw_sequence)
@@ -251,8 +248,8 @@ pub fn checkpointPrivate(owner: *demo.Owner, implementation: *okx.OkxVenueAdapte
     std.crypto.hash.sha2.Sha256.hash(seed, &seed_digest, .{});
     try owner.checkpointPrivate(.{
         .decision_stream = owner.stream.id,
-        .decision_barrier = owner.shard.authoritativeBarrier(),
-        .core_digest = owner.shard.canonicalStateDigest(),
+        .decision_barrier = shard.authoritativeBarrier(),
+        .core_digest = shard.canonicalStateDigest(),
         .raw_stream = sink.stream,
         .raw_sequence = raw_sequence,
         .raw_digest = raw_digest,
@@ -266,7 +263,7 @@ pub fn checkpointPrivate(owner: *demo.Owner, implementation: *okx.OkxVenueAdapte
 
 pub const Sweep = struct {
     implementation: *okx.OkxVenueAdapter,
-    owner: *demo.Owner,
+    owner: *decision_writer.Owner,
     index: *CommittedInputs,
     session: u64 = 1,
     reconciliation_identity: u128 = 1,
@@ -276,18 +273,11 @@ pub const Sweep = struct {
     checkpoint_restored: bool = false,
 
     pub fn restoreCheckpoint(self: *Sweep) !void {
-        errdefer {
-            self.owner.closed = true;
-            self.owner.shard.recovery_admission_pending = true;
-        }
+        errdefer self.owner.closeAdmission();
         const boundary = self.index.boundary orelse return;
-        const owner_boundary = self.owner.private_boundary orelse return error.PrivateRecoveryBoundaryUnavailable;
-        const ingress_store = self.owner.recovery_ingress_store orelse return error.PrivateRecoveryBoundaryUnavailable;
-        const ingress = self.owner.recovery_ingress orelse return error.PrivateRecoveryBoundaryUnavailable;
-        if (self.checkpoint_restored or !std.meta.eql(boundary, owner_boundary) or !std.meta.eql(boundary.raw_stream, ingress) or
-            boundary.adapter_session != self.session or
-            !try ingress_store.verifyArchiveReceipt(self.owner.io, ingress, boundary.raw_sequence, boundary.raw_archive_root))
+        if (self.checkpoint_restored or boundary.adapter_session != self.session)
             return error.PrivateRecoveryBoundaryUnavailable;
+        try self.owner.verifyPrivateRecoveryBoundary(boundary);
         try self.implementation.restoreResumeCheckpoint(self.index.private_seed[0..self.index.resume_len]);
         const next_sequence = std.math.add(u64, boundary.canonical_sequence, 1) catch return error.InvalidPrivateResumeCheckpoint;
         if (self.implementation.next_event_sequence != next_sequence or
@@ -298,14 +288,11 @@ pub const Sweep = struct {
         }
         self.decoder.reconciliation_started = true;
         self.checkpoint_restored = true;
-        self.owner.private_seed_restored = true;
+        self.owner.confirmPrivateSeedRestored();
     }
 
     pub fn replayCommitted(self: *Sweep, stream: durable.StreamIdentity) !void {
-        errdefer {
-            self.owner.closed = true;
-            self.owner.shard.recovery_admission_pending = true;
-        }
+        errdefer self.owner.closeAdmission();
         if (self.index.boundary != null and !self.checkpoint_restored) try self.restoreCheckpoint();
         try self.owner.replayCommittedIngress(stream, self.consumer());
         try self.index.verifySweep();

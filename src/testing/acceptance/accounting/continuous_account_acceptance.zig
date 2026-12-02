@@ -4,7 +4,7 @@ const helpers = @import("../history/coordinator_history_acceptance.zig");
 const acceptance = @import("../history/order_gateway_archive_acceptance.zig");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 
 test "09 four actual Owners enforce one shared account ceiling and retain shard reservations through recovery" {
     const allocator = std.testing.allocator;
@@ -61,9 +61,9 @@ test "09 four actual Owners enforce one shared account ceiling and retain shard 
         try std.testing.expectEqual(summaries[index].reservation_atoms, lease.used_atoms);
         const owner = owners[index].owner;
         try owner.checkpoint();
-        const restored = try allocator.create(demo.Owner);
+        const restored = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(restored);
-        try demo.Owner.recoverInto(restored, owners[index].backend.interface(), undefined, owners[index].stream);
+        try decision_writer.Owner.recoverInto(restored, owners[index].backend.interface(), undefined, owners[index].stream);
         try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &restored.shard.canonicalStateDigest());
         try std.testing.expectEqual(try owner.shard.activeReservationAtoms(), try restored.shard.activeReservationAtoms());
         const restored_summary = try coordination.shardSummaryFromShard(&restored.shard, @enumFromInt(index), 1, index + 1);

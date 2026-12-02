@@ -1,7 +1,7 @@
 //! Ticket 04: offline seam fixtures; these four routes do not qualify online protocols.
 const std = @import("std");
 const trading = @import("../../../trading/trading_shard.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const canonical = @import("../../../model/canonical_event.zig");
 const market = @import("../../../market/market_feed_adapter.zig");
@@ -151,24 +151,24 @@ pub const RestingVenue = struct {
     }
 };
 
-fn maintain(owner: *demo.Owner) !void {
+fn maintain(owner: *decision_writer.Owner) !void {
     if (owner.ready and owner.shard.trace.len >= 216) try owner.checkpoint();
 }
-fn apply(owner: *demo.Owner, payload: trading.CorePayload, identity: u64) !?trading.OrderCommand {
+fn apply(owner: *decision_writer.Owner, payload: trading.CorePayload, identity: u64) !?trading.OrderCommand {
     try maintain(owner);
     return owner.apply(.{ .core = .{ .identity = identity, .monotonic_time = 2, .time_presence = .{ .monotonic = true }, .payload = payload } });
 }
-fn public(owner: *demo.Owner, feed: *OfflineFeed, payload: canonical.Payload, target: u128) !void {
+fn public(owner: *decision_writer.Owner, feed: *OfflineFeed, payload: canonical.Payload, target: u128) !void {
     try maintain(owner);
     try feed.source.emit(payload, target);
     try owner.applyAdapterBatch((try feed.adapter().tryDrain()).?);
 }
-fn private(owner: *demo.Owner, adapter: *RestingVenue, payload: canonical.Payload) !void {
+fn private(owner: *decision_writer.Owner, adapter: *RestingVenue, payload: canonical.Payload) !void {
     try maintain(owner);
     try adapter.source.emit(payload, 0);
     try owner.applyAdapterBatch((try adapter.adapter().tryDrain()).?);
 }
-fn snapshot(owner: *demo.Owner, feed: *OfflineFeed, route: usize, index: usize, sequence: u64) !void {
+fn snapshot(owner: *decision_writer.Owner, feed: *OfflineFeed, route: usize, index: usize, sequence: u64) !void {
     const id = instrument(route, index);
     try public(owner, feed, .{ .l2_book_snapshot = .{
         .instrument = id,
@@ -182,13 +182,13 @@ fn snapshot(owner: *demo.Owner, feed: *OfflineFeed, route: usize, index: usize, 
 fn capability(route: usize, index: usize) @import("../../../trading/trading_shard_event.zig").CapabilityProfileActivation {
     return .{ .exchange_account = 100 + route, .instrument = instrument(route, index), .venue = venues[route], .environment = .simulation, .product = product(index), .version = 1, .rules_version = 1, .config_version = 1, .adapter_session = 1, .max_dispatch_age_ns = 1_000_000, .supports_place = true, .supports_cancel = true, .supports_native_amend = false, .supports_venue_reduce_only = true, .supports_post_only = false, .supports_market_protection = false };
 }
-fn intent(owner: *const demo.Owner, route: usize, index: usize, sequence: u64) host.OrderIntent {
+fn intent(owner: *const decision_writer.Owner, route: usize, index: usize, sequence: u64) host.OrderIntent {
     // Funding: spot0 long / perpetual75 short, with the same base quantity.
     // Cross-Venue: perpetual76 long on route0 / short on route1.
     // Remaining selected instruments carry synthetic resting quotes.
     return .{ .strategy_identity = 1, .intent_sequence = sequence, .strategy_cursor = owner.shard.authoritativeBarrier(), .config_version = 1, .activation_identity = 1, .portfolio_identity = 1, .exchange_account_identity = 100 + route, .instrument_identity = instrument(route, index), .side = if (index == 75 or (route == 1 and index == 76)) .sell else .buy, .order_type = .limit, .time_in_force = .good_til_canceled, .portfolio_reduce_only = false, .quantity = if (index == 0) 1_000_000 else 100, .limit_price_micros = @intCast(askTicks(index) * tick(index)) };
 }
-fn toggle(owner: *demo.Owner, route: usize, index: usize, enabled: bool, identity: u64) !void {
+fn toggle(owner: *decision_writer.Owner, route: usize, index: usize, enabled: bool, identity: u64) !void {
     _ = try apply(owner, .{ .instrument_trading_authorization = .{
         .exchange_account = 100 + route,
         .instrument = instrument(route, index),
@@ -212,7 +212,7 @@ fn checkError(expected: anyerror, result: anytype) !void {
     if (result) |_| return error.ObservationExpectedError else |err| if (err != expected) return err;
 }
 
-fn dispatch(owner: *demo.Owner, gateway: *execution.Gateway, adapter: *RestingVenue, command: trading.OrderCommand) !void {
+fn dispatch(owner: *decision_writer.Owner, gateway: *execution.Gateway, adapter: *RestingVenue, command: trading.OrderCommand) !void {
     const pos = owner.shard.currentNetExchangePosition(command.instrument) orelse return error.MissingAccountPosition;
     try gateway.observeAuthorityFromShard(try owner.source(), .{ .account = owner.shard.exchange_account_identity, .effective_trading_authority = owner.shard.operational_state.effectiveTradingAuthority(), .reservation_identity = command.reservation_identity, .reservation = command.reservation, .primary_lease_expires_at_monotonic_ns = std.math.maxInt(u64), .fencing_token = 1, .exchange_position = pos, .authority_barrier = owner.shard.authoritativeBarrier() });
     const result = gateway.sendFromShard(try owner.source(), command.command_id, 2) catch |err| {
@@ -224,7 +224,7 @@ fn dispatch(owner: *demo.Owner, gateway: *execution.Gateway, adapter: *RestingVe
     try owner.applyAdapterBatch((try adapter.adapter().tryDrain()).?);
 }
 
-fn partialFill(owner: *demo.Owner, adapter: *RestingVenue, command: trading.OrderCommand, route: usize, index: usize) !void {
+fn partialFill(owner: *decision_writer.Owner, adapter: *RestingVenue, command: trading.OrderCommand, route: usize, index: usize) !void {
     var reference: [32]u8 = undefined;
     const text = try std.fmt.bufPrint(&reference, "observation-{d}", .{index});
     const fill: canonical.Payload = .{ .fill = .{
@@ -258,7 +258,7 @@ fn partialFill(owner: *demo.Owner, adapter: *RestingVenue, command: trading.Orde
     }
 }
 
-pub fn initializeRoute(owner: *demo.Owner, feed: *OfflineFeed, adapter: *RestingVenue, gateway: *execution.Gateway, route: usize) !void {
+pub fn initializeRoute(owner: *decision_writer.Owner, feed: *OfflineFeed, adapter: *RestingVenue, gateway: *execution.Gateway, route: usize) !void {
     try feed.adapter().start(.{ .venue = venues[route], .environment = .simulation, .subscription_set = 1, .config_version = 1, .session = 1, .output_capacity = 1 });
     try adapter.adapter().start(.{ .venue = venues[route], .environment = .simulation, .exchange_account = 100 + route, .adapter_session = 1, .request_capacity = 1, .output_capacity = 1 });
     // Bootstrap admission is sealed early; subsequent configuration uses the same live Owner.
@@ -390,7 +390,7 @@ pub fn initializeRoute(owner: *demo.Owner, feed: *OfflineFeed, adapter: *Resting
     try gateway.bootstrapDurableDispatch(owner.store, owner.io, .{ .domain = .control, .id = 400 + route });
 }
 
-pub fn placeSelected(owner: *demo.Owner, feed: *OfflineFeed, adapter: *RestingVenue, gateway: *execution.Gateway, route: usize) !void {
+pub fn placeSelected(owner: *decision_writer.Owner, feed: *OfflineFeed, adapter: *RestingVenue, gateway: *execution.Gateway, route: usize) !void {
     // A strategy intent must observe a fact after its activation. The memory
     // scenario also has intervening book rounds; a fresh File scenario enters
     // here directly from activation and needs the same public observation seam.
@@ -570,7 +570,7 @@ test "Observation capacity account Venue scope rejects fresh and duplicate publi
 
 test "Observation capacity 500 combinations four continuous Owners retain 100 selected resting orders" {
     const allocator = std.testing.allocator;
-    const owners = try allocator.alloc(demo.Owner, 4);
+    const owners = try allocator.alloc(decision_writer.Owner, 4);
     defer allocator.free(owners);
     const stores = try allocator.alloc(durable.MemoryAdapter, 4);
     defer allocator.free(stores);
@@ -583,7 +583,7 @@ test "Observation capacity 500 combinations four continuous Owners retain 100 se
     var max_encoded: usize = 0;
     for (0..4) |route| {
         initializeStore(&stores[route]);
-        try demo.Owner.bootstrapInto(&owners[route], stores[route].interface(), undefined, .{ .domain = .decision_log, .id = 100 + route });
+        try decision_writer.Owner.bootstrapInto(&owners[route], stores[route].interface(), undefined, .{ .domain = .decision_log, .id = 100 + route });
         gateways[route] = .{};
         feeds[route] = .{ .source = .{ .venue_identity = venues[route], .stream = 200 + route } };
         adapters[route] = .{ .source = .{ .venue_identity = venues[route], .account = 100 + route, .stream = 300 + route } };
@@ -616,9 +616,9 @@ test "Observation capacity 500 combinations four continuous Owners retain 100 se
         try owner.checkpoint();
         const encoded = try owner.committedSnapshot(snapshot_bytes);
         max_encoded = @max(max_encoded, encoded.len);
-        const restored = try allocator.create(demo.Owner);
+        const restored = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(restored);
-        try demo.Owner.recoverInto(restored, stores[route].interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(restored, stores[route].interface(), undefined, owner.stream);
         try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &restored.shard.canonicalStateDigest());
         try std.testing.expectEqual(@as(u8, 125), restored.shard.instrument_registry.count);
         try std.testing.expectEqual(@as(u8, 76), restored.shard.canonical_account.balance_count);

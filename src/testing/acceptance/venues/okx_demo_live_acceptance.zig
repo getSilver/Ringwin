@@ -18,6 +18,7 @@ const okx_adapter = @import("../../../adapters/okx/okx_venue_adapter.zig");
 const lifecycle = @import("../../support/simulated_lifecycle_projection.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const demo_authority = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const raw_ingress = @import("../../../persistence/raw_ingress.zig");
 const private_recovery = @import("../../../adapters/okx/okx_private_recovery.zig");
@@ -163,23 +164,27 @@ fn runLinuxAuthoritative(init: std.process.Init, mode: RunMode) !void {
     const decision_stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = policy.decision_stream_id };
     const dispatch_stream: durable.StreamIdentity = .{ .domain = .control, .id = policy.dispatch_stream_id };
     const private_stream: durable.StreamIdentity = .{ .domain = .raw_ingress, .id = 93 };
-    const decision_owner = try init.gpa.create(demo_authority.Owner);
+    const decision_owner = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(decision_owner);
     switch (policy.startup) {
-        .virgin => try demo_authority.Owner.bootstrapInto(decision_owner, file_store.interface(), init.io, decision_stream),
-        .recover => try demo_authority.Owner.recoverWithIngressInto(decision_owner, file_store.interface(), init.io, decision_stream, private_stream),
+        .virgin => try decision_writer.Owner.bootstrapInto(decision_owner, file_store.interface(), init.io, decision_stream),
+        .recover => try decision_writer.Owner.recoverWithIngressInto(decision_owner, file_store.interface(), init.io, decision_stream, private_stream),
     }
     try policy.activateAssets(decision_owner);
+    const decision = switch (policy.startup) {
+        .virgin => try decision_owner.bootstrapSource(),
+        .recover => try decision_owner.source(),
+    };
     if (policy.startup == .recover and
-        (decision_owner.shard.exchange_account_identity != policy.exchange_account or
-            decision_owner.shard.portfolio_identity != policy.portfolio_identity or
-            decision_owner.shard.strategy_identity != policy.strategy_identity or
-            decision_owner.shard.strategy_activation_identity != policy.activation_identity or
-            decision_owner.shard.strategy_config_version != policy.config_version))
+        (decision.exchange_account_identity != policy.exchange_account or
+            decision.portfolio_identity != policy.portfolio_identity or
+            decision.strategy_identity != policy.strategy_identity or
+            decision.strategy_activation_identity != policy.activation_identity or
+            decision.strategy_config_version != policy.config_version))
         return error.RecoveredDemoPolicyMismatch;
     if (policy.startup == .recover and !demoTraceCapacityAvailable(
-        decision_owner.shard.trace.len,
-        decision_owner.shard.trace.events.len,
+        decision.trace.len,
+        decision.trace.events.len,
         demo_order_trace_reserve,
     )) return error.InsufficientDemoTraceCapacity;
     const gateway = try init.gpa.create(execution.Gateway);
@@ -221,22 +226,22 @@ fn runLinuxAuthoritative(init: std.process.Init, mode: RunMode) !void {
     if (policy.startup == .recover) try implementation.resumeAfter(try canonicalSequence(decision_owner, source_session));
     implementation.attachPrivateReconciler(reconciler);
     const adapter = implementation.adapter();
-    try adapter.start(.{ .venue = demo_venue, .environment = .demo, .exchange_account = demo_account, .adapter_session = source_session, .request_capacity = 4, .output_capacity = 4, .asset_definitions = decision_owner.shard.activatedAssets(), .instrument_definitions = decision_owner.shard.instrument_registry, .native_settlement_atoms = if (decision_owner.shard.instrument_registry.get(okx_adapter.btc_usdt_spot)) |configured| configured.margin.native_settlement_atoms else false });
+    try adapter.start(.{ .venue = demo_venue, .environment = .demo, .exchange_account = demo_account, .adapter_session = source_session, .request_capacity = 4, .output_capacity = 4, .asset_definitions = decision.activatedAssets(), .instrument_definitions = decision.instrument_registry, .native_settlement_atoms = if (decision.instrument_registry.get(okx_adapter.btc_usdt_spot)) |configured| configured.margin.native_settlement_atoms else false });
     const projection = try init.gpa.create(DemoProjection);
     defer init.gpa.destroy(projection);
     projection.* = .{};
     if (policy.startup == .recover) {
         const committed = try init.gpa.create(private_recovery.CommittedInputs);
         defer init.gpa.destroy(committed);
-        committed.* = try private_recovery.CommittedInputs.init(file_store.interface(), init.io, decision_stream);
+        committed.* = try private_recovery.CommittedInputs.init(decision_owner);
         chain.mode = .replay;
         try implementation.beginPrivateSession();
         var sweep: private_recovery.Sweep = .{ .implementation = implementation, .owner = decision_owner, .index = committed, .session = source_session, .last_sequence = raw.next_sequence - 1 };
         if (committed.boundary != null) try sweep.restoreCheckpoint();
-        for (decision_owner.shard.oms.orders[0..decision_owner.shard.oms.order_count]) |owned| {
+        for (decision.oms.orders[0..decision.oms.order_count]) |owned| {
             var client_id = owned.client_order_id;
             for (gateway.uncertain_dispatches[0..gateway.uncertain_dispatch_count]) |item| {
-                for (decision_owner.shard.oms.command_history[0..decision_owner.shard.oms.command_history_count]) |command| {
+                for (decision.oms.command_history[0..decision.oms.command_history_count]) |command| {
                     if (command.command_id == item.command_id and command.order_id == owned.id)
                         client_id = item.client_order_id;
                 }
@@ -252,7 +257,7 @@ fn runLinuxAuthoritative(init: std.process.Init, mode: RunMode) !void {
         for (gateway.uncertain_dispatches[0..gateway.uncertain_dispatch_count]) |item| {
             if (item.reconciliation_id != 0) continue;
             var recovered_command: ?oms.Command = null;
-            for (decision_owner.shard.oms.command_history[0..decision_owner.shard.oms.command_history_count]) |command|
+            for (decision.oms.command_history[0..decision.oms.command_history_count]) |command|
                 if (command.command_id == item.command_id) {
                     recovered_command = command;
                     break;
@@ -278,13 +283,13 @@ fn runLinuxAuthoritative(init: std.process.Init, mode: RunMode) !void {
         for (gateway.uncertain_dispatches[0..gateway.uncertain_dispatch_count]) |item| {
             if (item.reconciliation_id != 0) continue;
             var recovered_command: ?oms.Command = null;
-            for (decision_owner.shard.oms.command_history[0..decision_owner.shard.oms.command_history_count]) |command|
+            for (decision.oms.command_history[0..decision.oms.command_history_count]) |command|
                 if (command.command_id == item.command_id) {
                     recovered_command = command;
                     break;
                 };
             const command = recovered_command orelse return error.MissingRecoveredCommand;
-            const recovered_order = decision_owner.shard.oms.orderById(command.order_id) orelse return error.MissingRecoveredOrder;
+            const recovered_order = decision.oms.orderById(command.order_id) orelse return error.MissingRecoveredOrder;
             if (recovered_order.last_reconciliation_id == 0) return error.MissingRecoveredReconciliation;
             if (recovered_order.last_reconciliation_status == .unresolved) return error.UnresolvedRecoveredReconciliation;
             if (recovered_order.last_reconciliation_revision < command.revision) return error.StaleRecoveredReconciliation;
@@ -315,8 +320,8 @@ fn runLinuxAuthoritative(init: std.process.Init, mode: RunMode) !void {
     try establishPublicMarket(init, &credentials, endpoint, &public_raw, decision_owner);
     const required_trace_capacity = if (mode == .demo_live) demo_round_trip_trace_reserve else demo_order_trace_reserve;
     if (!demoTraceCapacityAvailable(
-        decision_owner.shard.trace.len,
-        decision_owner.shard.trace.events.len,
+        decision.trace.len,
+        decision.trace.events.len,
         required_trace_capacity,
     )) return error.InsufficientDemoTraceCapacity;
     const execution_prices = try demoBookPrices(decision_owner);
@@ -374,7 +379,7 @@ fn runLinuxAuthoritative(init: std.process.Init, mode: RunMode) !void {
         try drainDemo(adapter, decision_owner, projection);
         remaining_atoms = try currentNetBtc(decision_owner);
     }
-    if (!cleanupConfirmed(cleaned, remaining_atoms, decision_owner.shard.oms.openOrdersClosed(), projection.has_unknown)) {
+    if (!cleanupConfirmed(cleaned, remaining_atoms, decision.oms.openOrdersClosed(), projection.has_unknown)) {
         gateway.latchAccount(demo_account);
         return error.CleanupUnconfirmed;
     }
@@ -384,7 +389,7 @@ fn runLinuxAuthoritative(init: std.process.Init, mode: RunMode) !void {
     try progress(init.io, "authoritative_demo_cleanup");
 }
 
-fn establishPublicMarket(init: std.process.Init, credentials: *const auth.Credentials, endpoint: curl.DemoEndpointProfile, raw: *RawSink, owner: *demo_authority.Owner) !void {
+fn establishPublicMarket(init: std.process.Init, credentials: *const auth.Credentials, endpoint: curl.DemoEndpointProfile, raw: *RawSink, owner: *decision_writer.Owner) !void {
     var public_endpoint = endpoint;
     public_endpoint.private_ws_url = curl.demoPublicWsUrl();
     const transport = try init.gpa.create(curl.TransportOwner);
@@ -401,7 +406,8 @@ fn establishPublicMarket(init: std.process.Init, credentials: *const auth.Creden
     if (instruments.outcome != .response) return error.PublicInstrumentRequestUncertain;
     try feed.ingest(init.gpa, (try clock(init.io)).times, instruments.response.?);
     if (try adapter.tryDrain()) |batch| try owner.applyAdapterBatch(batch);
-    if (owner.shard.canonical_market.get(okx_adapter.btc_usdt_spot) == null) return error.PublicInstrumentNotReady;
+    const shard = try owner.source();
+    if (shard.canonical_market.get(okx_adapter.btc_usdt_spot) == null) return error.PublicInstrumentNotReady;
     try transport.wsConnect();
     const message_buffer = try init.gpa.alloc(u8, market.max_raw_frame_bytes);
     defer init.gpa.free(message_buffer);
@@ -413,13 +419,13 @@ fn establishPublicMarket(init: std.process.Init, credentials: *const auth.Creden
         if (std.mem.indexOf(u8, message, "\"event\":\"subscribe\"") != null) continue;
         try feed.ingest(init.gpa, (try clock(init.io)).times, message);
         if (try adapter.tryDrain()) |batch| try owner.applyAdapterBatch(batch);
-        const entry = owner.shard.canonical_market.get(okx_adapter.btc_usdt_spot);
+        const entry = (try owner.source()).canonical_market.get(okx_adapter.btc_usdt_spot);
         if (feed.decoder.isPublicMarketReady(.btc_usdt_spot) and entry != null and entry.?.index != null) return;
     }
     return error.PublicMarketNotReady;
 }
 
-fn emergencyAuthoritativeCleanup(init: std.process.Init, policy: demo_authority.Policy, transport: *curl.TransportOwner, implementation: *okx_adapter.OkxVenueAdapter, adapter: venue.VenueAdapter, owner: *demo_authority.Owner, projection: *DemoProjection, gateway: *execution.Gateway, guard: *failover.GatewayLeaseGuard, authority: anytype, lease: *failover.PrimaryLease, have_lease: *bool) !void {
+fn emergencyAuthoritativeCleanup(init: std.process.Init, policy: demo_authority.Policy, transport: *curl.TransportOwner, implementation: *okx_adapter.OkxVenueAdapter, adapter: venue.VenueAdapter, owner: *decision_writer.Owner, projection: *DemoProjection, gateway: *execution.Gateway, guard: *failover.GatewayLeaseGuard, authority: anytype, lease: *failover.PrimaryLease, have_lease: *bool) !void {
     try beginPrivateRestRefresh(implementation, owner, projection);
     for (0..2) |_| {
         for (rest_endpoints) |endpoint| ingestRestEndpoint(init, transport, implementation, endpoint) catch |err| {
@@ -428,13 +434,14 @@ fn emergencyAuthoritativeCleanup(init: std.process.Init, policy: demo_authority.
         };
     }
     try drainDemo(adapter, owner, projection);
-    if (!owner.shard.oms.openOrdersClosed() or projection.has_unknown) {
+    const shard = try owner.source();
+    if (!shard.oms.openOrdersClosed() or projection.has_unknown) {
         gateway.latchAccount(demo_account);
         return error.EmergencyStateUncertain;
     }
     const atoms = try currentNetBtc(owner);
     if (atoms < min_quantity_atoms) return;
-    if (!demoTraceCapacityAvailable(owner.shard.trace.len, owner.shard.trace.events.len, demo_order_trace_reserve))
+    if (!demoTraceCapacityAvailable(shard.trace.len, shard.trace.events.len, demo_order_trace_reserve))
         return error.InsufficientDemoTraceCapacity;
     const prices = try demoBookPrices(owner);
     const limits = try priceLimits(init, transport);
@@ -443,19 +450,20 @@ fn emergencyAuthoritativeCleanup(init: std.process.Init, policy: demo_authority.
     _ = try sendDemoCommand(init, owner, gateway, guard, adapter, projection, command.command_id);
 }
 
-fn currentNetBtc(owner: *const demo_authority.Owner) !i64 {
+fn currentNetBtc(owner: *const decision_writer.Owner) !i64 {
     const quantity = (try owner.source()).currentNetExchangePosition(okx_adapter.btc_usdt_spot) orelse return error.MissingDemoPosition;
     return std.math.cast(i64, quantity.lots) orelse return error.InvalidDemoPosition;
 }
 
-fn canonicalSequence(owner: *const demo_authority.Owner, stream: u128) !u64 {
-    for (owner.shard.canonical_ingress_cursors[0..owner.shard.canonical_ingress_cursor_count]) |cursor|
+fn canonicalSequence(owner: *const decision_writer.Owner, stream: u128) !u64 {
+    const shard = try owner.source();
+    for (shard.canonical_ingress_cursors[0..shard.canonical_ingress_cursor_count]) |cursor|
         if (cursor.identity.stream == stream) return cursor.identity.sequence;
     return error.MissingCanonicalCursor;
 }
 
-fn demoBookPrices(owner: *const demo_authority.Owner) !Prices {
-    const entry = owner.shard.canonical_market.get(okx_adapter.btc_usdt_spot) orelse return error.PublicMarketNotReady;
+fn demoBookPrices(owner: *const decision_writer.Owner) !Prices {
+    const entry = (try owner.source()).canonical_market.get(okx_adapter.btc_usdt_spot) orelse return error.PublicMarketNotReady;
     const book = entry.last_book orelse return error.PublicMarketNotReady;
     if (book.best_bid.ticks <= 0 or book.best_ask.ticks <= book.best_bid.ticks) return error.InvalidTicker;
     return .{ .bid_tenths = book.best_bid.ticks, .ask_tenths = book.best_ask.ticks };
@@ -468,14 +476,14 @@ fn requireNoPendingDemoOrders(init: std.process.Init, transport: *curl.Transport
         return error.DemoPendingOrders;
 }
 
-fn drainDemo(adapter: venue.VenueAdapter, owner: *demo_authority.Owner, projection: *DemoProjection) !void {
+fn drainDemo(adapter: venue.VenueAdapter, owner: *decision_writer.Owner, projection: *DemoProjection) !void {
     while (try adapter.tryDrain()) |batch| {
         try owner.applyAdapterBatch(batch);
         try projection.applyBatch(batch);
     }
 }
 
-fn emitDemoIntent(init: std.process.Init, policy: demo_authority.Policy, owner: *demo_authority.Owner, authority: anytype, lease: *failover.PrimaryLease, have_lease: *bool, side: strategy.Side, reduce_only: bool, quantity: i64, price_tenths: i128) !oms.Command {
+fn emitDemoIntent(init: std.process.Init, policy: demo_authority.Policy, owner: *decision_writer.Owner, authority: anytype, lease: *failover.PrimaryLease, have_lease: *bool, side: strategy.Side, reduce_only: bool, quantity: i64, price_tenths: i128) !oms.Command {
     const now = (try clock(init.io)).times.monotonic_time_ns;
     if (have_lease.* and !lease.valid(now)) {
         try authority.revoke(lease);
@@ -487,14 +495,15 @@ fn emitDemoIntent(init: std.process.Init, policy: demo_authority.Policy, owner: 
         const identity = try std.math.add(u64, owner.shard.authoritativeBarrier(), 1);
         _ = try owner.apply(.{ .core = .{ .identity = identity, .payload = .{ .primary_lease_granted = .{ .fencing_token = lease.token } } } });
     }
-    const cursor = owner.shard.authoritativeBarrier();
-    const authz: strategy.Authorization = .{ .strategy_identity = policy.strategy_identity, .config_version = policy.config_version, .activation_identity = policy.activation_identity, .activation_barrier = owner.shard.host_activation_barrier };
+    const shard = try owner.source();
+    const cursor = shard.authoritativeBarrier();
+    const authz: strategy.Authorization = .{ .strategy_identity = policy.strategy_identity, .config_version = policy.config_version, .activation_identity = policy.activation_identity, .activation_barrier = shard.host_activation_barrier };
     const config: strategy.Config = .{ .schema_registry = 1, .decision_domain = policy.decision_domain, .session = .{ .fencing = lease.token, .shard = 0, .generation = 1 }, .authorization = authz };
     const subscriptions = [_]strategy.Subscription{strategy.Subscription.of(policy.strategy_identity, &.{ .mark_price, .l2_delta })};
     var host = try strategy.Gateway.init(config, &subscriptions);
     const now_i64 = std.math.cast(i64, now) orelse return error.ClockOutOfRange;
     try host.recordPublished(1, cursor, now_i64);
-    try host.activate(&owner.shard, &owner.decision_journal);
+    try owner.activateHostGateway(&host);
     const intent_sequence = try std.math.add(u64, cursor, 1);
     var frame_buffer: [256]u8 = undefined;
     const frame = try strategy.encodeOutputOrderFrame(&frame_buffer, config, 1, cursor, intent_sequence, .{
@@ -513,7 +522,7 @@ fn emitDemoIntent(init: std.process.Init, policy: demo_authority.Policy, owner: 
     return (try owner.apply(.{ .core = .{ .identity = intent_sequence, .monotonic_time = now, .time_presence = .{ .monotonic = true }, .payload = .{ .external_order_intent = intent } } })) orelse error.DemoRiskRejected;
 }
 
-fn sendDemoCommand(init: std.process.Init, owner: *demo_authority.Owner, gateway: *execution.Gateway, guard: *failover.GatewayLeaseGuard, adapter: venue.VenueAdapter, projection: *DemoProjection, command_id: u64) !canonical.ClientOrderId {
+fn sendDemoCommand(init: std.process.Init, owner: *decision_writer.Owner, gateway: *execution.Gateway, guard: *failover.GatewayLeaseGuard, adapter: venue.VenueAdapter, projection: *DemoProjection, command_id: u64) !canonical.ClientOrderId {
     const now = (try clock(init.io)).times.monotonic_time_ns;
     const send_result = try demo_authority.sendCommitted(owner, gateway, guard, command_id, now);
     if (send_result != .accepted) {
@@ -695,9 +704,9 @@ fn checkOkxRawPrivateOwner(store: durable.Store, io: std.Io) !RawOwnerResult {
         \\{"schema":3,"lot_size":{"coefficient":1,"scale":8},"price_tick_atoms":100000,"startup":"virgin","exchange_account":2,"portfolio_identity":1,"strategy_identity":40,"activation_identity":50,"config_version":1,"portfolio_allocation_atoms":20000000,"risk_limit_atoms":15000000,"decision_stream_id":91,"dispatch_stream_id":92,"decision_domain":1,"node_identity":1}
     );
     defer parsed.deinit();
-    const owner = try std.testing.allocator.create(demo_authority.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo_authority.Owner.bootstrapInto(owner, store, io, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, store, io, .{ .domain = .decision_log, .id = 91 });
     try @import("../../contracts/venue_adapter_contract.zig").activateTestAssets(owner);
     var raw = try raw_ingress.DurableSink.init(store, io, .{ .domain = .raw_ingress, .id = 93 });
     var transport: OfflineTransport = .{};
@@ -876,9 +885,9 @@ fn checkOkxRawPrivateOwner(store: durable.Store, io: std.Io) !RawOwnerResult {
     try std.testing.expect((try implementation.ingestPrivateWs(times, filled_order)).rejection == null);
     while (try adapter.tryDrain()) |batch| try owner.applyAdapterBatch(batch);
     try std.testing.expectEqualSlices(u8, &settled_digest, &owner.shard.canonicalStateDigest());
-    const recovered = try std.testing.allocator.create(demo_authority.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo_authority.Owner.recoverInto(recovered, store, io, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.recoverInto(recovered, store, io, .{ .domain = .decision_log, .id = 91 });
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     try std.testing.expect(raw.next_sequence > 1);
     return .{ .digest = settled_digest, .raw_count = raw.next_sequence - 1 };
@@ -936,9 +945,9 @@ test "Windows file store reopens OKX private report and economic Fill" {
             }
             var reopened = try durable.WindowsFileAdapter.openWindowsVerification(io, path);
             defer reopened.close(io);
-            const recovered = try std.testing.allocator.create(demo_authority.Owner);
+            const recovered = try std.testing.allocator.create(decision_writer.Owner);
             defer std.testing.allocator.destroy(recovered);
-            try demo_authority.Owner.recoverInto(recovered, reopened.interface(), io, .{ .domain = .decision_log, .id = 91 });
+            try decision_writer.Owner.recoverInto(recovered, reopened.interface(), io, .{ .domain = .decision_log, .id = 91 });
             try std.testing.expectEqual(oms.OrderState.filled, recovered.shard.oms.orders[0].state);
             try std.testing.expectEqual(@as(i64, 20_000), recovered.shard.economicSummary().portfolio.spot.quantity);
             try std.testing.expect(recovered.shard.canonical_account.valid);
@@ -1116,7 +1125,7 @@ fn waitForOrder(
     owner: *curl.TransportOwner,
     implementation: *okx_adapter.OkxVenueAdapter,
     projection: *DemoProjection,
-    decision_owner: ?*demo_authority.Owner,
+    decision_owner: ?*decision_writer.Owner,
     client_order_id: []const u8,
 ) !WaitResult {
     const message_buffer = try init.gpa.alloc(u8, market.max_raw_frame_bytes);
@@ -1151,7 +1160,7 @@ fn waitForOrder(
     return result;
 }
 
-fn establishReady(init: std.process.Init, owner: *curl.TransportOwner, implementation: *okx_adapter.OkxVenueAdapter, reconciler: *private.Reconciler, decision_owner: ?*demo_authority.Owner) !void {
+fn establishReady(init: std.process.Init, owner: *curl.TransportOwner, implementation: *okx_adapter.OkxVenueAdapter, reconciler: *private.Reconciler, decision_owner: ?*decision_writer.Owner) !void {
     try implementation.beginPrivateSession();
     try owner.wsConnect();
     var stamp = try clock(init.io);
@@ -1194,7 +1203,7 @@ fn refreshPrivateRest(init: std.process.Init, owner: *curl.TransportOwner, imple
     }
 }
 
-fn beginPrivateRestRefresh(implementation: *okx_adapter.OkxVenueAdapter, owner: *demo_authority.Owner, projection: *DemoProjection) !void {
+fn beginPrivateRestRefresh(implementation: *okx_adapter.OkxVenueAdapter, owner: *decision_writer.Owner, projection: *DemoProjection) !void {
     const started = try startPrivateRestRefresh(implementation, try std.math.add(u64, owner.shard.authoritativeBarrier(), 1));
     try owner.applyAdapterBatch(started);
     try projection.applyBatch(started);

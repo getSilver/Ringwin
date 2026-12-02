@@ -1,7 +1,7 @@
 //! Public control history acceptance. No network or Venue orders.
 const std = @import("std");
 const acceptance = @import("order_gateway_archive_acceptance.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const history = @import("../../../persistence/business_history.zig");
@@ -9,9 +9,9 @@ const history = @import("../../../persistence/business_history.zig");
 fn recover(harness: *acceptance.ArchiveHarness) !void {
     try harness.owner.checkpoint();
     const digest = harness.owner.shard.canonicalStateDigest();
-    const restored = try std.testing.allocator.create(demo.Owner);
+    const restored = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(restored);
-    try demo.Owner.recoverInto(restored, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.recoverInto(restored, harness.backend.interface(), undefined, harness.stream);
     try std.testing.expectEqualDeep(digest, restored.shard.canonicalStateDigest());
     @memcpy(std.mem.asBytes(harness.owner), std.mem.asBytes(restored));
     try harness.gateway.checkpointDurableDispatch();
@@ -30,10 +30,10 @@ test "08 control history faults preserve authority active pins and committed roo
         harness.backend.stage = stage;
         try std.testing.expectError(if (stage == .decision_commit) error.DecisionLogUnavailable else error.InjectedEio, harness.owner.archiveControlHistory(harness.gateway));
         try std.testing.expect(harness.owner.closed);
-        const restored = try std.testing.allocator.create(demo.Owner);
+        const restored = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(restored);
         const store = harness.backend.memory.interface();
-        try demo.Owner.recoverInto(restored, store, undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(restored, store, undefined, harness.stream);
         try std.testing.expectEqual(before.version, restored.shard.operational_state.version);
         try std.testing.expectEqual(before.mode, restored.shard.operational_state.mode);
         try std.testing.expectEqual(before.trading_authorized, restored.shard.operational_state.trading_authorized);
@@ -184,7 +184,7 @@ fn create(id: u64) !*acceptance.ArchiveHarness {
     const harness = try acceptance.ArchiveHarness.createBase(std.testing.allocator, id);
     errdefer harness.destroy();
     harness.stream.id += 20000;
-    try demo.Owner.bootstrapInto(harness.owner, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.bootstrapInto(harness.owner, harness.backend.interface(), undefined, harness.stream);
     for (fixture.genesisEvents(.{ .strategy_identity = 1, .config_version = 1, .activation_identity = 1, .activation_barrier = 0 }, .leveraged)) |event| _ = try harness.owner.apply(event);
     try harness.owner.sealBootstrap();
     return harness;

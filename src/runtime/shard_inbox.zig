@@ -1,5 +1,5 @@
 //! Single-writer pending inputs. A rejected enqueue is retained by the caller.
-const demo = @import("demo/demo_authority.zig");
+const decision_writer = @import("decision_writer.zig");
 const trading = @import("../trading/trading_shard.zig");
 
 pub const Inbox = struct {
@@ -12,7 +12,7 @@ pub const Inbox = struct {
     overload_identity: ?u64 = null,
 
     /// Called by this shard's writer; overflow is a durable local safety fact.
-    pub fn push(self: *Inbox, owner: *demo.Owner, input: trading.CanonicalEvent, now_monotonic_ns: u64) !void {
+    pub fn push(self: *Inbox, owner: *decision_writer.Owner, input: trading.CanonicalEvent, now_monotonic_ns: u64) !void {
         if (self.stream) |stream| {
             if (!@import("std").meta.eql(stream, owner.stream)) return error.CrossShardDelivery;
         } else self.stream = owner.stream;
@@ -34,7 +34,7 @@ pub const Inbox = struct {
     }
 
     /// Failed applications remain pending; draining never clears an overload latch.
-    pub fn drainOne(self: *Inbox, owner: *demo.Owner) !bool {
+    pub fn drainOne(self: *Inbox, owner: *decision_writer.Owner) !bool {
         if (self.len == 0) return false;
         if (!@import("std").meta.eql(self.stream.?, owner.stream)) return error.CrossShardDelivery;
         _ = try owner.apply(self.events[self.head]);

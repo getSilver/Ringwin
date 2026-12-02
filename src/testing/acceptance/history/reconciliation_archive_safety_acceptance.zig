@@ -6,7 +6,7 @@ const funding = @import("funding_archive_acceptance.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const canonical = @import("../../../model/canonical_event.zig");
 const trading = @import("../../../trading/trading_shard.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 
 test "07 Closed window same is inert and conflicts or late new funding fail closed" {
@@ -46,10 +46,10 @@ test "07 Window archive fault boundaries recover old or new complete cursor with
         harness.backend.stage = stage;
         try std.testing.expectError(if (stage == .decision_commit) error.DecisionLogUnavailable else error.InjectedEio, harness.owner.archiveReconciliationWindowHistory(10000, harness.gateway));
         try std.testing.expect(harness.owner.closed);
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
         const store = harness.backend.memory.interface();
-        try demo.Owner.recoverInto(recovered, store, undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, store, undefined, harness.stream);
         const committed = stage == .gateway_append or stage == .gateway_checkpoint;
         try std.testing.expectEqual(committed, recovered.shard.reconciliation_cursor != null);
         try std.testing.expectEqual(!committed, recovered.shard.pending_reconciliation_window != null);
@@ -108,13 +108,13 @@ test "07 Window checkpoint publication and unavailable recovery history fail clo
             try harness.owner.checkpoint();
             harness.backend.stage = .recovery_history_query;
         }
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
         if (mode == 1) {
-            try std.testing.expectError(error.DecisionLogUnavailable, demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream));
+            try std.testing.expectError(error.DecisionLogUnavailable, decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream));
             try std.testing.expectError(error.DecisionLogUnavailable, recovered.source());
         }
-        try demo.Owner.recoverInto(recovered, harness.backend.memory.interface(), undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, harness.backend.memory.interface(), undefined, harness.stream);
         try std.testing.expectEqualDeep(cursor, recovered.shard.reconciliation_cursor);
         try std.testing.expectEqualDeep(before, recovered.shard.economicSummary());
         try std.testing.expectEqual(@as(u64, 0), harness.gateway.send_attempt_count);
@@ -205,9 +205,9 @@ test "07 Open economic commitments reject rehashed hot cold identity and origina
             harness.owner.shard.open_economic_max_utc_ns = original.economic_time_utc_ns.?;
         }
         harness.owner.shard.open_economic_facts[0] = original;
-        const recovered = try allocator.create(demo.Owner);
+        const recovered = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
         try std.testing.expectEqualDeep(original, recovered.shard.open_economic_facts[0]);
         try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     }

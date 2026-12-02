@@ -3,6 +3,7 @@ const std = @import("std");
 const acceptance = @import("../history/order_gateway_archive_acceptance.zig");
 const canonical = @import("../../../model/canonical_event.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const trading = @import("../../../trading/trading_shard.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
@@ -13,8 +14,8 @@ fn place(sequence: u64) trading.oms.IntentGroup {
     return group;
 }
 
-fn recover(destination: *demo.Owner, harness: *acceptance.ArchiveHarness) !void {
-    try demo.Owner.recoverInto(destination, harness.backend.interface(), undefined, harness.stream);
+fn recover(destination: *decision_writer.Owner, harness: *acceptance.ArchiveHarness) !void {
+    try decision_writer.Owner.recoverInto(destination, harness.backend.interface(), undefined, harness.stream);
 }
 
 fn isolatedRecord(stream: u64, payload: canonical.Payload) canonical.EventRecord {
@@ -55,7 +56,7 @@ test "continuous backpressure closed risk still accepts legal reports protective
     try std.testing.expectEqual(@as(i128, 0), (try harness.owner.shard.oms.activeReservations(1)).atoms);
     try std.testing.expectEqual(@as(u64, 2), harness.owner.shard.economic_fault_count);
     try harness.owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
     try @call(.never_inline, recover, .{ recovered, harness });
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
@@ -94,7 +95,7 @@ test "continuous backpressure history timeout retains both lanes while fills rec
     try std.testing.expectEqual(@as(i64, 20), try harness.owner.shard.economic_projection.appliedCanonicalFillQuantity(command.order_id));
     try std.testing.expectEqual(@as(u64, 1), harness.owner.shard.economic_fault_count);
     try harness.owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
     try @call(.never_inline, recover, .{ recovered, harness });
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
@@ -132,7 +133,7 @@ test "continuous backpressure Unknown accepted command survives Store recovery w
     try std.testing.expectEqual(trading.oms.OrderState.unknown, harness.owner.shard.oms.orderById(command.order_id).?.state);
     try std.testing.expect(reservation.atoms > 0);
     try harness.owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
     try @call(.never_inline, recover, .{ recovered, harness });
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
@@ -164,7 +165,7 @@ test "continuous backpressure inadmissible Fill preserves caller input and unpro
     try std.testing.expectEqual(@as(u64, 1), harness.owner.shard.economic_fault_count);
     try std.testing.expectEqualSlices(u8, &economic_digest, &harness.owner.shard.economic_projection.digest());
     try harness.owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
     try @call(.never_inline, recover, .{ recovered, harness });
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());

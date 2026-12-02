@@ -14,7 +14,7 @@ test "03 shared Gateway VenueAdapter prepares origin-qualified wire client IDs" 
 const trading = @import("../../../trading/trading_shard.zig");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const host = @import("../../../strategy/strategy_host_gateway.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
@@ -25,11 +25,11 @@ fn failHistoryQuery(_: *anyopaque, _: std.Io, _: history.LookupRequest) anyerror
     return error.InjectedHistoryEio;
 }
 
-pub fn admit(owner: *demo.Owner, index: usize) !void {
+pub fn admit(owner: *decision_writer.Owner, index: usize) !void {
     return admitWithQuantum(owner, index, 1);
 }
 
-pub fn prepareTrading(owner: *demo.Owner, index: usize, quantum: i128) !void {
+pub fn prepareTrading(owner: *decision_writer.Owner, index: usize, quantum: i128) !void {
     const domain = index + 1;
     const controls = [_]trading.CorePayload{
         .{ .strategy_activated = .{ .portfolio_identity = index + 11, .strategy_identity = domain, .config_version = 1, .activation_identity = 1 } },
@@ -56,7 +56,7 @@ pub fn prepareTrading(owner: *demo.Owner, index: usize, quantum: i128) !void {
     try prepareInstruments(owner, index, quantum);
 }
 
-pub fn prepareInstruments(owner: *demo.Owner, index: usize, quantum: i128) !void {
+pub fn prepareInstruments(owner: *decision_writer.Owner, index: usize, quantum: i128) !void {
     const domain = index + 1;
     for ([_]u128{ domain, domain + 4 }) |instrument| {
         var margin: @import("../../../trading/trading_shard_event.zig").MarginRules = .{ .version = 2, .instrument = instrument };
@@ -102,7 +102,7 @@ pub fn prepareInstruments(owner: *demo.Owner, index: usize, quantum: i128) !void
     }
 }
 
-pub fn admitWithQuantum(owner: *demo.Owner, index: usize, quantum: i128) !void {
+pub fn admitWithQuantum(owner: *decision_writer.Owner, index: usize, quantum: i128) !void {
     try prepareTrading(owner, index, quantum);
     const domain = index + 1;
     const barrier = owner.shard.authoritativeBarrier();
@@ -132,11 +132,11 @@ test "03 fee origin history failure closes the shared account writer" {
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owners = try allocator.alloc(demo.Owner, 4);
+    const owners = try allocator.alloc(decision_writer.Owner, 4);
     defer allocator.free(owners);
     var coordinator = try coordination.CoordinatorOwner.init(.init(2, 100, 100), .{ .domain = .control, .id = 9391 }, memory.interface(), undefined);
     for (owners, 0..) |*owner, index| {
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
         try setup.initialize(owner, index);
         try coordinator.apply(.{ .publish_summary = .{ .identity = index + 1, .summary = try coordination.shardSummaryFromShard(&owner.shard, @enumFromInt(index), 1, index + 1) } });
     }
@@ -184,7 +184,7 @@ test "03 fee origin history failure closes the shared account writer" {
     try std.testing.expect(recovered.coordinator.margin_gate.latched);
 }
 
-pub fn observe(gateway: *execution.Gateway, owner: *const demo.Owner, command_id: u64) !u64 {
+pub fn observe(gateway: *execution.Gateway, owner: *const decision_writer.Owner, command_id: u64) !u64 {
     const command = owner.shard.oms.findCommand(command_id).?;
     try gateway.observeAuthorityFromShard(&owner.shard, .{
         .account = 2,
@@ -205,7 +205,7 @@ test "03 actual shared Gateway routes colliding local orders through one VenueAd
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owners = try allocator.alloc(demo.Owner, 4);
+    const owners = try allocator.alloc(decision_writer.Owner, 4);
     defer allocator.free(owners);
     var bootstrap: canonical.AccountBootstrapSnapshot = .{
         .identity = 90,
@@ -226,7 +226,7 @@ test "03 actual shared Gateway routes colliding local orders through one VenueAd
     baseline.venue.envelope.identity.stream = 999;
     baseline.venue.envelope.source_stream = 999;
     for (owners, 0..) |*owner, index| {
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
         try setup.initialize(owner, index);
         _ = try owner.apply(baseline);
         try admit(owner, index);
@@ -321,11 +321,11 @@ test "03 actual shared Gateway routes colliding local orders through one VenueAd
     try coordinator.checkpoint();
     var replayed = try coordination.CoordinatorOwner.recover(coordinator.stream, memory.interface(), undefined);
     try std.testing.expectEqualDeep(coordinator.coordinator.digest(), replayed.coordinator.digest());
-    const restored = try allocator.create(demo.Owner);
+    const restored = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(restored);
     for (owners, 0..) |*owner, index| {
         try owner.checkpoint();
-        try demo.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqualDeep(owner.shard.economicSummary(), restored.shard.economicSummary());
         try std.testing.expect(restored.shard.oms.orderById(1).?.state == .filled);
         try std.testing.expectEqual(@as(i128, 2), try restored.shard.activeReservationAtoms());
@@ -485,7 +485,7 @@ fn exerciseSharedBatch(scenario: BatchScenario) !void {
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owners = try allocator.alloc(demo.Owner, 4);
+    const owners = try allocator.alloc(decision_writer.Owner, 4);
     defer allocator.free(owners);
     var bootstrap: canonical.AccountBootstrapSnapshot = .{
         .identity = 90,
@@ -506,7 +506,7 @@ fn exerciseSharedBatch(scenario: BatchScenario) !void {
     baseline.venue.envelope.identity.stream = 999;
     baseline.venue.envelope.source_stream = 999;
     for (owners, 0..) |*owner, index| {
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = index + 9101 });
         try setup.initialize(owner, index);
         _ = try owner.apply(baseline);
         try admit(owner, index);
@@ -844,11 +844,11 @@ fn exerciseSharedBatch(scenario: BatchScenario) !void {
     try recovered_gateway.pinDeploymentDigest(owners[0].shard.deployment.header.?.expected_digest);
     const recovered_coordinator = try coordination.CoordinatorOwner.recover(coordinator.stream, memory.interface(), undefined);
     try std.testing.expectEqualDeep(coordinator.coordinator.digest(), recovered_coordinator.coordinator.digest());
-    const restored = try allocator.create(demo.Owner);
+    const restored = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(restored);
     for (owners, 0..) |*owner, index| {
         try owner.checkpoint();
-        try demo.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqualDeep(owner.shard.economicSummary(), restored.shard.economicSummary());
         if (requests[index].command_id == 999) continue;
         const retry: execution.ShardDispatch = .{ .shard = &restored.shard, .command_id = 1, .now_monotonic_ns = requests[index].now_monotonic_ns };

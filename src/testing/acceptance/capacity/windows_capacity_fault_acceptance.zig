@@ -3,6 +3,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const durable = @import("../../../persistence/durable_store.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const trading = @import("../../../trading/trading_shard.zig");
 const canonical = @import("../../../model/canonical_event.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
@@ -30,7 +31,7 @@ fn closeFile(adapter: *durable.LinuxFileAdapter) void {
 }
 
 const FileHarness = struct {
-    owner: *demo.Owner,
+    owner: *decision_writer.Owner,
     gateway: *execution.Gateway,
     simulator: acceptance.CountingSimulator = .{},
     authority: failover.FencingAuthority,
@@ -48,7 +49,7 @@ const FileHarness = struct {
         const self = try allocator.create(@This());
         errdefer allocator.destroy(self);
         self.* = .{
-            .owner = try allocator.create(demo.Owner),
+            .owner = try allocator.create(decision_writer.Owner),
             .gateway = undefined,
             .authority = failover.authorityForTesting(),
             .lease = undefined,
@@ -61,7 +62,7 @@ const FileHarness = struct {
         errdefer allocator.destroy(self.owner);
         self.gateway = try allocator.create(execution.Gateway);
         errdefer allocator.destroy(self.gateway);
-        try demo.Owner.bootstrapInto(self.owner, store, std.testing.io, self.stream);
+        try decision_writer.Owner.bootstrapInto(self.owner, store, std.testing.io, self.stream);
         try acceptance.initializeOwner(self.owner);
         self.gateway.init();
         self.lease = try self.authority.acquire(.{ .exchange_account = 2, .decision_domain = 1 }, 1, 3 * std.time.ns_per_s / 2);
@@ -176,9 +177,9 @@ test "Native file capacity faults recover complete partial Fill economics reserv
         adapter = null;
         const reopened = try openFile(path);
         defer closeFile(reopened);
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, reopened.interface(), std.testing.io, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, reopened.interface(), std.testing.io, harness.stream);
         try expectState(&recovered.shard, if (recovered.shard.authoritativeBarrier() == old.authoritativeBarrier()) old else new);
         try std.testing.expect(recovered.closed or recovered.shard.recovery_admission_pending);
         try std.testing.expectEqual(trading.oms.OrderState.unknown, recovered.shard.oms.orderById(harness.unknown.order_id).?.state);
@@ -194,9 +195,9 @@ test "Native file capacity faults recover complete partial Fill economics reserv
         try std.testing.expectEqual(@as(u64, 2), harness.simulator.sends);
         const again = try openFile(path);
         defer closeFile(again);
-        const repeated = try std.testing.allocator.create(demo.Owner);
+        const repeated = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(repeated);
-        try demo.Owner.recoverInto(repeated, again.interface(), std.testing.io, harness.stream);
+        try decision_writer.Owner.recoverInto(repeated, again.interface(), std.testing.io, harness.stream);
         try expectState(&repeated.shard, &recovered.shard);
         std.debug.print("windows_capacity_fault injection=adapter_hook point={s} fault={s} public_error=DecisionLogUnavailable apply={any} skip={d} live=2 terminal=0 barrier={d} recovered_closed={any} sends=2 schema={d} artifact={d} old_digest={x} new_digest={x} recovered_digest={x} economics={x}\n", .{ @tagName(case.point), @tagName(case.fault), case.apply, case.skip, recovered.shard.authoritativeBarrier(), recovered.closed, @import("../../../runtime/production_contract.zig").state_schema_version, trading.release_artifact_identity, old.canonicalStateDigest(), new.canonicalStateDigest(), recovered.shard.canonicalStateDigest(), recovered.shard.economic_projection.digest() });
         completed = true;
@@ -275,9 +276,9 @@ test "Native file capacity file reopen rejects missing corrupt and authenticated
         const reopened = try openFile(path);
         defer closeFile(reopened);
         const physical = try reopened.interface().recover(std.testing.io, harness.stream);
-        const rejected = try std.testing.allocator.create(demo.Owner);
+        const rejected = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(rejected);
-        try std.testing.expectError(error.DecisionLogUnavailable, demo.Owner.recoverInto(rejected, reopened.interface(), std.testing.io, harness.stream));
+        try std.testing.expectError(error.DecisionLogUnavailable, decision_writer.Owner.recoverInto(rejected, reopened.interface(), std.testing.io, harness.stream));
         try std.testing.expect(rejected.closed);
         try std.testing.expectError(error.DecisionLogUnavailable, rejected.source());
         try std.testing.expectEqual(@as(u64, 2), harness.simulator.sends);
@@ -308,9 +309,9 @@ test "Native file capacity Gateway checkpoint faults preserve accepted proofs an
         adapter = null;
         const reopened = try openFile(path);
         defer closeFile(reopened);
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, reopened.interface(), std.testing.io, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, reopened.interface(), std.testing.io, harness.stream);
         try expectState(&recovered.shard, expected);
         const gateway = try std.testing.allocator.create(execution.Gateway);
         defer std.testing.allocator.destroy(gateway);

@@ -624,7 +624,7 @@ fn runCycleRecovery(init: std.process.Init, python: []const u8, phase: CyclePhas
     const maker_mode = scenario == .maker;
     const ioc_failure = scenario == .ioc_failure;
     const durable = @import("../../persistence/durable_store.zig");
-    const demo = @import("../../runtime/demo/demo_authority.zig");
+    const decision_writer = @import("../../runtime/decision_writer.zig");
     const multi = @import("../acceptance/core/multi_account_authority_acceptance.zig");
     const engine = @import("../../trading/trading_shard.zig");
     const recovery = @import("../../runtime/strategy_cycle_recovery.zig");
@@ -640,9 +640,9 @@ fn runCycleRecovery(init: std.process.Init, python: []const u8, phase: CyclePhas
     adapter.* = .{ .dir = undefined };
     if (builtin.os.tag == .windows) try adapter.initWindowsVerification(init.io, path) else try adapter.initLinux(init.io, path);
     defer adapter.close(init.io);
-    const owner = try init.gpa.create(demo.Owner);
+    const owner = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, adapter.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, adapter.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
     if (ioc_failure) try multi.initializePythonOwnerWithSettlement(owner, 3) else try multi.initializePythonOwner(owner);
     var input: CycleIngress = .{ .owner = owner, .sink = try @import("../../persistence/raw_ingress.zig").DurableSink.init(adapter.interface(), init.io, .{ .domain = .raw_ingress, .id = 93 }) };
     if (maker_mode) {
@@ -1023,7 +1023,7 @@ fn runCycleRecovery(init: std.process.Init, python: []const u8, phase: CyclePhas
     adapter.close(init.io);
     adapter.* = .{ .dir = undefined };
     if (builtin.os.tag == .windows) try adapter.initWindowsVerification(init.io, path) else try adapter.initLinux(init.io, path);
-    try demo.Owner.recoverInto(owner, adapter.interface(), init.io, owner.stream);
+    try decision_writer.Owner.recoverInto(owner, adapter.interface(), init.io, owner.stream);
     if (public_start) |started| {
         try std.testing.expectEqualSlices(u8, &persisted_core_digest, &owner.shard.canonicalStateDigest());
         for ([_]u128{ 101, 102 }, started.depth_wires) |instrument, wire| {
@@ -1414,7 +1414,7 @@ fn runCycleRecovery(init: std.process.Init, python: []const u8, phase: CyclePhas
         } } } });
         try std.testing.expectError(error.CoreRecoveryIncomplete, recovery.Recovery.begin(init.gpa, owner, 99, plan.session));
         try owner.checkpoint();
-        try demo.Owner.recoverInto(owner, adapter.interface(), init.io, owner.stream);
+        try decision_writer.Owner.recoverInto(owner, adapter.interface(), init.io, owner.stream);
         try owner.pinDeploymentDigest(deployment_digest);
         try std.testing.expectEqualDeep(original_cycle, owner.shard.cycles.find(9, 1).?);
         try std.testing.expectEqualSlices(u8, &a_economics, &owner.shard.accountState(20).?.economic_projection.semanticDigest());
@@ -1575,7 +1575,7 @@ fn finishIocRepair(init: std.process.Init, python: []const u8, dir: std.Io.Dir, 
     }
 }
 
-fn cycleProjection(owner: *const @import("../../runtime/demo/demo_authority.zig").Owner, utc: u64, projection: *[176]u8) !void {
+fn cycleProjection(owner: *const @import("../../runtime/decision_writer.zig").Owner, utc: u64, projection: *[176]u8) !void {
     @memset(projection, 0);
     std.mem.writeInt(u64, projection[0..8], utc, .little);
     var nav: i128 = 0;
@@ -1626,7 +1626,7 @@ fn privateComponent(value: std.json.Value, name: []const u8) !std.json.Value {
 }
 
 const CycleIngress = struct {
-    owner: *@import("../../runtime/demo/demo_authority.zig").Owner,
+    owner: *@import("../../runtime/decision_writer.zig").Owner,
     sink: @import("../../persistence/raw_ingress.zig").DurableSink,
 
     fn apply(self: *@This(), canonical: @import("../../trading/trading_shard.zig").CanonicalEvent) !?@import("../../trading/trading_shard.zig").OrderCommand {

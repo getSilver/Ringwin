@@ -6,7 +6,7 @@ const signer = @import("../../../adapters/hyperliquid/hyperliquid_signer.zig");
 const c = @import("../../../model/canonical_event.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const raw = @import("../../../persistence/raw_ingress.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
@@ -17,12 +17,12 @@ const times = offline_io.times;
 
 const Sweep = struct {
     decoder: *hl.HyperliquidVenueAdapter,
-    owner: *demo.Owner,
+    owner: *decision_writer.Owner,
     expected: ?*const c.AdapterOutputBatch = null,
     count: usize = 0,
     committed_sequence: u64 = 0,
     last_raw_sequence: u64 = 0,
-    fn appliedThrough(owner: *const demo.Owner) u64 {
+    fn appliedThrough(owner: *const decision_writer.Owner) u64 {
         for (owner.shard.canonical_ingress_cursors[0..owner.shard.canonical_ingress_cursor_count]) |cursor| if (cursor.scope.venue == 1 and cursor.scope.account == 2 and cursor.identity.stream == 7) return cursor.identity.sequence;
         return 0;
     }
@@ -75,9 +75,9 @@ fn exerciseCrossVenue(a: std.mem.Allocator) !void {
         defer a.destroy(memory);
         memory.* = .initWithAllocator(a);
         defer memory.deinit();
-        const owner = try a.create(demo.Owner);
+        const owner = try a.create(decision_writer.Owner);
         defer a.destroy(owner);
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
         const accounts = @import("../core/multi_account_authority_acceptance.zig");
         if (spot) try accounts.initializeSpotLinearOwnerWithSettlement(owner, settlement) else try accounts.initializePythonOwnerWithSettlement(owner, settlement);
         var capability = owner.shard.registryInstrument(101).?.capability.?;
@@ -138,9 +138,9 @@ fn exerciseCrossVenue(a: std.mem.Allocator) !void {
         if (outcome == .uncertain) try std.testing.expectEqual(engine.oms.OrderState.unknown, owner.shard.oms.orderById(1).?.state);
         try owner.checkpoint();
         const before = owner.shard.canonicalStateDigest();
-        const recovered = try a.create(demo.Owner);
+        const recovered = try a.create(decision_writer.Owner);
         defer a.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqualSlices(u8, &before, &recovered.shard.canonicalStateDigest());
         try std.testing.expectEqual(@as(u8, 1), recovered.shard.cycles.count);
         try std.testing.expectEqual(@as(u64, 1), io.sends);
@@ -169,9 +169,9 @@ fn exerciseAssembly() !void {
     defer a.destroy(memory);
     memory.* = .initWithAllocator(a);
     defer memory.deinit();
-    const owner = try a.create(demo.Owner);
+    const owner = try a.create(decision_writer.Owner);
     defer a.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     for (fixture.genesisEvents(.{ .strategy_identity = 1, .config_version = 1, .activation_identity = 1, .activation_barrier = 0 }, .leveraged)) |event| _ = try owner.apply(event);
     var activation: engine.CoreEvent = .{ .identity = 100, .payload = .{ .capability_profile_activation = .{ .exchange_account = 2, .instrument = 3, .venue = 1, .environment = .simulation, .product = .isolated_linear, .version = 1, .rules_version = 1, .config_version = 1, .adapter_session = 7, .max_dispatch_age_ns = 10 * std.time.ns_per_s, .supports_place = true, .supports_cancel = true, .supports_native_amend = false, .supports_venue_reduce_only = true, .supports_post_only = true, .supports_market_protection = false } } };
     _ = try owner.apply(.{ .core = activation });
@@ -308,9 +308,9 @@ fn exerciseRecovery() !void {
         defer allocator.destroy(memory);
         memory.* = .initWithAllocator(allocator);
         defer memory.deinit();
-        const owner = try allocator.create(demo.Owner);
+        const owner = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(owner);
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
         for (fixture.genesisEvents(.{ .strategy_identity = 1, .config_version = 1, .activation_identity = 1, .activation_barrier = 0 }, .leveraged)) |event| _ = try owner.apply(event);
         for (owner.shard.instrument_registry.entries[0..owner.shard.instrument_registry.count]) |configured| {
             var margin = configured.margin;
@@ -374,9 +374,9 @@ fn exerciseRecovery() !void {
         @memcpy(std.mem.asBytes(expected_dispatch), std.mem.asBytes(&owner.shard));
         var dispatch_log = engine.journal.Journal.initAt(owner.shard.authoritativeBarrier() + 1);
         for (initial.slice()) |record| _ = try engine.applyStable(expected_dispatch, &dispatch_log, .{ .venue = record });
-        const dispatch_recovered = try allocator.create(demo.Owner);
+        const dispatch_recovered = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(dispatch_recovered);
-        try demo.Owner.recoverWithIngressInto(dispatch_recovered, memory.interface(), undefined, owner.stream, assembly.private_raw.stream);
+        try decision_writer.Owner.recoverWithIngressInto(dispatch_recovered, memory.interface(), undefined, owner.stream, assembly.private_raw.stream);
         var dispatch_decoder: hl.HyperliquidVenueAdapter = .{ .profile = implementation.profile, .clock = implementation.clock, .auth = implementation.auth, .raw_sink = implementation.raw_sink, .transport = implementation.transport, .budget = &budget, .fencing_token = 1, .replay_only = true };
         try dispatch_decoder.adapter().start(.{ .venue = 1, .environment = .simulation, .exchange_account = 2, .adapter_session = 7, .request_capacity = 1, .output_capacity = 1, .asset_definitions = owner.shard.activatedAssets(), .instrument_definitions = owner.shard.instrument_registry });
         var dispatch_sweep: Sweep = .{ .decoder = &dispatch_decoder, .owner = dispatch_recovered, .expected = &initial, .last_raw_sequence = implementation.raw_sequence };
@@ -428,14 +428,14 @@ fn exerciseRecovery() !void {
             // Keep a raw-only crash and an online Owner application in each arrival order.
             if (index == 1) try owner.applyAdapterBatch(batch);
             // Retire the old Owner and recover the committed prefix plus raw tail.
-            const restarted = try allocator.create(demo.Owner);
+            const restarted = try allocator.create(decision_writer.Owner);
             defer allocator.destroy(restarted);
-            try demo.Owner.recoverWithIngressInto(restarted, memory.interface(), undefined, owner.stream, assembly.private_raw.stream);
+            try decision_writer.Owner.recoverWithIngressInto(restarted, memory.interface(), undefined, owner.stream, assembly.private_raw.stream);
             var decoder: hl.HyperliquidVenueAdapter = .{ .profile = implementation.profile, .clock = implementation.clock, .auth = implementation.auth, .raw_sink = implementation.raw_sink, .transport = implementation.transport, .budget = &budget, .fencing_token = 1, .replay_only = true };
             try decoder.adapter().start(.{ .venue = 1, .environment = .simulation, .exchange_account = 2, .adapter_session = 7, .request_capacity = 1, .output_capacity = 1, .asset_definitions = owner.shard.activatedAssets(), .instrument_definitions = owner.shard.instrument_registry });
-            const view = try demo.recoverPrivateCheckpoint(memory.interface(), undefined, owner.stream);
+            const view = (try decision_writer.recoverPrivateHistory(memory.interface(), undefined, owner.stream)).checkpoint;
             try decoder.restoreResumeCheckpoint(view.seed);
-            restarted.private_seed_restored = true;
+            restarted.confirmPrivateSeedRestored();
             var sweep: Sweep = .{ .decoder = &decoder, .owner = restarted, .committed_sequence = Sweep.appliedThrough(restarted) };
             const sends_before = io.sends;
             const raw_before = assembly.private_raw.next_sequence;
@@ -522,13 +522,13 @@ fn exerciseRecovery() !void {
         try owner.applyAdapterBatch(disconnected);
         try std.testing.expect(!owner.shard.operational_state.effectiveTradingAuthority());
         const fault_digest = owner.shard.canonicalStateDigest();
-        const fault_recovered = try allocator.create(demo.Owner);
+        const fault_recovered = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(fault_recovered);
-        try demo.Owner.recoverWithIngressInto(fault_recovered, memory.interface(), undefined, owner.stream, assembly.private_raw.stream);
+        try decision_writer.Owner.recoverWithIngressInto(fault_recovered, memory.interface(), undefined, owner.stream, assembly.private_raw.stream);
         var fault_decoder: hl.HyperliquidVenueAdapter = .{ .profile = implementation.profile, .clock = implementation.clock, .auth = implementation.auth, .raw_sink = implementation.raw_sink, .transport = implementation.transport, .budget = &budget, .fencing_token = 1, .replay_only = true };
         try fault_decoder.adapter().start(.{ .venue = 1, .environment = .simulation, .exchange_account = 2, .adapter_session = 7, .request_capacity = 1, .output_capacity = 1, .asset_definitions = owner.shard.activatedAssets(), .instrument_definitions = owner.shard.instrument_registry });
-        try fault_decoder.restoreResumeCheckpoint((try demo.recoverPrivateCheckpoint(memory.interface(), undefined, owner.stream)).seed);
-        fault_recovered.private_seed_restored = true;
+        try fault_decoder.restoreResumeCheckpoint((try decision_writer.recoverPrivateHistory(memory.interface(), undefined, owner.stream)).checkpoint.seed);
+        fault_recovered.confirmPrivateSeedRestored();
         var fault_sweep: Sweep = .{ .decoder = &fault_decoder, .owner = fault_recovered, .expected = &observed, .committed_sequence = Sweep.appliedThrough(fault_recovered) };
         const raw_before_recovery = assembly.private_raw.next_sequence;
         try fault_recovered.replayCommittedIngress(assembly.private_raw.stream, .{ .ptr = &fault_sweep, .consume_fn = Sweep.consume });

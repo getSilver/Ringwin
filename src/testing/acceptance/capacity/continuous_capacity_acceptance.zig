@@ -7,15 +7,16 @@ const fixture = @import("../../support/trading_shard_fixture.zig");
 const history = @import("../../../persistence/business_history.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 
 fn verifyRecoveredCapacity(cycle: *Cycle) !void {
     const allocator = std.testing.allocator;
     try cycle.harness.owner.checkpointWithScratch(cycle.checkpoint_scratch);
     try cycle.harness.gateway.checkpointDurableDispatch();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     errdefer allocator.destroy(owner);
-    try demo.Owner.recoverInto(owner, cycle.harness.backend.interface(), undefined, cycle.harness.stream);
+    try decision_writer.Owner.recoverInto(owner, cycle.harness.backend.interface(), undefined, cycle.harness.stream);
     try std.testing.expectEqualSlices(u8, &cycle.harness.owner.shard.canonicalStateDigest(), &owner.shard.canonicalStateDigest());
     try std.testing.expectEqual(cycle.harness.owner.shard.oms.next_order_id, owner.shard.oms.next_order_id);
     const gateway = try allocator.create(execution.Gateway);
@@ -34,7 +35,7 @@ fn verifyRecoveredCapacity(cycle: *Cycle) !void {
     try owner.bindRecoveryIngress(cycle.harness.backend.interface(), raw_stream);
     const Replay = struct {
         fn consume(ptr: *anyopaque, _: u64, _: @import("../../../adapters/okx/okx_public_market.zig").RawIngressRecord, bytes: []const u8) !void {
-            const target: *demo.Owner = @ptrCast(@alignCast(ptr));
+            const target: *decision_writer.Owner = @ptrCast(@alignCast(ptr));
             const input = try codec.decodeBare(bytes, canonical.EventRecord);
             var batch: canonical.AdapterOutputBatch = .{};
             try batch.append(input);
@@ -254,7 +255,7 @@ fn runContinuous() !void {
         initialized += 1;
         try observe(cycle.*, shard);
     }
-    std.debug.print("continuous layout owner={d} shard={d} oms={d} gateway={d} adapter_batch={d} canonical_record={d} command={d} fixture={d}\n", .{ @sizeOf(demo.Owner), @sizeOf(trading.TradingShard), @sizeOf(trading.oms.Oms), @sizeOf(execution.Gateway), @sizeOf(canonical.AdapterOutputBatch), @sizeOf(canonical.EventRecord), @sizeOf(trading.oms.Command), @sizeOf(Cycle) });
+    std.debug.print("continuous layout owner={d} shard={d} oms={d} gateway={d} adapter_batch={d} canonical_record={d} command={d} fixture={d}\n", .{ @sizeOf(decision_writer.Owner), @sizeOf(trading.TradingShard), @sizeOf(trading.oms.Oms), @sizeOf(execution.Gateway), @sizeOf(canonical.AdapterOutputBatch), @sizeOf(canonical.EventRecord), @sizeOf(trading.oms.Command), @sizeOf(Cycle) });
     // Selected resting orders coexist with completed order lifecycles.
     var retained_fill: [4]trading.CanonicalEvent = undefined;
     for (cycles, 0..) |cycle, shard| {
@@ -444,9 +445,9 @@ test "Continuous mixed lifecycle two leg entry close hedge and selected quotes p
     const economics = cycle.harness.owner.shard.economic_projection.semanticDigest();
     const digest = cycle.harness.owner.shard.canonicalStateDigest();
     const sends = cycle.simulator.sends;
-    const restored = try allocator.create(demo.Owner);
+    const restored = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(restored);
-    try demo.Owner.recoverInto(restored, cycle.harness.backend.interface(), undefined, cycle.harness.stream);
+    try decision_writer.Owner.recoverInto(restored, cycle.harness.backend.interface(), undefined, cycle.harness.stream);
     try std.testing.expectEqualSlices(u8, &digest, &restored.shard.canonicalStateDigest());
     _ = try restored.apply(original_fill);
     try std.testing.expectEqualSlices(u8, &economics, &restored.shard.economic_projection.semanticDigest());

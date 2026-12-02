@@ -1,6 +1,6 @@
 const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 
@@ -10,9 +10,9 @@ test "Order archive terminal reconciliation cannot close the window before uniqu
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 505 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 505 });
     const genesis = fixture.genesisEvents(.{ .strategy_identity = 1, .config_version = 1, .activation_identity = 1, .activation_barrier = 0 }, .leveraged);
     for (genesis) |event| _ = try owner.apply(event);
     _ = try owner.apply(fixture.atGroup(11, .{ .identity = 3, .payload = .{ .host_activated = .{
@@ -53,9 +53,9 @@ test "Order archive terminal reconciliation cannot close the window before uniqu
     try std.testing.expect(!terminal.reservation_active);
     try std.testing.expect(!terminal.archive_window_closed);
     try owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     const restored = (try recovered.source()).oms.orderById(command.order_id) orelse return error.MissingTerminalOrder;
     try std.testing.expect(!restored.archive_window_closed);
     try std.testing.expectEqualSlices(u8, &source.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());

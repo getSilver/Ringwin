@@ -1,6 +1,6 @@
 //! Offline scanner request -> durable TradingShard authority -> recovery.
 const std = @import("std");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const trading = @import("../../../trading/trading_shard.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
@@ -10,11 +10,11 @@ const raw_ingress = @import("../../../persistence/raw_ingress.zig");
 const market = @import("../../../adapters/okx/okx_public_market.zig");
 const history = @import("../../../persistence/business_history.zig");
 
-pub fn configurePairAssets(owner: *demo.Owner) !void {
+pub fn configurePairAssets(owner: *decision_writer.Owner) !void {
     return configurePairAssetsForScenario(owner, true);
 }
 
-pub fn initializeMixedEnvironmentPairOwner(owner: *demo.Owner) !void {
+pub fn initializeMixedEnvironmentPairOwner(owner: *decision_writer.Owner) !void {
     var deployment = try @import("multi_portfolio_authority_acceptance.zig").cycleConfiguration();
     deployment.accounts[0].environment = .demo;
     deployment.accounts[1].environment = .testnet;
@@ -34,12 +34,12 @@ pub fn initializeMixedEnvironmentPairOwner(owner: *demo.Owner) !void {
     try configurePairLeg(owner, 20, 103, true);
 }
 
-pub fn configurePairAssetsForScenario(owner: *demo.Owner, expanded_economics: bool) !void {
+pub fn configurePairAssetsForScenario(owner: *decision_writer.Owner, expanded_economics: bool) !void {
     for ([_]u128{ 20, 30 }, [_]u128{ 101, 102 }) |account, instrument|
         try configurePairLeg(owner, account, instrument, expanded_economics);
 }
 
-fn configurePairLeg(owner: *demo.Owner, account: u128, instrument: u128, expanded_economics: bool) !void {
+fn configurePairLeg(owner: *decision_writer.Owner, account: u128, instrument: u128, expanded_economics: bool) !void {
     const entry = owner.shard.pairInstrument(account, instrument).?;
     var rules = entry.rules;
     rules.version += 1;
@@ -70,9 +70,9 @@ fn exercisePairApproval(mixed: bool) !void {
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     if (mixed) try existing.initializeMixedStablecoinOwner(owner) else try existing.initializePythonOwner(owner);
     // The legacy fixture leaves linear exposure assets unspecified. Register
     // their real canonical base before approving an economic pairing.
@@ -110,9 +110,9 @@ fn exercisePairApproval(mixed: bool) !void {
     _ = try owner.apply(fixture.atGroup(46, .{ .identity = 98766, .payload = .{ .pair_trading_authorization = request } }));
     try std.testing.expectEqual(orders, owner.shard.oms.order_count);
     try owner.checkpoint();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqual(@as(u64, 2), recovered.shard.pair_authorizations.version);
     try std.testing.expectEqual(@as(u64, 1), recovered.shard.accountState(20).?.economic_projection.settlement_asset);
     try std.testing.expectEqual(@as(u64, if (mixed) 3 else 1), recovered.shard.accountState(30).?.economic_projection.settlement_asset);
@@ -145,9 +145,9 @@ fn exercisePairMutation(comptime scenario: enum { ordinary, partial, replacement
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     if (scenario == .stablecoin_fx) try existing.initializeMixedStablecoinOwner(owner) else try existing.initializePythonOwner(owner);
     try configurePairAssetsForScenario(owner, false);
     var request: approval.Request = .{ .identity = 98765, .strategy = 9, .portfolio = 10, .activation = 1, .config_version = 1, .expected_version = 0, .legs = .{
@@ -291,9 +291,9 @@ fn exercisePairMutation(comptime scenario: enum { ordinary, partial, replacement
     try std.testing.expectEqual(@as(u16, 3), owner.shard.oms.order_count);
     try std.testing.expect(owner.shard.oms.orderById(3).?.portfolio_reduce_only);
 
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try recovered.pinDeploymentDigest(owner.deployment_anchor.?);
     try std.testing.expect(recovered.shard.pairTradingScopeBound(9));
     try std.testing.expect(recovered.shard.pairTradingListEmpty(9));
@@ -312,7 +312,7 @@ fn exercisePairMutation(comptime scenario: enum { ordinary, partial, replacement
     try expectOpeningRejected(recovered, group, 14000, 55);
 }
 
-fn exerciseCommittedFx(owner: *demo.Owner, store: durable.Store) !void {
+fn exerciseCommittedFx(owner: *decision_writer.Owner, store: durable.Store) !void {
     const fx = @import("../../../runtime/strategy_fx_projection.zig");
     const allocator = std.testing.allocator;
     const order = owner.shard.oms.orderById(2).?;
@@ -358,9 +358,9 @@ fn exerciseCommittedFx(owner: *demo.Owner, store: durable.Store) !void {
     try std.testing.expectEqual(@as(i128, -10), before.flows.items[0].atoms);
     try std.testing.expectEqual(@as(i128, 1_000_000_010), before.flows.items[1].atoms);
     try owner.checkpoint();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, store, undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, store, undefined, owner.stream);
     var after = try fx.project(allocator, try recovered.source(), &recovered.decision_journal, 9, 11000);
     defer after.deinit(allocator);
     try std.testing.expectEqual(before.complete, after.complete);
@@ -391,7 +391,7 @@ fn exerciseCommittedFx(owner: *demo.Owner, store: durable.Store) !void {
     std.debug.print("\nstrategy_fx_projection={s}\n", .{wire});
 }
 
-fn expectOpeningRejected(owner: *demo.Owner, original: trading.oms.IntentGroup, sequence: u64, now: u64) !void {
+fn expectOpeningRejected(owner: *decision_writer.Owner, original: trading.oms.IntentGroup, sequence: u64, now: u64) !void {
     var group = original;
     group.first_intent_sequence = sequence;
     for (group.members[0..group.count], 0..) |*member, index| member.intent_sequence = sequence + index;

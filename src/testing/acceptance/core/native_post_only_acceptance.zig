@@ -3,7 +3,7 @@ const std = @import("std");
 const trading = @import("../../../trading/trading_shard.zig");
 const canonical = trading.canonical;
 const host = @import("../../../strategy/strategy_host_gateway.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
@@ -31,7 +31,7 @@ const Adapter = struct {
 
 const Harness = struct {
     memory: *durable.MemoryAdapter,
-    owner: *demo.Owner,
+    owner: *decision_writer.Owner,
     gateway: *execution.Gateway,
     adapters: [2]Adapter = @splat(.{}),
 
@@ -42,11 +42,11 @@ const Harness = struct {
         errdefer allocator.destroy(self.memory);
         self.memory.* = .init();
         errdefer self.memory.deinit();
-        self.owner = try allocator.create(demo.Owner);
+        self.owner = try allocator.create(decision_writer.Owner);
         errdefer allocator.destroy(self.owner);
         self.gateway = try allocator.create(execution.Gateway);
         errdefer allocator.destroy(self.gateway);
-        try demo.Owner.bootstrapInto(self.owner, self.memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+        try decision_writer.Owner.bootstrapInto(self.owner, self.memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
         try accounts.initializePythonOwner(self.owner);
         for ([_]u128{ 20, 30 }, [_]u128{ 101, 102 }) |account, instrument| {
             var view: trading.TradingShard = undefined;
@@ -142,12 +142,12 @@ test "07 Host maker taker group reaches adapters and journal snapshot recovery k
     defer h.deinit();
     try h.admit(&Harness.orders());
     try std.testing.expectEqual(@as(u16, 2), h.owner.shard.oms.command_history_count);
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
     // Journal tail, then checkpoint, must retain the same authority and exact order requirement.
     for ([_]bool{ false, true }) |checkpoint| {
         if (checkpoint) try h.owner.checkpoint();
-        try demo.Owner.recoverInto(recovered, h.memory.interface(), undefined, h.owner.stream);
+        try decision_writer.Owner.recoverInto(recovered, h.memory.interface(), undefined, h.owner.stream);
         try std.testing.expectEqualSlices(u8, &h.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         try std.testing.expectEqualDeep(h.owner.shard.oms.findCommand(1).?, recovered.shard.oms.findCommand(1).?);
         try std.testing.expectEqual(canonical.OrderType.post_only, recovered.shard.oms.findCommand(1).?.order_type);
@@ -225,9 +225,9 @@ test "07 unsupported native maker or GTC substitution rejects the entire Host gr
         try std.testing.expectEqual(@as(u16, 0), h.owner.shard.oms.command_history_count);
         try std.testing.expectEqual(@as(u8, 0), h.owner.shard.cycles.count);
         for ([_]u128{ 20, 30 }) |account| try std.testing.expectEqual(@as(i128, 0), (try h.owner.shard.oms.reservationsForAccount(1, account)).atoms);
-        const restored = try std.testing.allocator.create(demo.Owner);
+        const restored = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(restored);
-        try demo.Owner.recoverInto(restored, h.memory.interface(), undefined, h.owner.stream);
+        try decision_writer.Owner.recoverInto(restored, h.memory.interface(), undefined, h.owner.stream);
         try std.testing.expectEqualSlices(u8, &h.owner.shard.canonicalStateDigest(), &restored.shard.canonicalStateDigest());
     }
 }
@@ -266,9 +266,9 @@ test "07 send rechecks native capability scope version and deadline without rele
         for ([_]u128{ 20, 30 }) |account| try std.testing.expect((try h.owner.shard.oms.reservationsForAccount(1, account)).atoms > 0);
         try std.testing.expect(h.gateway.acceptedClientOrderIdFromShard(&h.owner.shard, 1) == null);
         if (case >= 8) {
-            const restored = try std.testing.allocator.create(demo.Owner);
+            const restored = try std.testing.allocator.create(decision_writer.Owner);
             defer std.testing.allocator.destroy(restored);
-            try demo.Owner.recoverInto(restored, h.memory.interface(), undefined, h.owner.stream);
+            try decision_writer.Owner.recoverInto(restored, h.memory.interface(), undefined, h.owner.stream);
             try std.testing.expectEqualSlices(u8, &before, &restored.shard.canonicalStateDigest());
             try std.testing.expectEqual(@as(u64, 2), restored.shard.oms.findCommand(1).?.authority.capability.version);
             try std.testing.expectEqual(@as(u64, 3), restored.shard.registryInstrument(101).?.capability.?.version);

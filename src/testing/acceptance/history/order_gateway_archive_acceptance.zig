@@ -3,6 +3,7 @@ const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const trading = @import("../../../trading/trading_shard.zig");
@@ -37,11 +38,11 @@ pub const CountingSimulator = struct {
     }
 };
 
-pub fn initializeOwner(owner: *demo.Owner) !void {
+pub fn initializeOwner(owner: *decision_writer.Owner) !void {
     return initializeOwnerWithNativeBalances(owner, &.{}, &.{});
 }
 
-fn initializeOwnerWithNativeBalances(owner: *demo.Owner, definitions: []const canonical.AssetDefinition, balances: []const canonical.AssetAmount) !void {
+fn initializeOwnerWithNativeBalances(owner: *decision_writer.Owner, definitions: []const canonical.AssetDefinition, balances: []const canonical.AssetAmount) !void {
     for (fixture.genesisEvents(.{ .strategy_identity = 1, .config_version = 1, .activation_identity = 1, .activation_barrier = 0 }, .cash)) |original| {
         var event = original;
         if (balances.len != 0) switch (event.core.payload) {
@@ -77,11 +78,11 @@ fn initializeOwnerWithNativeBalances(owner: *demo.Owner, definitions: []const ca
     try owner.sealBootstrap();
 }
 
-pub fn bootstrapArchiveAccount(owner: *demo.Owner, balances: []const canonical.AssetAmount) !void {
+pub fn bootstrapArchiveAccount(owner: *decision_writer.Owner, balances: []const canonical.AssetAmount) !void {
     return bootstrapArchiveAccountFor(owner, balances, null);
 }
 
-pub fn bootstrapArchiveAccountFor(owner: *demo.Owner, balances: []const canonical.AssetAmount, isolated_instrument: ?canonical.InstrumentIdentity) !void {
+pub fn bootstrapArchiveAccountFor(owner: *decision_writer.Owner, balances: []const canonical.AssetAmount, isolated_instrument: ?canonical.InstrumentIdentity) !void {
     var snapshot: canonical.AccountBootstrapSnapshot = .{ .identity = 1, .exchange_account = 2, .scope = .{ .balances_complete = true, .positions_complete = true, .margins_complete = true }, .source_stream = 7, .source_sequence = 1, .balance_count = 2, .position_count = 0, .margin_count = 1 };
     for ([_]u64{ 1, 0x425443 }, 0..) |asset, index| {
         const amount: canonical.AssetAmount = .{ .asset = asset, .atoms = if (asset == 1) 25_000_000_000 else 0 };
@@ -108,11 +109,11 @@ pub fn bootstrapArchiveAccountFor(owner: *demo.Owner, balances: []const canonica
     _ = try owner.apply(account);
 }
 
-pub fn recordTerminalArchiveCoverage(owner: *demo.Owner, command: trading.oms.Command) !void {
+pub fn recordTerminalArchiveCoverage(owner: *decision_writer.Owner, command: trading.oms.Command) !void {
     return recordTerminalArchiveCoverageFor(owner, command, .filled, 20);
 }
 
-pub fn archiveOrderFills(owner: *demo.Owner, gateway: *execution.Gateway, order_id: u64) !void {
+pub fn archiveOrderFills(owner: *decision_writer.Owner, gateway: *execution.Gateway, order_id: u64) !void {
     while (true) {
         var identity: ?u64 = null;
         for (owner.shard.economic_projection.applied_fills[0..owner.shard.economic_projection.applied_fill_count]) |applied| {
@@ -125,7 +126,7 @@ pub fn archiveOrderFills(owner: *demo.Owner, gateway: *execution.Gateway, order_
     }
 }
 
-pub fn recordTerminalArchiveCoverageFor(owner: *demo.Owner, command: trading.oms.Command, status: canonical.ExecutionReportStatus, cumulative: i64) !void {
+pub fn recordTerminalArchiveCoverageFor(owner: *decision_writer.Owner, command: trading.oms.Command, status: canonical.ExecutionReportStatus, cumulative: i64) !void {
     const deadline = terminal_utc + 30 * std.time.ns_per_s;
     var terminal = fixture.canonicalAt(21, 3, .{ .order_reconciliation_result = .{ .identity = 1000, .complete = true, .status = .found_terminal, .order = command.order_id, .revision = command.revision, .cumulative_quantity = .{ .instrument = 3, .rules_version = 1, .lots = cumulative }, .remaining_quantity = .{ .instrument = 3, .rules_version = 1, .lots = 0 }, .terminal_status = status, .rules_version = 1, .evidence = .{ .scope = .{ .exchange_account = 2, .instrument = 3, .order = command.order_id, .revision = command.revision, .from_utc_ns = 0, .through_utc_ns = deadline }, .observed_at_utc_ns = deadline, .source = .{ .stream = 7, .sequence = 3, .digest = history.hash("offline complete terminal query") }, .terminal_archive = .{ .visibility_deadline_utc_ns = deadline, .order_history_complete = true, .terminal_history_complete = true, .fills_complete = true, .economics_complete = true } } } });
     terminal.venue.envelope.identity.stream = 7;
@@ -146,7 +147,7 @@ test "Owner archives a truly accepted Gateway command and verifies cold retries 
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 920 };
     const dispatch_stream: durable.StreamIdentity = .{ .domain = .control, .id = 921 };
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
     try @call(.never_inline, bootstrapOwnerInto, .{ owner, memory.interface(), stream });
     try initializeOwner(owner);
@@ -206,7 +207,7 @@ test "Owner archives a truly accepted Gateway command and verifies cold retries 
     try std.testing.expectEqual(next_order_before_retry, owner.shard.oms.next_order_id);
     try std.testing.expectEqualSlices(u8, &economic_before_retry, &owner.shard.economic_projection.semanticDigest());
     try owner.checkpoint();
-    const recovered_owner = try std.testing.allocator.create(demo.Owner);
+    const recovered_owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered_owner);
     try @call(.never_inline, recoverOwnerInto, .{ recovered_owner, memory.interface(), stream });
     try std.testing.expect(recovered_owner.shard.pending_history_candidate != null);
@@ -315,7 +316,7 @@ pub const ArchiveFaultMemory = struct {
 pub const ArchiveHarness = struct {
     allocator: std.mem.Allocator,
     backend: *ArchiveFaultMemory,
-    owner: *demo.Owner,
+    owner: *decision_writer.Owner,
     gateway: *execution.Gateway,
     simulator: CountingSimulator = .{},
     authority: failover.FencingAuthority,
@@ -338,7 +339,7 @@ pub const ArchiveHarness = struct {
         errdefer allocator.destroy(self.backend);
         @call(.never_inline, ArchiveFaultMemory.initialize, .{ self.backend, allocator });
         errdefer self.backend.memory.deinit();
-        self.owner = try allocator.create(demo.Owner);
+        self.owner = try allocator.create(decision_writer.Owner);
         errdefer allocator.destroy(self.owner);
         self.gateway = try allocator.create(execution.Gateway);
         errdefer allocator.destroy(self.gateway);
@@ -436,9 +437,9 @@ test "Owner Gateway archive failure boundaries preserve committed evidence on re
         const store = harness.backend.memory.interface();
         const persisted = try store.recover(undefined, harness.stream);
         std.debug.print("archive fault {s}: status={s} gate={s} last={d} committed={d} tails={d} snapshot={d}\n", .{ @tagName(stage), @tagName(persisted.status), @tagName(persisted.gate), persisted.last_sequence, persisted.committed_barrier, persisted.tail_count, persisted.snapshot_barrier });
-        const recovered_owner = try std.testing.allocator.create(demo.Owner);
+        const recovered_owner = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered_owner);
-        try std.testing.expectError(error.DecisionLogUnavailable, demo.Owner.recoverInto(recovered_owner, harness.backend.interface(), undefined, harness.stream));
+        try std.testing.expectError(error.DecisionLogUnavailable, decision_writer.Owner.recoverInto(recovered_owner, harness.backend.interface(), undefined, harness.stream));
         try std.testing.expectError(error.DecisionLogUnavailable, recovered_owner.source());
         try std.testing.expectError(error.DecisionLogUnavailable, recovered_owner.apply(fixture.atGroup(30, .{ .identity = 200, .payload = .{ .timer = fixture.timer(20) } })));
         try @call(.never_inline, recoverOwnerInto, .{ recovered_owner, store, harness.stream });
@@ -484,8 +485,8 @@ test "Owner Gateway archive failure boundaries preserve committed evidence on re
     }
 }
 
-fn recoverOwnerInto(owner: *demo.Owner, store: durable.Store, stream: durable.StreamIdentity) !void {
-    try demo.Owner.recoverInto(owner, store, undefined, stream);
+fn recoverOwnerInto(owner: *decision_writer.Owner, store: durable.Store, stream: durable.StreamIdentity) !void {
+    try decision_writer.Owner.recoverInto(owner, store, undefined, stream);
 }
 
 test "Gateway blocks a qualified increasing risk command during a durable cold lookup" {
@@ -511,8 +512,8 @@ test "Gateway blocks a qualified increasing risk command during a durable cold l
     try std.testing.expect(harness.owner.shard.pending_history_candidate != null);
 }
 
-fn bootstrapOwnerInto(owner: *demo.Owner, store: durable.Store, stream: durable.StreamIdentity) !void {
-    try demo.Owner.bootstrapInto(owner, store, undefined, stream);
+fn bootstrapOwnerInto(owner: *decision_writer.Owner, store: durable.Store, stream: durable.StreamIdentity) !void {
+    try decision_writer.Owner.bootstrapInto(owner, store, undefined, stream);
 }
 
 /// This offline venue rests a place until cancel; every output is public canonical ingress.

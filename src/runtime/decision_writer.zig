@@ -66,14 +66,23 @@ pub fn privateCheckpointView(encoded: []const u8) !PrivateCheckpointView {
     return .{ .core_snapshot = encoded[20 + metadata_len ..][0..core_len], .boundary = boundary, .seed = seed };
 }
 
-pub fn recoverPrivateCheckpoint(store: durable.Store, io: std.Io, stream: durable.StreamIdentity) !PrivateCheckpointView {
+pub const PrivateRecoveryHistory = struct {
+    barrier: u64,
+    checkpoint: PrivateCheckpointView,
+};
+
+/// Read the physical committed prefix and its private decoder checkpoint.
+pub fn recoverPrivateHistory(store: durable.Store, io: std.Io, stream: durable.StreamIdentity) !PrivateRecoveryHistory {
+    if (stream.domain != .decision_log or !store.supportsSegmentReplay() or store.safetyGate() != .open)
+        return error.PrivateRecoveryHistoryUnavailable;
     const recovered = try store.recover(io, stream);
-    if (recovered.status != .ready or recovered.gate != .open or recovered.last_sequence != recovered.committed_barrier)
+    if (recovered.status != .ready or recovered.gate != .open or recovered.committed_barrier == 0 or
+        recovered.last_sequence != recovered.committed_barrier)
         return error.PrivateRecoveryHistoryUnavailable;
     const view = try privateCheckpointView(recovered.snapshot);
     if (view.boundary) |boundary| if (boundary.decision_stream != stream.id or boundary.decision_barrier > recovered.snapshot_barrier)
         return error.InvalidPrivateResumeCheckpoint;
-    return view;
+    return .{ .barrier = recovered.committed_barrier, .checkpoint = view };
 }
 
 pub const Owner = struct {
@@ -157,13 +166,6 @@ pub const Owner = struct {
 
     /// Caller must supply an operator-owned virgin identity. A missing file is
     /// never interpreted as permission to create a new authority history.
-    pub fn bootstrap(store: durable.Store, io: std.Io, stream: durable.StreamIdentity) !Owner {
-        var owner: Owner = undefined;
-        try bootstrapInto(&owner, store, io, stream);
-        return owner;
-    }
-
-    /// Caller publishes this destination only after virgin identity validation.
     pub fn bootstrapInto(owner: *Owner, store: durable.Store, io: std.Io, stream: durable.StreamIdentity) !void {
         errdefer {
             owner.ready = false;
@@ -172,12 +174,6 @@ pub const Owner = struct {
         if (stream.domain != .decision_log or stream.id == 0 or store.safetyGate() != .open)
             return error.DecisionLogUnavailable;
         owner.* = .{ .store = store, .io = io, .stream = stream };
-    }
-
-    pub fn recover(store: durable.Store, io: std.Io, stream: durable.StreamIdentity) !Owner {
-        var owner: Owner = undefined;
-        try recoverInto(&owner, store, io, stream);
-        return owner;
     }
 
     /// Caller publishes this destination only after complete recovery succeeds.
@@ -313,12 +309,7 @@ pub const Owner = struct {
     /// Bind the configured durable ingress identity explicitly. Decision-only
     /// recovery remains read-only for new-risk admission; a caller cannot infer
     /// a raw Store stream from canonical source-session identities.
-    pub fn recoverWithIngress(store: durable.Store, io: std.Io, stream: durable.StreamIdentity, ingress: durable.StreamIdentity) !Owner {
-        var owner: Owner = undefined;
-        try recoverWithIngressInto(&owner, store, io, stream, ingress);
-        return owner;
-    }
-
+    ///
     /// Restore into unpublished caller-owned storage. A failed restore may
     /// modify the destination; publish it only after recovery and binding succeed.
     pub fn recoverWithIngressInto(owner: *Owner, store: durable.Store, io: std.Io, stream: durable.StreamIdentity, ingress: durable.StreamIdentity) !void {
@@ -1021,13 +1012,53 @@ pub const Owner = struct {
         return &self.shard;
     }
 
+    /// Whether the Writer still needs to seal its bootstrap.
+    pub fn isBootstrapping(self: *const Owner) bool {
+        return !self.ready;
+    }
+
+    /// Read bootstrap facts for configuration and activation before admission.
+    pub fn bootstrapSource(self: *const Owner) !*const trading.TradingShard {
+        if (!self.isBootstrapping() or self.closed or self.store.safetyGate() != .open)
+            return error.DecisionLogUnavailable;
+        return &self.shard;
+    }
+
+    /// Private recovery exports a durable bootstrap barrier before Host activation.
+    pub fn bootstrapSnapshot(self: *const Owner, destination: []u8) !CommittedSnapshot {
+        const shard = try self.bootstrapSource();
+        const barrier = shard.authoritativeBarrier();
+        if (barrier != self.decision_journal.last_sequence) return error.DecisionLogUnavailable;
+        const committed = try self.store.recover(self.io, self.stream);
+        if (committed.committed_barrier != barrier or committed.last_sequence != barrier)
+            return error.DecisionLogUnavailable;
+        return self.snapshotEvidence(shard, destination);
+    }
+
     /// A read-only, schema-checked copy for the execution role. The source
     /// remains the committed decision owner; this copy grants no send ability.
     pub fn committedSnapshot(self: *const Owner, destination: []u8) ![]const u8 {
-        const shard = try self.source();
+        _ = try self.source();
+        return self.encodeSnapshot(destination);
+    }
+
+    /// Export the snapshot together with the committed identity for role handoff.
+    pub fn committedSnapshotEvidence(self: *const Owner, destination: []u8) !CommittedSnapshot {
+        return self.snapshotEvidence(try self.source(), destination);
+    }
+
+    fn snapshotEvidence(self: *const Owner, shard: *const trading.TradingShard, destination: []u8) !CommittedSnapshot {
+        return .{
+            .bytes = try self.encodeSnapshot(destination),
+            .barrier = shard.authoritativeBarrier(),
+            .digest = shard.canonicalStateDigest(),
+        };
+    }
+
+    fn encodeSnapshot(self: *const Owner, destination: []u8) ![]const u8 {
         var sealed = self.decision_journal;
         if (!sealed.sealed) try sealed.seal();
-        return shard.snapshot(&sealed, shard.authoritativeBarrier(), destination);
+        return self.shard.snapshot(&sealed, self.shard.authoritativeBarrier(), destination);
     }
 
     pub fn hasPendingCheckpoint(self: *const Owner) bool {
@@ -1036,6 +1067,62 @@ pub const Owner = struct {
 
     pub fn ingressRecoveryPending(self: *const Owner) bool {
         return self.shard.recovery_admission_pending;
+    }
+
+    /// Return the private checkpoint boundary installed on this Writer.
+    pub fn privateRecoveryBoundary(self: *const Owner) ?PrivateRecoveryBoundary {
+        return self.private_boundary;
+    }
+
+    /// Bind decoder recovery to this Writer's checkpoint and raw archive.
+    pub fn verifyPrivateRecoveryBoundary(self: *const Owner, boundary: PrivateRecoveryBoundary) !void {
+        const expected = self.private_boundary orelse return error.PrivateRecoveryBoundaryUnavailable;
+        const store = self.recovery_ingress_store orelse return error.PrivateRecoveryBoundaryUnavailable;
+        const stream = self.recovery_ingress orelse return error.PrivateRecoveryBoundaryUnavailable;
+        if (!std.meta.eql(boundary, expected) or !std.meta.eql(boundary.raw_stream, stream) or
+            !try store.verifyArchiveReceipt(self.io, stream, boundary.raw_sequence, boundary.raw_archive_root))
+            return error.PrivateRecoveryBoundaryUnavailable;
+    }
+
+    /// Confirm restoration after verifying the boundary and matching the decoded seed.
+    pub fn confirmPrivateSeedRestored(self: *Owner) void {
+        self.private_seed_restored = true;
+    }
+
+    /// Require a complete recovery at the current committed deployment.
+    pub fn requireStableRecovery(self: *const Owner) !void {
+        const shard = self.source() catch return error.CoreRecoveryIncomplete;
+        if (self.ingressRecoveryPending() or self.decision_journal.last_sequence != shard.authoritativeBarrier())
+            return error.CoreRecoveryIncomplete;
+        if (shard.deployment.sealed) {
+            const anchor = self.deployment_anchor orelse return error.DeploymentAnchorRequired;
+            if (!std.mem.eql(u8, &anchor, &shard.deployment.header.?.expected_digest)) return error.DeploymentDigestMismatch;
+        }
+    }
+
+    /// UTC evidence from the current committed tail. Continuity requires
+    /// every fact since the supplied barrier to still be in that tail.
+    pub fn committedTailUtc(self: *const Owner, continuity: ?struct { barrier: u64, utc_ns: u64 }) !?u64 {
+        _ = try self.source();
+        var reader = try journal.Reader.init(self.decision_journal.bytes());
+        if (continuity) |previous| {
+            if (reader.next_sequence - 1 > previous.barrier) return error.RecoveryClockUnavailable;
+        }
+        var latest: ?u64 = null;
+        var previous_utc = if (continuity) |previous| previous.utc_ns else 0;
+        while (true) switch (try reader.next()) {
+            .record => |record| {
+                if (record.flags & journal.input_flag == 0 or !record.time_presence.wall) continue;
+                if (continuity) |previous| {
+                    if (record.sequence > previous.barrier) {
+                        if (record.wall_time < previous_utc) return error.RecoveryClockUnavailable;
+                        previous_utc = record.wall_time;
+                    }
+                }
+                latest = @max(latest orelse 0, record.wall_time);
+            },
+            .end => return latest,
+        };
     }
 
     pub fn checkpointCommittedTail(self: *Owner) !void {
@@ -1047,9 +1134,24 @@ pub const Owner = struct {
         try self.store.replaySegments(self.io, self.stream, consumer);
     }
 
-    pub fn replayCommittedSegmentsAfter(self: *const Owner, after: u64, consumer: durable.SegmentConsumer) !void {
+    /// Read the checkpoint and barrier for a private ingress sweep.
+    pub fn privateRecoveryHistory(self: *const Owner) !PrivateRecoveryHistory {
+        const shard = self.source() catch return error.PrivateRecoveryHistoryUnavailable;
+        const recovered = try recoverPrivateHistory(self.store, self.io, self.stream);
+        if (recovered.barrier != shard.authoritativeBarrier()) return error.PrivateRecoveryHistoryUnavailable;
+        return recovered;
+    }
+
+    /// Borrow the committed resident tail for synchronous strategy catch-up.
+    pub fn committedTail(self: *const Owner) !*const journal.Journal {
+        const shard = if (self.isBootstrapping()) try self.bootstrapSource() else try self.source();
+        if (self.decision_journal.last_sequence != shard.authoritativeBarrier()) return error.DecisionLogUnavailable;
+        return &self.decision_journal;
+    }
+
+    pub fn replayCommittedSegmentsAfter(self: *const Owner, after: u64, byte_budget: usize, consumer: durable.SegmentConsumer) !void {
         _ = try self.source();
-        try self.store.replaySegmentsAfter(self.io, self.stream, after, std.math.maxInt(usize), consumer);
+        try self.store.replaySegmentsAfter(self.io, self.stream, after, byte_budget, consumer);
     }
 
     pub fn appliedHostActivation(self: *const Owner, strategy: u128) !host_gateway.AppliedActivation {
@@ -1092,7 +1194,7 @@ pub const Owner = struct {
             }
         };
         var search: Search = .{ .after = after, .through = barrier, .buffer = buffer };
-        self.replayCommittedSegmentsAfter(after, .{
+        self.replayCommittedSegmentsAfter(after, std.math.maxInt(usize), .{
             .ptr = &search,
             .consume_fn = Search.segment,
         }) catch |err| switch (err) {
@@ -1101,6 +1203,12 @@ pub const Owner = struct {
         };
         return error.CommittedSequenceGap;
     }
+};
+
+pub const CommittedSnapshot = struct {
+    bytes: []const u8,
+    barrier: u64,
+    digest: [32]u8,
 };
 
 pub const CommittedRecord = struct {

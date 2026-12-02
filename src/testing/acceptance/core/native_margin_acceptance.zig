@@ -1,11 +1,11 @@
 const std = @import("std");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const canonical = @import("../../../model/canonical_event.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 
-fn broadcast(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner, sequence: u64, payload: canonical.Payload) !void {
+fn broadcast(coordinator: *coordination.CoordinatorOwner, owners: []decision_writer.Owner, sequence: u64, payload: canonical.Payload) !void {
     var record = fixture.canonicalAt(60, sequence, payload).venue;
     record.envelope.identity.stream = 6000;
     record.envelope.source_stream = 6000;
@@ -18,7 +18,7 @@ fn broadcast(coordinator: *coordination.CoordinatorOwner, owners: []demo.Owner, 
 }
 
 /// Extends the real four-Owner shared Gateway/report/fill acceptance without a second execution fixture.
-pub fn verify(owners: []demo.Owner, store: durable.Store) !void {
+pub fn verify(owners: []decision_writer.Owner, store: durable.Store) !void {
     var coordinator = try coordination.CoordinatorOwner.init(.init(2, 100, 100), .{ .domain = .control, .id = 6000 }, store, undefined);
     for (owners, 1..) |*owner, domain| {
         for ([_]u128{ domain, domain + 4 }) |instrument| {
@@ -30,10 +30,10 @@ pub fn verify(owners: []demo.Owner, store: durable.Store) !void {
             _ = try owner.apply(fixture.atGroup(59, .{ .identity = @intCast(6000 + instrument), .account_scope = 2, .payload = .{ .margin_rules_activated = margin } }));
             if (instrument == domain) {
                 try std.testing.expectEqual(@as(i128, 10), owner.shard.economic_projection.portfolio.instrumentPosition(instrument).?.margin_atoms);
-                const restored_position = try std.testing.allocator.create(demo.Owner);
+                const restored_position = try std.testing.allocator.create(decision_writer.Owner);
                 defer std.testing.allocator.destroy(restored_position);
                 try owner.checkpoint();
-                try demo.Owner.recoverInto(restored_position, store, undefined, owner.stream);
+                try decision_writer.Owner.recoverInto(restored_position, store, undefined, owner.stream);
                 try std.testing.expectEqual(@as(i128, 10), restored_position.shard.economic_projection.portfolio.instrumentPosition(instrument).?.margin_atoms);
             }
             margin.version = 4;
@@ -106,11 +106,11 @@ pub fn verify(owners: []demo.Owner, store: durable.Store) !void {
     try coordinator.checkpoint();
     const final_coordinator = try coordination.CoordinatorOwner.recover(coordinator.stream, store, undefined);
     try std.testing.expectEqualDeep(coordinator.coordinator.digest(), final_coordinator.coordinator.digest());
-    const recovered_owner = try std.testing.allocator.create(demo.Owner);
+    const recovered_owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered_owner);
     for (owners) |*owner| {
         try owner.checkpoint();
-        try demo.Owner.recoverInto(recovered_owner, store, undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(recovered_owner, store, undefined, owner.stream);
         try std.testing.expectEqualDeep(owner.shard.canonicalStateDigest(), recovered_owner.shard.canonicalStateDigest());
         try std.testing.expectEqualDeep(owner.shard.economicSummary(), recovered_owner.shard.economicSummary());
         try std.testing.expectEqual(@as(i128, 2), try recovered_owner.shard.activeReservationAtoms());

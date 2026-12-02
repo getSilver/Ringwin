@@ -4,7 +4,7 @@ const std = @import("std");
 const canonical = @import("../../model/canonical_event.zig");
 const codec = @import("../../persistence/canonical_event_codec.zig");
 const durable_store = @import("../../persistence/durable_store.zig");
-const demo_authority = @import("../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../runtime/decision_writer.zig");
 const execution_gateway = @import("../../execution/execution_gateway.zig");
 const venue = @import("../../execution/venue_adapter.zig");
 const simulated = @import("../../adapters/simulated/simulated_venue.zig");
@@ -16,7 +16,7 @@ const trading_shard = @import("../../trading/trading_shard.zig");
 pub const Engine = struct {
     host: strategy_host_lifecycle.ManagedHost,
     store: durable_store.LinuxFileAdapter,
-    shard_run: demo_authority.Owner,
+    shard_run: decision_writer.Owner,
     strategy_gateway: host_gateway.Gateway,
     gateway: execution_gateway.Gateway,
     remote: Remote,
@@ -50,7 +50,7 @@ pub const Engine = struct {
             try self.host.receive(init.io, 2) != .accepted or
             self.host.supervisor.state != .ready_for_recovery)
             return error.HostHandshakeFailed;
-        try demo_authority.Owner.bootstrapInto(&self.shard_run, self.store.interface(), init.io, .{ .domain = .decision_log, .id = 78 });
+        try decision_writer.Owner.bootstrapInto(&self.shard_run, self.store.interface(), init.io, .{ .domain = .decision_log, .id = 78 });
         const genesis = fixture.genesisEvents(.{
             .strategy_identity = 1,
             .config_version = 1,
@@ -183,7 +183,7 @@ pub const Engine = struct {
         const input = try self.strategy_gateway.encodeBatch(&input_storage, 1, cursor, cursor, published_ns, &events);
         try self.host.sendInput(init.io, input, published_ns);
         try self.strategy_gateway.recordPublished(1, cursor, published_ns);
-        try self.strategy_gateway.activate(&self.shard_run.shard, &self.shard_run.decision_journal);
+        try self.shard_run.activateHostGateway(&self.strategy_gateway);
         var output_storage: [512]u8 = undefined;
         const host_output = try self.host.receiveOutput(init.io, @intCast(std.Io.Clock.awake.now(init.io).nanoseconds), &output_storage);
         const host_decision = self.strategy_gateway.ingest(host_output, @intCast(std.Io.Clock.awake.now(init.io).nanoseconds));
@@ -249,9 +249,9 @@ pub const Engine = struct {
         if (self.shard_run.shard.oms.orders[0].state != .filled or
             self.shard_run.shard.economicSummary().portfolio.swap.quantity != 10)
             return error.LedgerNotClosed;
-        const recovered = try init.gpa.create(demo_authority.Owner);
+        const recovered = try init.gpa.create(decision_writer.Owner);
         defer init.gpa.destroy(recovered);
-        try demo_authority.Owner.recoverInto(recovered, self.shard_run.store, init.io, self.shard_run.stream);
+        try decision_writer.Owner.recoverInto(recovered, self.shard_run.store, init.io, self.shard_run.stream);
         if (!std.mem.eql(u8, &self.shard_run.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest()))
             return error.ReplayDigestMismatch;
         self.pending = false;

@@ -14,6 +14,7 @@ const canonical = @import("../model/canonical_event.zig");
 const canonical_codec = @import("../persistence/canonical_event_codec.zig");
 const credential_store = @import("../security/credential_store.zig");
 const demo_authority = @import("demo/demo_authority.zig");
+const decision_writer = @import("decision_writer.zig");
 const durable_store = @import("../persistence/durable_store.zig");
 const execution_gateway = @import("../execution/execution_gateway.zig");
 const failover = @import("failover.zig");
@@ -41,7 +42,7 @@ const PrivateReplayFrame = struct {
 /// The engine owns the raw walker and canonical commit. The controller only
 /// routes generation-checked bytes to the execution-owned private decoder.
 const RemotePrivateSweep = struct {
-    owner: *demo_authority.Owner,
+    owner: *decision_writer.Owner,
     index: *private_recovery.CommittedInputs,
     pipe: Pipe,
     generation: u64,
@@ -165,7 +166,7 @@ pub fn runRole(
             return err;
         };
     }
-    var okx_owner: ?*demo_authority.Owner = null;
+    var okx_owner: ?*decision_writer.Owner = null;
     defer if (okx_owner) |owner| init.gpa.destroy(owner);
     var okx_fence: ?*OkxFenceView = null;
     defer if (okx_fence) |owner| {
@@ -180,12 +181,12 @@ pub fn runRole(
     var okx_command_id: u64 = 0;
     var okx_cleanup_command_id: u64 = 0;
     if (engine_state) |state| {
-        const owner = try init.gpa.create(demo_authority.Owner);
+        const owner = try init.gpa.create(decision_writer.Owner);
         errdefer init.gpa.destroy(owner);
         if (state.recovered_history)
-            try demo_authority.Owner.recoverInto(owner, state.store.interface(), init.io, .{ .domain = .decision_log, .id = 91 })
+            try decision_writer.Owner.recoverInto(owner, state.store.interface(), init.io, .{ .domain = .decision_log, .id = 91 })
         else
-            try demo_authority.Owner.bootstrapInto(owner, state.store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
+            try decision_writer.Owner.bootstrapInto(owner, state.store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
         var precision_policy = try readWindowsDemoPolicy(init, demo_transport);
         defer precision_policy.deinit();
         if (demo_transport)
@@ -262,17 +263,10 @@ pub fn runRole(
                     var path_buffer: [512]u8 = undefined;
                     const path = try readPayloadFrame(client, generation, &path_buffer);
                     if (!std.fs.path.isAbsolute(path)) return error.InvalidDemoStateDirectory;
-                    if (!owner.ready) {
-                        if (owner.closed or owner.store.safetyGate() != .open or owner.shard.authoritativeBarrier() != owner.decision_journal.last_sequence)
-                            return error.DecisionLogUnavailable;
-                        const committed = try owner.store.recover(init.io, owner.stream);
-                        if (committed.committed_barrier != owner.shard.authoritativeBarrier() or committed.last_sequence != committed.committed_barrier)
-                            return error.DecisionLogUnavailable;
-                        var sealed = owner.decision_journal;
-                        try sealed.seal();
-                        const snapshot = try owner.shard.snapshot(&sealed, sealed.last_sequence, snapshot_storage);
+                    if (owner.isBootstrapping()) {
+                        const snapshot = try owner.bootstrapSnapshot(snapshot_storage);
                         try writeStatus(client, .snapshot_ready);
-                        try writeSnapshotFrame(client, generation, .{ .bytes = snapshot, .barrier = sealed.last_sequence, .digest = owner.shard.canonicalStateDigest() });
+                        try writeSnapshotFrame(client, generation, snapshot);
                         try expectStatus(client, .private_ready);
                         try writeStatus(client, .private_ready);
                         continue;
@@ -283,14 +277,14 @@ pub fn runRole(
                     defer raw_store.close(init.io);
                     const raw_stream: durable_store.StreamIdentity = .{ .domain = .raw_ingress, .id = 93 };
                     try owner.bindRecoveryIngress(raw_store.interface(), raw_stream);
-                    var index = try private_recovery.CommittedInputs.init(owner.store, init.io, owner.stream);
+                    var index = try private_recovery.CommittedInputs.init(owner);
                     // The current IPC handshake transfers only a core snapshot.
                     // A private seed must reach the execution decoder before
                     // admitting a suffix or an empty tail (platform integration).
                     if (index.boundary != null) return error.PrivateRecoveryBoundaryUnavailable;
-                    const snapshot = try owner.committedSnapshot(snapshot_storage);
+                    const snapshot = try owner.committedSnapshotEvidence(snapshot_storage);
                     try writeStatus(client, .snapshot_ready);
-                    try writeSnapshotFrame(client, generation, .{ .bytes = snapshot, .barrier = owner.shard.authoritativeBarrier(), .digest = owner.shard.canonicalStateDigest() });
+                    try writeSnapshotFrame(client, generation, snapshot);
                     try expectStatus(client, .private_ready);
                     const raw_state = try raw_store.interface().recover(init.io, raw_stream);
                     var replay: RemotePrivateSweep = .{ .owner = owner, .index = &index, .pipe = client, .generation = generation, .last_sequence = raw_state.committed_barrier };
@@ -335,13 +329,9 @@ pub fn runRole(
             .export_snapshot => {
                 if (role != .engine or !risk_gate_open or draining) return error.InvalidRoleTransition;
                 const owner = engine_state orelse return error.EngineOwnersMissing;
-                const snapshot = try owner.shard_run.committedSnapshot(snapshot_storage);
+                const snapshot = try owner.shard_run.committedSnapshotEvidence(snapshot_storage);
                 try writeStatus(client, .snapshot_ready);
-                try writeSnapshotFrame(client, generation, .{
-                    .bytes = snapshot,
-                    .barrier = owner.shard_run.shard.authoritativeBarrier(),
-                    .digest = owner.shard_run.shard.canonicalStateDigest(),
-                });
+                try writeSnapshotFrame(client, generation, snapshot);
             },
             .load_snapshot => {
                 if (role != .execution_gateway or !risk_gate_open or draining) return error.InvalidRoleTransition;
@@ -538,7 +528,7 @@ pub fn runRole(
             .prepare_okx => {
                 if (role != .engine or draining or okx_fence == null) return error.InvalidRoleTransition;
                 const owner = okx_owner orelse return error.EngineOwnersMissing;
-                if (owner.ready) return error.RecoveredDemoRequiresActivation;
+                if (!owner.isBootstrapping()) return error.RecoveredDemoRequiresActivation;
                 if (!owner.shard.canonical_account.valid) return error.PrivateAccountNotReady;
                 var policy = try readWindowsDemoPolicy(init, demo_transport);
                 defer policy.deinit();
@@ -627,7 +617,7 @@ pub fn runRole(
                 const input = try strategy_gateway.encodeBatch(&input_storage, 1, cursor, cursor, published_ns, &events);
                 try host.sendInput(init.io, input, published_ns);
                 try strategy_gateway.recordPublished(1, cursor, published_ns);
-                try strategy_gateway.activate(&owner.shard, &owner.decision_journal);
+                try owner.activateHostGateway(&strategy_gateway);
                 var output_storage: [512]u8 = undefined;
                 const host_output = try host.receiveOutput(init.io, @intCast(std.Io.Clock.awake.now(init.io).nanoseconds), &output_storage);
                 const decision = strategy_gateway.ingest(host_output, @intCast(std.Io.Clock.awake.now(init.io).nanoseconds));
@@ -655,27 +645,28 @@ pub fn runRole(
                 if (role != .engine or !demo_transport or !risk_gate_open or draining or okx_host == null or okx_cleanup_command_id != 0)
                     return error.InvalidRoleTransition;
                 const owner = okx_owner orelse return error.EngineOwnersMissing;
-                const position = owner.shard.currentNetExchangePosition(okx_venue.btc_usdt_spot) orelse return error.MissingDemoPosition;
+                const shard = try owner.source();
+                const position = shard.currentNetExchangePosition(okx_venue.btc_usdt_spot) orelse return error.MissingDemoPosition;
                 const quantity = std.math.cast(i64, position.lots) orelse return error.InvalidDemoPosition;
-                if (quantity < 1_000 or quantity > 20_000 or !owner.shard.oms.openOrdersClosed()) return error.CleanupNotReady;
+                if (quantity < 1_000 or quantity > 20_000 or !shard.oms.openOrdersClosed()) return error.CleanupNotReady;
                 var price_bytes: [8]u8 = undefined;
                 try readExact(client, &price_bytes);
                 const price = std.mem.readInt(i64, &price_bytes, .little);
                 if (price <= 0) return error.InvalidDemoPrice;
                 const host = okx_host.?;
-                const cursor = owner.shard.authoritativeBarrier();
+                const cursor = shard.authoritativeBarrier();
                 const now = try awakeNs(init.io);
                 const config: host_gateway.Config = .{
                     .schema_registry = host.supervisor.plan.compatibility.schema_registry,
                     .decision_domain = host.supervisor.plan.decision_domain,
                     .session = host.supervisor.plan.session,
-                    .authorization = .{ .strategy_identity = 40, .config_version = 1, .activation_identity = 50, .activation_barrier = owner.shard.host_activation_barrier },
+                    .authorization = .{ .strategy_identity = 40, .config_version = 1, .activation_identity = 50, .activation_barrier = shard.host_activation_barrier },
                 };
                 const subscriptions = [_]host_gateway.Subscription{host_gateway.Subscription.of(40, &.{.mark_price})};
                 var gateway = try host_gateway.Gateway.init(config, &subscriptions);
                 const now_i64 = std.math.cast(i64, now) orelse return error.InvalidMonotonicClock;
                 try gateway.recordPublished(1, cursor, now_i64);
-                try gateway.activate(&owner.shard, &owner.decision_journal);
+                try owner.activateHostGateway(&gateway);
                 var output: [256]u8 = undefined;
                 const frame = try host_gateway.encodeOutputOrderFrame(&output, config, 1, cursor, try std.math.add(u64, cursor, 1), .{
                     .instrument_identity = okx_venue.btc_usdt_spot,
@@ -706,10 +697,10 @@ pub fn runRole(
             .export_okx_snapshot => {
                 if (role != .engine or draining) return error.InvalidRoleTransition;
                 const owner = okx_owner orelse return error.EngineOwnersMissing;
-                if (!owner.ready) return error.InvalidRoleTransition;
-                const bytes = try owner.committedSnapshot(snapshot_storage);
+                if (owner.isBootstrapping()) return error.InvalidRoleTransition;
+                const snapshot = try owner.committedSnapshotEvidence(snapshot_storage);
                 try writeStatus(client, .snapshot_ready);
-                try writeSnapshotFrame(client, generation, .{ .bytes = bytes, .barrier = owner.shard.authoritativeBarrier(), .digest = owner.shard.canonicalStateDigest() });
+                try writeSnapshotFrame(client, generation, snapshot);
             },
             .send_okx => {
                 if (role != .execution_gateway or !risk_gate_open or draining) return error.InvalidRoleTransition;
@@ -779,16 +770,17 @@ pub fn runRole(
             .inspect_okx => {
                 if (role != .engine or !demo_transport or draining or okx_command_id == 0) return error.InvalidRoleTransition;
                 const owner = okx_owner orelse return error.EngineOwnersMissing;
+                const shard = try owner.source();
                 var order_id: u64 = 0;
-                for (owner.shard.oms.command_history[0..owner.shard.oms.command_history_count]) |known|
+                for (shard.oms.command_history[0..shard.oms.command_history_count]) |known|
                     if (known.command_id == okx_command_id) {
                         order_id = known.order_id;
                         break;
                     };
-                const order = owner.shard.oms.orderById(order_id) orelse return error.MissingDemoOrder;
+                const order = shard.oms.orderById(order_id) orelse return error.MissingDemoOrder;
                 if (order.state == .unknown) return error.UnknownDemoOrder;
                 const terminal = order.state == .filled or order.state == .canceled or order.state == .rejected;
-                const quantity = (owner.shard.currentNetExchangePosition(okx_venue.btc_usdt_spot) orelse return error.MissingDemoPosition).lots;
+                const quantity = (shard.currentNetExchangePosition(okx_venue.btc_usdt_spot) orelse return error.MissingDemoPosition).lots;
                 var encoded: [9]u8 = undefined;
                 encoded[0] = @intFromBool(terminal);
                 std.mem.writeInt(i64, encoded[1..9], @intCast(quantity), .little);
@@ -798,18 +790,19 @@ pub fn runRole(
             .verify_okx => {
                 if (role != .engine or okx_command_id == 0 or draining) return error.InvalidRoleTransition;
                 const owner = okx_owner orelse return error.EngineOwnersMissing;
+                const shard = try owner.source();
                 if (live_write) {
-                    if (!owner.shard.oms.openOrdersClosed() or owner.shard.canonical_account.failure != null or
-                        !owner.shard.canonical_account.valid or
-                        (owner.shard.currentNetExchangePosition(okx_venue.btc_usdt_spot) orelse return error.MissingDemoPosition).lots != 0 or
-                        okx_cleanup_command_id == 0 or owner.shard.economicSummary().portfolio.spot.quantity != 0)
+                    if (!shard.oms.openOrdersClosed() or shard.canonical_account.failure != null or
+                        !shard.canonical_account.valid or
+                        (shard.currentNetExchangePosition(okx_venue.btc_usdt_spot) orelse return error.MissingDemoPosition).lots != 0 or
+                        okx_cleanup_command_id == 0 or shard.economicSummary().portfolio.spot.quantity != 0)
                         return error.OkxLedgerNotClosed;
-                    try demo_authority.requireZeroDemoExposure(&owner.shard.canonical_account);
-                } else if (owner.shard.oms.orders[0].state != .filled or
-                    owner.shard.economicSummary().portfolio.spot.quantity != 20_000 or
-                    owner.shard.economicSummary().portfolio.fee_atoms != 1) return error.OkxLedgerNotClosed;
+                    try demo_authority.requireZeroDemoExposure(&shard.canonical_account);
+                } else if (shard.oms.orders[0].state != .filled or
+                    shard.economicSummary().portfolio.spot.quantity != 20_000 or
+                    shard.economicSummary().portfolio.fee_atoms != 1) return error.OkxLedgerNotClosed;
                 try writeStatus(client, .okx_verified);
-                try writeAll(client, &owner.shard.canonicalStateDigest());
+                try writeAll(client, &shard.canonicalStateDigest());
             },
             .drain => {
                 risk_gate_open = false;
@@ -832,7 +825,7 @@ const EngineOwners = struct {
     host: strategy_host_lifecycle.ManagedHost,
     store: durable_store.WindowsFileAdapter,
     credentials: credential_store.CredentialStore,
-    shard_run: demo_authority.Owner,
+    shard_run: decision_writer.Owner,
     venue: simulated_venue.SimulatedVenue,
     gateway: execution_gateway.Gateway,
     dispatch_snapshot_storage: []u8,
@@ -878,7 +871,7 @@ const EngineOwners = struct {
             break :blk true;
         };
         if (self.recovered_history) {
-            try demo_authority.Owner.recoverInto(&self.shard_run, self.store.interface(), init.io, .{ .domain = .decision_log, .id = 78 });
+            try decision_writer.Owner.recoverInto(&self.shard_run, self.store.interface(), init.io, .{ .domain = .decision_log, .id = 78 });
             self.venue = .{};
             self.gateway.initWithDispatchSnapshotBuffer(self.dispatch_snapshot_storage);
             self.fill_count = 0;
@@ -886,7 +879,7 @@ const EngineOwners = struct {
             return self;
         }
 
-        try demo_authority.Owner.bootstrapInto(&self.shard_run, self.store.interface(), init.io, .{ .domain = .decision_log, .id = 78 });
+        try decision_writer.Owner.bootstrapInto(&self.shard_run, self.store.interface(), init.io, .{ .domain = .decision_log, .id = 78 });
         const genesis = fixture.genesisEvents(.{
             .strategy_identity = 1,
             .config_version = 1,
@@ -1043,7 +1036,7 @@ const EngineOwners = struct {
         const input = try strategy_gateway.encodeBatch(&input_storage, 1, cursor, cursor, published_ns, &events);
         try self.host.sendInput(init.io, input, published_ns);
         try strategy_gateway.recordPublished(1, cursor, published_ns);
-        try strategy_gateway.activate(&self.shard_run.shard, &self.shard_run.decision_journal);
+        try self.shard_run.activateHostGateway(&strategy_gateway);
         var output_storage: [512]u8 = undefined;
         const host_output = try self.host.receiveOutput(init.io, @intCast(std.Io.Clock.awake.now(init.io).nanoseconds), &output_storage);
         const host_decision = strategy_gateway.ingest(host_output, @intCast(std.Io.Clock.awake.now(init.io).nanoseconds));
@@ -1061,17 +1054,18 @@ const EngineOwners = struct {
         };
 
         const adapter = self.venue.adapter();
-        try adapter.start(.{ .venue = 1, .environment = .simulation, .exchange_account = 2, .adapter_session = 1, .request_capacity = 1, .output_capacity = 1, .asset_definitions = self.shard_run.shard.activatedAssets(), .instrument_definitions = self.shard_run.shard.instrument_registry, .native_settlement_atoms = self.shard_run.shard.instrument_registry.get(proved.instrument).?.margin.native_settlement_atoms });
+        const shard = try self.shard_run.source();
+        try adapter.start(.{ .venue = 1, .environment = .simulation, .exchange_account = 2, .adapter_session = 1, .request_capacity = 1, .output_capacity = 1, .asset_definitions = shard.activatedAssets(), .instrument_definitions = shard.instrument_registry, .native_settlement_atoms = shard.instrument_registry.get(proved.instrument).?.margin.native_settlement_atoms });
         try self.gateway.add(.{ .account = 2, .adapter = adapter, .venue_identity = 1, .capability = .{ .version = 1, .rules_version = 1, .config_version = 1, .session = 1 } });
-        try self.gateway.observeAuthorityFromShard(&self.shard_run.shard, .{
-            .account = self.shard_run.shard.exchange_account_identity,
-            .effective_trading_authority = self.shard_run.shard.operational_state.effectiveTradingAuthority(),
+        try self.gateway.observeAuthorityFromShard(shard, .{
+            .account = shard.exchange_account_identity,
+            .effective_trading_authority = shard.operational_state.effectiveTradingAuthority(),
             .reservation_identity = proved.reservation_identity,
             .reservation = proved.reservation,
             .primary_lease_expires_at_monotonic_ns = 3 * std.time.ns_per_s,
-            .fencing_token = self.shard_run.shard.fencing_token,
-            .exchange_position = self.shard_run.shard.currentNetExchangePosition(proved.instrument) orelse return error.MissingExchangePosition,
-            .authority_barrier = self.shard_run.shard.authoritativeBarrier(),
+            .fencing_token = shard.fencing_token,
+            .exchange_position = shard.currentNetExchangePosition(proved.instrument) orelse return error.MissingExchangePosition,
+            .authority_barrier = shard.authoritativeBarrier(),
         });
         const store = self.store.interface();
         const stream: durable_store.StreamIdentity = .{ .domain = .control, .id = 77 };
@@ -1079,33 +1073,33 @@ const EngineOwners = struct {
         if (store.safetyGate() != .open) return error.DurableSafetyGateClosed;
         const dispatch_bootstrap = try store.recover(init.io, stream);
         if (dispatch_bootstrap.status != .ready or dispatch_bootstrap.committed_barrier == 0) return error.DurableBootstrapIncomplete;
-        if (self.shard_run.shard.risk_lease_atoms <= 0) return error.RiskLeaseClosed;
-        if (self.shard_run.shard.fencing_token == 0) return error.MissingFencingToken;
+        if (shard.risk_lease_atoms <= 0) return error.RiskLeaseClosed;
+        if (shard.fencing_token == 0) return error.MissingFencingToken;
         if (!proved.authority.complete()) return error.IncompleteDispatchAuthority;
         const send_now = proved.authority.dispatch_deadline_monotonic_ns -| 1;
-        const order = self.shard_run.shard.oms.orderById(proved.order_id) orelse return error.MissingOmsOrder;
+        const order = shard.oms.orderById(proved.order_id) orelse return error.MissingOmsOrder;
         const received_at = try std.math.add(u64, order.created_at_utc_ns, std.time.ns_per_ms);
         self.venue.receipt_times = .{ .receive_utc_ns = received_at, .monotonic_ns = send_now, .audit_utc_ns = received_at };
-        const send_result = try self.gateway.sendFromShard(&self.shard_run.shard, proved.command_id, send_now);
+        const send_result = try self.gateway.sendFromShard(shard, proved.command_id, send_now);
         if (send_result != .accepted) return error.GatewaySendFailed;
         if ((try store.recover(init.io, stream)).committed_barrier < 2) return error.DurableCommitMissing;
         var output: [execution_gateway.max_routes]canonical.AdapterOutputBatch = undefined;
         if (try self.gateway.drainFair(&output) != 1) return error.MissingSimulatedFill;
         try self.shard_run.applyAdapterBatch(output[0]);
-        if (self.shard_run.shard.oms.orders[0].state != .filled) return error.LedgerNotClosed;
-        if (self.shard_run.shard.economicSummary().portfolio.swap.quantity != 10) return error.LedgerNotClosed;
+        if (shard.oms.orders[0].state != .filled) return error.LedgerNotClosed;
+        if (shard.economicSummary().portfolio.swap.quantity != 10) return error.LedgerNotClosed;
         self.fill_count = 1;
 
-        const recovered = try init.gpa.create(demo_authority.Owner);
+        const recovered = try init.gpa.create(decision_writer.Owner);
         defer init.gpa.destroy(recovered);
-        try demo_authority.Owner.recoverInto(recovered, self.shard_run.store, init.io, self.shard_run.stream);
-        if (!recovered.ready or recovered.closed or recovered.checkpoint_pending)
+        try decision_writer.Owner.recoverInto(recovered, self.shard_run.store, init.io, self.shard_run.stream);
+        if (recovered.hasPendingCheckpoint())
             return error.DecisionLogUnavailable;
         // Recovery verifies the physical committed prefix, including an unsealed active tail.
         const replayed = try init.gpa.create(trading_shard.ReplayTradingShard);
         defer init.gpa.destroy(replayed);
-        @memcpy(std.mem.asBytes(&replayed.shard), std.mem.asBytes(&recovered.shard));
-        if (!std.mem.eql(u8, &self.shard_run.shard.canonicalStateDigest(), &replayed.canonicalStateDigest()))
+        @memcpy(std.mem.asBytes(&replayed.shard), std.mem.asBytes(try recovered.source()));
+        if (!std.mem.eql(u8, &shard.canonicalStateDigest(), &replayed.canonicalStateDigest()))
             return error.ReplayDigestMismatch;
         comptime std.debug.assert(!@hasField(trading_shard.ReplayTradingShard, "gateway"));
         self.replay_send_capability = false;
@@ -2082,11 +2076,7 @@ fn readPayloadFrame(pipe: Pipe, generation: u64, storage: []u8) ![]const u8 {
     return storage[0..length];
 }
 
-const SnapshotFrame = struct {
-    bytes: []const u8,
-    barrier: u64,
-    digest: [32]u8,
-};
+const SnapshotFrame = decision_writer.CommittedSnapshot;
 
 fn writeSnapshotFrame(pipe: Pipe, generation: u64, snapshot: SnapshotFrame) !void {
     if (generation == 0 or snapshot.barrier == 0 or snapshot.bytes.len == 0 or snapshot.bytes.len > durable_store.max_snapshot_bytes)
@@ -2673,9 +2663,9 @@ fn runDemoChain(init: std.process.Init, executable: []const u8, live: bool) !voi
     defer init.gpa.destroy(recovered);
     recovered.* = try durable_store.WindowsFileAdapter.openWindowsVerification(init.io, engine_dir);
     defer recovered.close(init.io);
-    const decision = try init.gpa.create(demo_authority.Owner);
+    const decision = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(decision);
-    try demo_authority.Owner.recoverInto(decision, recovered.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.recoverInto(decision, recovered.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
     if (!decision.shard.canonical_account.valid) return error.PrivateAccountNotReady;
     var stdout_buf: [160]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(init.io, &stdout_buf);
@@ -2686,7 +2676,7 @@ fn runDemoChain(init: std.process.Init, executable: []const u8, live: bool) !voi
     try stdout.interface.flush();
 }
 
-fn writeDemoEconomics(init: std.process.Init, decision: *const demo_authority.Owner, execution_dir: []const u8, output: *std.Io.Writer) !void {
+fn writeDemoEconomics(init: std.process.Init, decision: *const decision_writer.Owner, execution_dir: []const u8, output: *std.Io.Writer) !void {
     if (decision.shard.economicSummary().portfolio.spot.quantity != 0 or !decision.shard.oms.openOrdersClosed())
         return error.DemoDiskRecoveryMismatch;
     try demo_authority.requireZeroDemoExposure(&decision.shard.canonical_account);
@@ -2775,9 +2765,9 @@ pub fn exportDemoEvidence(init: std.process.Init, engine_dir: []const u8, execut
     defer init.gpa.destroy(store);
     store.* = .{ .dir = try std.Io.Dir.openDirAbsolute(init.io, engine_dir, .{}) };
     defer store.close(init.io);
-    const decision = try init.gpa.create(demo_authority.Owner);
+    const decision = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(decision);
-    try demo_authority.Owner.recoverInto(decision, store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.recoverInto(decision, store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
     var buffer: [512]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &buffer);
     try writeDemoEconomics(init, decision, execution_dir, &output.interface);
@@ -3110,15 +3100,15 @@ pub fn runIntegration(init: std.process.Init, executable: []const u8) !void {
     recovered_store.* = .{ .dir = undefined };
     try recovered_store.initWindowsVerification(init.io, store_dir);
     defer recovered_store.close(init.io);
-    const recovered_owner = try init.gpa.create(demo_authority.Owner);
+    const recovered_owner = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(recovered_owner);
-    try demo_authority.Owner.recoverInto(recovered_owner, recovered_store.interface(), init.io, .{ .domain = .decision_log, .id = 78 });
+    try decision_writer.Owner.recoverInto(recovered_owner, recovered_store.interface(), init.io, .{ .domain = .decision_log, .id = 78 });
     if (recovered_owner.shard.oms.orders[0].state != .filled or
         recovered_owner.shard.economicSummary().portfolio.swap.quantity != 10)
         return error.DecisionDiskRecoveryMismatch;
-    const recovered_okx = try init.gpa.create(demo_authority.Owner);
+    const recovered_okx = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(recovered_okx);
-    try demo_authority.Owner.recoverInto(recovered_okx, recovered_store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.recoverInto(recovered_okx, recovered_store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
     if (recovered_okx.shard.oms.orders[0].state != .filled or
         recovered_okx.shard.oms.orders[0].instrument != okx_venue.btc_usdt_spot or
         recovered_okx.shard.economicSummary().portfolio.spot.quantity != 20_000 or

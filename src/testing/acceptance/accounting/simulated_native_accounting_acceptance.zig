@@ -3,7 +3,7 @@
 const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const durable = @import("../../../persistence/durable_store.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const simulated = @import("../../../adapters/simulated/simulated_venue.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
@@ -18,9 +18,9 @@ fn exercise(case: Case) !void {
     memory.* = .init();
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     const assets = @import("../../../trading/asset_registry.zig").testDefinitions(12, 9);
     for (assets) |definition| _ = try owner.apply(.{ .core = .{ .identity = definition.asset, .payload = .{ .asset_definition_activated = definition } } });
     var third = assets[0];
@@ -138,9 +138,9 @@ fn exercise(case: Case) !void {
         }
     }
     try owner.shard.assertClosures();
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const storage = try allocator.alloc(u8, durable.max_snapshot_bytes);
     defer allocator.free(storage);

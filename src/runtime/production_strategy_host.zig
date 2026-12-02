@@ -431,7 +431,7 @@ pub const Host = struct {
             .suppress = suppress,
             .activation = activation,
         };
-        owner.replayCommittedSegmentsAfter(delivery.seen, .{
+        owner.replayCommittedSegmentsAfter(delivery.seen, std.math.maxInt(usize), .{
             .ptr = &delivery,
             .consume_fn = Delivery.segment,
         }) catch |err| switch (err) {

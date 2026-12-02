@@ -2,7 +2,7 @@
 const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const acceptance = @import("order_gateway_archive_acceptance.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const trading = @import("../../../trading/trading_shard.zig");
@@ -29,7 +29,7 @@ fn createFundingHarnessOptions(id: u64, simulator: ?*acceptance.RestingSimulator
     errdefer harness.destroy();
     // A distinct virgin decision identity keeps the reusable harness ownership.
     harness.stream.id += 10000;
-    try demo.Owner.bootstrapInto(harness.owner, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.bootstrapInto(harness.owner, harness.backend.interface(), undefined, harness.stream);
     const opening = [_]canonical.AssetAmount{.{ .asset = third_asset, .atoms = 10 }};
     for (fixture.genesisEvents(.{ .strategy_identity = 1, .config_version = 1, .activation_identity = 1, .activation_barrier = 0 }, .leveraged)) |original| {
         var input = original;
@@ -137,9 +137,9 @@ test "07 Owner funding archive authenticates complete ledger and zero amount ide
         _ = try harness.owner.apply(funding(9001, amount));
         try expectEconomics(before, harness.owner.shard.economicSummary());
         try harness.owner.checkpoint();
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
         try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         try std.testing.expectEqual(@as(u64, 0), harness.gateway.send_attempt_count);
     }
@@ -156,10 +156,10 @@ test "07 Owner funding archive faults preserve old or committed economic state a
         harness.backend.stage = stage;
         try std.testing.expectError(if (stage == .decision_commit) error.DecisionLogUnavailable else error.InjectedEio, harness.owner.archiveFundingHistory(9001, harness.gateway));
         try std.testing.expect(harness.owner.closed);
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
         const store = harness.backend.memory.interface();
-        try demo.Owner.recoverInto(recovered, store, undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, store, undefined, harness.stream);
         try expectEconomics(before, recovered.shard.economicSummary());
         try std.testing.expectEqual(@as(u8, if (committed) 0 else 1), recovered.shard.economic_projection.applied_funding_count);
         const gateway = try std.testing.allocator.create(execution.Gateway);
@@ -234,9 +234,9 @@ test "07 Owner pins missing funding source time and unknown canonical settlement
         }
         try std.testing.expectError(error.FundingArchivePinned, harness.owner.archiveFundingHistory(9001, harness.gateway));
         try harness.owner.checkpoint();
-        const recovered = try allocator.create(demo.Owner);
+        const recovered = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
         try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         try std.testing.expectEqual(@as(u8, 1), recovered.shard.economic_projection.applied_funding_count);
         try std.testing.expect(recovered.shard.reconciliation_cursor == null);

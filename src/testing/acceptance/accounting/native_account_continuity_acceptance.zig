@@ -2,7 +2,7 @@
 const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const durable = @import("../../../persistence/durable_store.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const trading = @import("../../../trading/trading_shard.zig");
 const binance = @import("../../../adapters/binance/binance_venue_adapter.zig");
 const bybit = @import("../../../adapters/bybit/bybit_venue_adapter.zig");
@@ -47,9 +47,9 @@ fn exercise(comptime kind: Kind) !void {
     defer memory.deinit();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = venue_id };
     var raw = try raw_ingress.DurableSink.init(memory.interface(), undefined, .{ .domain = .raw_ingress, .id = venue_id });
-    const owner = try gpa.create(demo.Owner);
+    const owner = try gpa.create(decision_writer.Owner);
     defer gpa.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, stream);
     try @import("../../contracts/venue_adapter_contract.zig").activateTestAssets(owner);
     const profile: AdapterModule.CapabilityProfile = .{
         .version = 1,
@@ -105,9 +105,9 @@ fn exercise(comptime kind: Kind) !void {
         try std.testing.expectEqual(@as(u64, 1), owner.shard.economic_fault_count);
         try std.testing.expect(owner.shard.oms.recovery_only);
         const digest = owner.shard.canonicalStateDigest();
-        const recovered = try gpa.create(demo.Owner);
+        const recovered = try gpa.create(decision_writer.Owner);
         defer gpa.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+        try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
         try std.testing.expectEqualSlices(u8, &digest, &recovered.shard.canonicalStateDigest());
         const bytes = try gpa.alloc(u8, durable.max_snapshot_bytes);
         defer gpa.free(bytes);
@@ -146,9 +146,9 @@ fn exercise(comptime kind: Kind) !void {
         defer gpa.destroy(conflict_memory);
         // ponytail: branch borrows immutable archive; clone payloads if this branch rotates.
         @memcpy(std.mem.asBytes(conflict_memory), std.mem.asBytes(memory));
-        const conflicting_owner = try gpa.create(demo.Owner);
+        const conflicting_owner = try gpa.create(decision_writer.Owner);
         defer gpa.destroy(conflicting_owner);
-        try demo.Owner.recoverInto(conflicting_owner, conflict_memory.interface(), undefined, stream);
+        try decision_writer.Owner.recoverInto(conflicting_owner, conflict_memory.interface(), undefined, stream);
         var conflicting = canonical.AdapterOutputBatch{};
         var changed = continuous.slice()[conflict_index];
         if (conflict_index == 0) changed.event.account_observed.value.balance.value.total.atoms += 1 else changed.event.account_observed.value.position.value.margin.?.atoms += 1;
@@ -161,14 +161,14 @@ fn exercise(comptime kind: Kind) !void {
         try std.testing.expect(!conflicting_owner.shard.canonical_account.valid);
         try std.testing.expect(conflicting_owner.shard.oms.recovery_only);
         const conflict_digest = conflicting_owner.shard.canonicalStateDigest();
-        const recovered_conflict = try gpa.create(demo.Owner);
+        const recovered_conflict = try gpa.create(decision_writer.Owner);
         defer gpa.destroy(recovered_conflict);
-        try demo.Owner.recoverInto(recovered_conflict, conflict_memory.interface(), undefined, stream);
+        try decision_writer.Owner.recoverInto(recovered_conflict, conflict_memory.interface(), undefined, stream);
         try std.testing.expectEqualSlices(u8, &conflict_digest, &recovered_conflict.shard.canonicalStateDigest());
     }
-    const recovered = try gpa.create(demo.Owner);
+    const recovered = try gpa.create(decision_writer.Owner);
     defer gpa.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &once, &recovered.shard.canonicalStateDigest());
     const bytes = try gpa.alloc(u8, durable.max_snapshot_bytes);
     defer gpa.free(bytes);
@@ -189,7 +189,7 @@ fn exercise(comptime kind: Kind) !void {
     try std.testing.expect(!owner.shard.canonical_account.valid);
     try std.testing.expect(owner.shard.oms.recovery_only);
     const failed = owner.shard.canonicalStateDigest();
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, stream);
     try std.testing.expectEqualSlices(u8, &failed, &recovered.shard.canonicalStateDigest());
     _ = try trading.TradingShard.restoreSnapshotInto(restored, try owner.committedSnapshot(bytes));
     try std.testing.expectEqualSlices(u8, &failed, &restored.canonicalStateDigest());

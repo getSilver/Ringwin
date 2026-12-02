@@ -6,7 +6,8 @@ const venue = @import("../execution/venue_adapter.zig");
 const hl = @import("../adapters/hyperliquid/hyperliquid_venue_adapter.zig");
 const feed = @import("../adapters/hyperliquid/hyperliquid_market_feed.zig");
 const demo = @import("demo/demo_authority.zig");
-const Owner = demo.Owner;
+const decision_writer = @import("decision_writer.zig");
+const Owner = decision_writer.Owner;
 const durable = @import("../persistence/durable_store.zig");
 const raw = @import("../persistence/raw_ingress.zig");
 const codec = @import("../persistence/snapshot_codec.zig");
@@ -100,14 +101,18 @@ pub const Runtime = struct {
         const mode = std.meta.activeTag(resources);
         if ((mode == .offline) != (p.environment == .simulation) or epoch_stream.domain != .control or epoch_stream.id == 0 or
             private_raw.stream.domain != .raw_ingress or market_raw.stream.domain != .raw_ingress or private_raw.stream.id == market_raw.stream.id or
-            owner.closed or budget.limit < 2 or budget.limit > 1200) return error.InvalidRuntimeBinding;
+            budget.limit < 2 or budget.limit > 1200) return error.InvalidRuntimeBinding;
+        const shard = if (owner.isBootstrapping())
+            owner.bootstrapSource() catch return error.InvalidRuntimeBinding
+        else
+            owner.source() catch return error.InvalidRuntimeBinding;
         if (gateway.durable_dispatch) |dispatch| if (epoch_stream.id == dispatch.stream.id) return error.InvalidRuntimeBinding;
         const now = clock.now_fn(clock.ptr).monotonic_time_ns;
         var view: @import("../trading/trading_shard.zig").TradingShard = undefined;
-        if (owner.shard.decision_domain_identity == 0) {
-            if (owner.shard.exchange_account_identity != p.account) return error.InvalidRuntimeBinding;
-            @memcpy(std.mem.asBytes(&view), std.mem.asBytes(&owner.shard));
-        } else try owner.shard.copyAccountViewInto(&view, p.account);
+        if (shard.decision_domain_identity == 0) {
+            if (shard.exchange_account_identity != p.account) return error.InvalidRuntimeBinding;
+            @memcpy(std.mem.asBytes(&view), std.mem.asBytes(shard));
+        } else try shard.copyAccountViewInto(&view, p.account);
         var profile = p;
         var auth = hl.Authorizer{ .ptr = self, .sign_fn = denySign, .check_fn = denyCheck };
         const transport = switch (resources) {
@@ -153,13 +158,13 @@ pub const Runtime = struct {
             try replay.finish();
         }
         const epochs: EpochState = if (configuration.epoch_startup == .virgin) .{ .venue = p.venue, .account = p.account } else try restoreEpochs(private_raw.store, private_raw.io, epoch_stream, p.venue, p.account);
-        self.* = .{ .configuration = configuration, .resources = resources, .owner = owner, .gateway = gateway, .private_raw = restored_private, .market_raw = restored_market, .epoch_stream = epoch_stream, .epochs = epochs, .configuration_identity = try configuration.identity(), .private = .{ .profile = profile, .clock = clock, .auth = auth, .raw_sink = .{ .ptr = self, .append_fn = privateAppend }, .transport = transport, .budget = budget, .fencing_token = owner.shard.fencing_token } };
+        self.* = .{ .configuration = configuration, .resources = resources, .owner = owner, .gateway = gateway, .private_raw = restored_private, .market_raw = restored_market, .epoch_stream = epoch_stream, .epochs = epochs, .configuration_identity = try configuration.identity(), .private = .{ .profile = profile, .clock = clock, .auth = auth, .raw_sink = .{ .ptr = self, .append_fn = privateAppend }, .transport = transport, .budget = budget, .fencing_token = shard.fencing_token } };
         errdefer self.closed = true;
         try self.private.adapter().start(.{ .venue = p.venue, .environment = p.environment, .exchange_account = p.account, .adapter_session = p.session, .request_capacity = 1, .output_capacity = 32, .asset_definitions = view.activatedAssets(), .instrument_definitions = view.instrument_registry, .native_settlement_atoms = mode != .offline });
         for (configuration.feeds, 0..) |f, index| {
             self.feeds[index] = feed.HyperliquidMarketFeed.init(f.binding, .{ .ptr = self, .append_fn = marketAppend }, self.epochFor(f.binding.instrument));
             try self.feeds[index].adapter().start(.{ .venue = p.venue, .environment = if (mode == .offline) .simulation else .testnet, .subscription_set = f.subscription_set, .session = f.session, .config_version = p.config_version, .output_capacity = 32 });
-            for (owner.shard.canonical_ingress_cursors[0..owner.shard.canonical_ingress_cursor_count]) |cursor| if (cursor.scope.venue == p.venue and cursor.scope.account == null and cursor.identity.stream == f.session) {
+            for (shard.canonical_ingress_cursors[0..shard.canonical_ingress_cursor_count]) |cursor| if (cursor.scope.venue == p.venue and cursor.scope.account == null and cursor.identity.stream == f.session) {
                 self.feeds[index].event_sequence = cursor.identity.sequence;
             };
         }
@@ -233,7 +238,10 @@ pub const Runtime = struct {
                 if (now >= write.expires_monotonic_ns) return error.TestnetWriteNotAuthorized;
                 return demo.sendCommitted(self.owner, self.gateway, write.wallet.guard, command, now);
             },
-            .offline => return self.gateway.sendFromShard(&self.owner.shard, command, now),
+            .offline => {
+                const shard = if (self.owner.isBootstrapping()) try self.owner.bootstrapSource() else try self.owner.source();
+                return self.gateway.sendFromShard(shard, command, now);
+            },
         }
     }
 

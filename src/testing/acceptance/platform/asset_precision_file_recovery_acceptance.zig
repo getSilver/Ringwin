@@ -6,6 +6,7 @@ const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const failover = @import("../../../runtime/failover.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
@@ -86,7 +87,7 @@ fn ingestBootstrapRound(implementation: *okx.OkxVenueAdapter, native: bool) !voi
     }
 }
 
-fn applyDrain(owner: *demo.Owner, adapter: venue.VenueAdapter) !bool {
+fn applyDrain(owner: *decision_writer.Owner, adapter: venue.VenueAdapter) !bool {
     const batch = (try adapter.tryDrain()) orelse return false;
     try owner.applyAdapterBatch(batch);
     return true;
@@ -117,7 +118,7 @@ fn failCommit(context: *anyopaque, io: std.Io, stream: durable.StreamIdentity, b
     try adapter.interface().commit(io, stream, barrier);
 }
 
-fn checkRawFailure(io: std.Io, path: []const u8, file_store: *durable.WindowsFileAdapter, raw: *raw_ingress.DurableSink, implementation: *okx.OkxVenueAdapter, owner: *demo.Owner, input: []const u8, point: durable.FaultPoint, transport: *Transport) !void {
+fn checkRawFailure(io: std.Io, path: []const u8, file_store: *durable.WindowsFileAdapter, raw: *raw_ingress.DurableSink, implementation: *okx.OkxVenueAdapter, owner: *decision_writer.Owner, input: []const u8, point: durable.FaultPoint, transport: *Transport) !void {
     const stream = owner.stream;
     const raw_stream = raw.stream;
     const before = try file_store.interface().recover(io, raw_stream);
@@ -143,13 +144,13 @@ fn checkRawFailure(io: std.Io, path: []const u8, file_store: *durable.WindowsFil
         try std.testing.expectEqual(before.last_sequence + @as(u64, if (point == .commit) 1 else 0), source.last_sequence);
         if (point == .commit) {
             try std.testing.expectError(error.RawIngressUnavailable, raw_ingress.DurableSink.recover(reopened.interface(), io, raw_stream));
-            const rejected_owner = try std.heap.page_allocator.create(demo.Owner);
+            const rejected_owner = try std.heap.page_allocator.create(decision_writer.Owner);
             defer std.heap.page_allocator.destroy(rejected_owner);
-            try std.testing.expectError(error.DecisionLogUnavailable, demo.Owner.recoverWithIngressInto(rejected_owner, reopened.interface(), io, stream, raw_stream));
+            try std.testing.expectError(error.DecisionLogUnavailable, decision_writer.Owner.recoverWithIngressInto(rejected_owner, reopened.interface(), io, stream, raw_stream));
         } else {
-            const restored = try std.heap.page_allocator.create(demo.Owner);
+            const restored = try std.heap.page_allocator.create(decision_writer.Owner);
             defer std.heap.page_allocator.destroy(restored);
-            try demo.Owner.recoverWithIngressInto(restored, reopened.interface(), io, stream, raw_stream);
+            try decision_writer.Owner.recoverWithIngressInto(restored, reopened.interface(), io, stream, raw_stream);
             try std.testing.expectEqualSlices(u8, &expected, &restored.shard.canonicalStateDigest());
             try std.testing.expect(restored.shard.recovery_admission_pending);
         }
@@ -157,7 +158,7 @@ fn checkRawFailure(io: std.Io, path: []const u8, file_store: *durable.WindowsFil
     }
 }
 
-fn checkNativeSchemaRejection(owner: *demo.Owner, store: durable.Store, io: std.Io, raw_stream: durable.StreamIdentity, event: canonical.EventRecord) !void {
+fn checkNativeSchemaRejection(owner: *decision_writer.Owner, store: durable.Store, io: std.Io, raw_stream: durable.StreamIdentity, event: canonical.EventRecord) !void {
     const trading = @import("../../../trading/trading_shard.zig");
     const codec = @import("../../../persistence/snapshot_codec.zig");
     const contract = @import("../../../runtime/production_contract.zig");
@@ -256,9 +257,9 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
     var reconciler: private.Reconciler = .{};
     var implementation = okx.OkxVenueAdapter.init(allocator, &chain, clock.interface(), profile(), rules());
     implementation.attachPrivateReconciler(&reconciler);
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, store, io, stream);
+    try decision_writer.Owner.bootstrapInto(owner, store, io, stream);
     var definitions = @import("../../../trading/asset_registry.zig").testDefinitions(12, 9);
     definitions[0].max_single_atoms = 30_000_000_000_000_000_000;
     definitions[0].max_balance_atoms = 30_000_000_000_000_000_000;
@@ -395,10 +396,10 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
     try reopened.initWindowsVerification(io, path);
     var reopened_open = true;
     defer if (reopened_open) reopened.close(io);
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
     if (point != .commit) {
-        try demo.Owner.recoverWithIngressInto(recovered, reopened.interface(), io, stream, raw_stream);
+        try decision_writer.Owner.recoverWithIngressInto(recovered, reopened.interface(), io, stream, raw_stream);
         try std.testing.expectEqualSlices(u8, &owner_digest, &recovered.shard.canonicalStateDigest());
         try std.testing.expectEqualDeep(economic_prefix, recovered.shard.economicSummary());
         try std.testing.expectEqual(@as(i64, if (committed_prefix == 2) 20_000 else 0), try recovered.shard.economic_projection.appliedCanonicalFillQuantity(command.order_id));
@@ -418,9 +419,9 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
         try std.testing.expect(pending_copy.shard.recovery_admission_pending);
         try std.testing.expectEqual(@as(usize, 0), transport.sends);
     } else {
-        const rejected_owner = try std.heap.page_allocator.create(demo.Owner);
+        const rejected_owner = try std.heap.page_allocator.create(decision_writer.Owner);
         defer std.heap.page_allocator.destroy(rejected_owner);
-        try demo.Owner.recoverInto(rejected_owner, reopened.interface(), io, stream);
+        try decision_writer.Owner.recoverInto(rejected_owner, reopened.interface(), io, stream);
         try std.testing.expect(rejected_owner.closed and rejected_owner.shard.recovery_admission_pending);
         try std.testing.expectError(error.DecisionLogUnavailable, rejected_owner.source());
         try std.testing.expectEqualSlices(u8, &owner_digest, &rejected_owner.shard.canonicalStateDigest());
@@ -431,7 +432,7 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
     var replay_chain: live.Chain = .{ .mode = .replay, .qualification = qualification(), .raw_sink = replay_raw.interface(), .transport = transport.interface() };
     var replay_reconciler: private.Reconciler = .{};
     var replay_adapter = okx.OkxVenueAdapter.init(allocator, &replay_chain, clock.interface(), profile(), rules());
-    var committed = if (!economic_fault and point != .commit) try recovery.CommittedInputs.init(reopened.interface(), io, stream) else recovery.CommittedInputs{};
+    var committed = if (!economic_fault and point != .commit) try recovery.CommittedInputs.init(recovered) else recovery.CommittedInputs{};
     replay_adapter.attachPrivateReconciler(&replay_reconciler);
     const replay_venue = replay_adapter.adapter();
     try replay_venue.start(.{ .venue = 1, .environment = .demo, .exchange_account = 2, .adapter_session = 1, .request_capacity = 4, .output_capacity = 4, .asset_definitions = if (point == .commit) owner.shard.activatedAssets() else recovered.shard.activatedAssets(), .instrument_definitions = if (point == .commit) owner.shard.instrument_registry else recovered.shard.instrument_registry, .native_settlement_atoms = native });
@@ -439,7 +440,7 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
     try replay_adapter.rememberRecoveredOrder(command.order_id, command.client_order_id, command.portfolio_reduce_only, .{ .instrument = command.instrument, .rules_version = command.limit_price.rules_version, .lots = command.quantity }, command.revision);
     const Replay = struct {
         implementation: *okx.OkxVenueAdapter,
-        owner: ?*demo.Owner,
+        owner: ?*decision_writer.Owner,
         pending_sequence: u64,
         pending_digest: [32]u8,
         started: bool = false,
@@ -506,19 +507,19 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
             @memset(std.mem.asBytes(twice), 0);
             try twice.initWindowsVerification(io, path);
             defer twice.close(io);
-            const twice_owner = try allocator.create(demo.Owner);
+            const twice_owner = try allocator.create(decision_writer.Owner);
             defer allocator.destroy(twice_owner);
             if (recovery_point == .commit) {
-                const rejected_owner = try std.heap.page_allocator.create(demo.Owner);
+                const rejected_owner = try std.heap.page_allocator.create(decision_writer.Owner);
                 defer std.heap.page_allocator.destroy(rejected_owner);
-                try demo.Owner.recoverInto(rejected_owner, twice.interface(), io, stream);
+                try decision_writer.Owner.recoverInto(rejected_owner, twice.interface(), io, stream);
                 try std.testing.expect(rejected_owner.closed and rejected_owner.shard.recovery_admission_pending);
                 try std.testing.expectError(error.DecisionLogUnavailable, rejected_owner.source());
                 try std.testing.expectEqualSlices(u8, &owner_digest, &rejected_owner.shard.canonicalStateDigest());
                 const unfinished = try twice.interface().recover(io, stream);
                 try std.testing.expect(unfinished.last_sequence > unfinished.committed_barrier);
             } else {
-                try demo.Owner.recoverWithIngressInto(twice_owner, twice.interface(), io, stream, raw_stream);
+                try decision_writer.Owner.recoverWithIngressInto(twice_owner, twice.interface(), io, stream, raw_stream);
                 try std.testing.expectEqualSlices(u8, &owner_digest, &twice_owner.shard.canonicalStateDigest());
                 try std.testing.expectEqualDeep(economic_prefix, twice_owner.shard.economicSummary());
                 try std.testing.expect(twice_owner.shard.recovery_admission_pending);
@@ -590,16 +591,16 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
 
         try healthy_store.initWindowsVerification(io, path);
         defer healthy_store.close(io);
-        const healthy_owner = try allocator.create(demo.Owner);
+        const healthy_owner = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(healthy_owner);
-        try demo.Owner.recoverWithIngressInto(healthy_owner, healthy_store.interface(), io, stream, raw_stream);
+        try decision_writer.Owner.recoverWithIngressInto(healthy_owner, healthy_store.interface(), io, stream, raw_stream);
         try std.testing.expect(healthy_owner.shard.recovery_admission_pending);
         try std.testing.expectEqualSlices(u8, &healthy_digest, &healthy_owner.shard.canonicalStateDigest());
         try std.testing.expectEqual(@as(i64, 20_000), try healthy_owner.shard.economic_projection.appliedCanonicalFillQuantity(command.order_id));
         try std.testing.expectEqual(expected_fee, healthy_owner.shard.economicSummary().portfolio.fee_atoms);
         try std.testing.expect(!healthy_owner.shard.oms.recovery_only);
         try std.testing.expectEqual(@as(u64, 0), healthy_owner.shard.economic_fault_count);
-        var verified_index = try recovery.CommittedInputs.init(healthy_store.interface(), io, stream);
+        var verified_index = try recovery.CommittedInputs.init(healthy_owner);
         try std.testing.expect(try verified_index.contains(output.events[1]));
         var conflicting = output.events[1];
         conflicting.event.fill.fee.?.atoms += 1;
@@ -607,9 +608,9 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
         conflicting = output.events[1];
         conflicting.envelope.raw_evidence.digest[0] ^= 1;
         try std.testing.expectError(error.ConflictingRecoveredPrivateFact, verified_index.contains(conflicting));
-        try std.testing.expectError(error.PrivateRecoveryHistoryUnavailable, recovery.CommittedInputs.init(healthy_store.interface(), io, .{ .domain = .raw_ingress, .id = 1 }));
+        try std.testing.expectError(error.PrivateRecoveryHistoryUnavailable, decision_writer.recoverPrivateHistory(healthy_store.interface(), io, .{ .domain = .raw_ingress, .id = 1 }));
         const before_repeat = healthy_owner.shard.canonicalStateDigest();
-        var duplicate_index = try recovery.CommittedInputs.init(healthy_store.interface(), io, stream);
+        var duplicate_index = try recovery.CommittedInputs.init(healthy_owner);
         var duplicate_raw = try raw_ingress.DurableSink.recover(healthy_store.interface(), io, raw_stream);
         var duplicate_chain: live.Chain = .{ .mode = .replay, .qualification = qualification(), .raw_sink = duplicate_raw.interface(), .transport = transport.interface() };
         var duplicate_reconciler: private.Reconciler = .{};
@@ -631,10 +632,10 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
             \\{"code":"0","data":[{"acctLv":"2","posMode":"net_mode","ctIsoMode":"automatic","autoLoan":false,"enableSpotBorrow":false,"perm":"read_only,trade"}]}
         );
         _ = try duplicate_adapter.adapter().tryDrain();
-        const incomplete_owner = try allocator.create(demo.Owner);
+        const incomplete_owner = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(incomplete_owner);
-        try demo.Owner.recoverWithIngressInto(incomplete_owner, healthy_store.interface(), io, stream, raw_stream);
-        var incomplete_index = try recovery.CommittedInputs.init(healthy_store.interface(), io, stream);
+        try decision_writer.Owner.recoverWithIngressInto(incomplete_owner, healthy_store.interface(), io, stream, raw_stream);
+        var incomplete_index = try recovery.CommittedInputs.init(incomplete_owner);
         var incomplete_reconciler: private.Reconciler = .{};
         var incomplete_adapter = okx.OkxVenueAdapter.init(allocator, &duplicate_chain, clock.interface(), profile(), rules());
         incomplete_adapter.attachPrivateReconciler(&incomplete_reconciler);
@@ -690,9 +691,9 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
 
         try closed_again.initWindowsVerification(io, path);
         defer closed_again.close(io);
-        const rejected_owner = try std.heap.page_allocator.create(demo.Owner);
+        const rejected_owner = try std.heap.page_allocator.create(decision_writer.Owner);
         defer std.heap.page_allocator.destroy(rejected_owner);
-        try demo.Owner.recoverInto(rejected_owner, closed_again.interface(), io, stream);
+        try decision_writer.Owner.recoverInto(rejected_owner, closed_again.interface(), io, stream);
         try std.testing.expect(rejected_owner.closed and rejected_owner.shard.recovery_admission_pending);
         try std.testing.expectError(error.DecisionLogUnavailable, rejected_owner.source());
         try std.testing.expectEqualSlices(u8, &owner_digest, &rejected_owner.shard.canonicalStateDigest());
@@ -722,9 +723,9 @@ fn checkFileRecovery(io: std.Io, path: []const u8, case: FileCase) !void {
 
     try final_store.initWindowsVerification(io, path);
     defer final_store.close(io);
-    const final_owner = try allocator.create(demo.Owner);
+    const final_owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(final_owner);
-    try demo.Owner.recoverInto(final_owner, final_store.interface(), io, stream);
+    try decision_writer.Owner.recoverInto(final_owner, final_store.interface(), io, stream);
     try std.testing.expect(final_owner.shard.recovery_admission_pending);
     try std.testing.expectEqualSlices(u8, &fault_digest, &final_owner.shard.canonicalStateDigest());
     try std.testing.expect(final_owner.shard.oms.recovery_only);

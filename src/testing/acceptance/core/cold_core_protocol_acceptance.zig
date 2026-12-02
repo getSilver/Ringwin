@@ -2,22 +2,22 @@
 const std = @import("std");
 const trading = @import("../../../trading/trading_shard.zig");
 const durable = @import("../../../persistence/durable_store.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const history = @import("../../../persistence/business_history.zig");
 const batch = @import("../../../execution/order_history_batch.zig");
 
 const Run = struct {
-    owner: *demo.Owner,
+    owner: *decision_writer.Owner,
     memory: *durable.MemoryAdapter,
     fn init() !Run {
         const memory = try std.testing.allocator.create(durable.MemoryAdapter);
         errdefer std.testing.allocator.destroy(memory);
         memory.* = .init();
         errdefer memory.deinit();
-        const owner = try std.testing.allocator.create(demo.Owner);
+        const owner = try std.testing.allocator.create(decision_writer.Owner);
         errdefer std.testing.allocator.destroy(owner);
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 785 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 785 });
         try @import("../history/order_gateway_archive_acceptance.zig").initializeOwner(owner);
         return .{ .owner = owner, .memory = memory };
     }

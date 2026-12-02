@@ -1,6 +1,6 @@
 //! Ticket 06: durable public Owner boundaries, never a network transport.
 const std = @import("std");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const coordination = @import("../../../portfolio/account_coordinator.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
@@ -8,7 +8,7 @@ const setup = @import("shared_venue_delivery_acceptance.zig");
 const shared = @import("shared_gateway_venue_acceptance.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 
-fn command(owner: *demo.Owner, identity: u64, kind: @import("../../../trading/operational.zig").CommandKind, latch: u128) !void {
+fn command(owner: *decision_writer.Owner, identity: u64, kind: @import("../../../trading/operational.zig").CommandKind, latch: u128) !void {
     _ = try owner.apply(fixture.atGroup(48, .{ .identity = identity, .payload = .{ .control_command = .{
         .command_identity = identity,
         .content_hash = identity,
@@ -25,9 +25,9 @@ test "06 two accounts in one domain retain independent safety causes" {
     defer std.testing.allocator.destroy(memory);
     memory.* = .initWithAllocator(std.testing.allocator);
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try @import("multi_account_authority_acceptance.zig").initializePythonOwner(owner);
     var first = try coordination.CoordinatorOwner.init(.init(20, 100, 100), .{ .domain = .control, .id = 9403 }, memory.interface(), undefined);
     var second = try coordination.CoordinatorOwner.init(.init(30, 100, 100), .{ .domain = .control, .id = 9404 }, memory.interface(), undefined);
@@ -41,7 +41,7 @@ test "06 two accounts in one domain retain independent safety causes" {
     _ = try owner.apply(.{ .core = try coordination.accountGateEvent(.{ .shard_id = .shard_0, .gate = .{ .identity = first.coordinator.shared_safety[0].identity, .open = true, .latched = false } }, 1) });
     try command(owner, 8200, .resolve_latch, first.coordinator.shared_safety[0].identity);
     try std.testing.expectError(error.SafetyGateCauseUnresolved, command(owner, 8201, .resolve_latch, second.coordinator.shared_safety[0].identity));
-    try demo.Owner.recoverInto(owner, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(owner, memory.interface(), undefined, owner.stream);
     try std.testing.expect(!owner.shard.operational_state.effectiveTradingAuthority());
 }
 
@@ -50,16 +50,16 @@ test "06 independent account credential and Gateway restrictions fan out and rec
     defer std.testing.allocator.destroy(memory);
     memory.* = .initWithAllocator(std.testing.allocator);
     defer memory.deinit();
-    const owners = try std.testing.allocator.alloc(demo.Owner, 4);
+    const owners = try std.testing.allocator.alloc(decision_writer.Owner, 4);
     defer std.testing.allocator.free(owners);
     var coordinator = try coordination.CoordinatorOwner.init(.init(2, 100, 100), .{ .domain = .control, .id = 9400 }, memory.interface(), undefined);
     for (owners, 0..) |*owner, index| {
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 + index });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 + index });
         try setup.initialize(owner, index);
         try shared.prepareTrading(owner, index, 1);
         try coordinator.apply(.{ .publish_summary = .{ .identity = index + 1, .summary = try coordination.shardSummaryFromShard(&owner.shard, @enumFromInt(index), 1, index + 1) } });
     }
-    const targets = [4]*demo.Owner{ &owners[0], &owners[1], &owners[2], &owners[3] };
+    const targets = [4]*decision_writer.Owner{ &owners[0], &owners[1], &owners[2], &owners[3] };
     const local = fixture.atGroup(46, .{ .identity = 8000, .payload = .{ .safety_gate_change = .{
         .gate_identity = 8000,
         .target_identity = 1,
@@ -114,11 +114,11 @@ test "06 independent account credential and Gateway restrictions fan out and rec
     const duplicate_digest = coordinator.coordinator.digest();
     try coordinator.apply(.{ .shared_safety = .{ .source = .credential, .version = 5, .open = false } });
     try std.testing.expectEqualDeep(duplicate_digest, coordinator.coordinator.digest());
-    const restored = try std.testing.allocator.create(demo.Owner);
+    const restored = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(restored);
     for (owners) |*owner| {
         const digest = owner.shard.canonicalStateDigest();
-        try demo.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(restored, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqualDeep(digest, restored.shard.canonicalStateDigest());
         try std.testing.expectEqualDeep(owner.shard.operational_state, restored.shard.operational_state);
         try std.testing.expectEqual(owner.shard.oms.command_history_count, restored.shard.oms.command_history_count);
@@ -135,9 +135,9 @@ test "06 closed cause cannot be manually resolved and recurring cause relatches"
     defer std.testing.allocator.destroy(memory);
     memory.* = .initWithAllocator(std.testing.allocator);
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
     try setup.initialize(owner, 0);
     try shared.prepareTrading(owner, 0, 1);
     var gate = fixture.atGroup(46, .{ .identity = 8000, .payload = .{ .safety_gate_change = .{
@@ -158,7 +158,7 @@ test "06 closed cause cannot be manually resolved and recurring cause relatches"
         .referenced_latch_identity = 8000,
     } } });
     try std.testing.expectError(error.SafetyGateCauseUnresolved, owner.apply(resolve));
-    try demo.Owner.recoverInto(owner, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(owner, memory.interface(), undefined, owner.stream);
     gate.core.payload.safety_gate_change.open = true;
     _ = try owner.apply(gate);
     _ = try owner.apply(resolve);
@@ -169,6 +169,6 @@ test "06 closed cause cannot be manually resolved and recurring cause relatches"
     resolve.core.payload.control_command.content_hash = 8002;
     resolve.core.payload.control_command.expected_version = owner.shard.operational_state.version;
     try std.testing.expectError(error.SafetyGateCauseUnresolved, owner.apply(resolve));
-    try demo.Owner.recoverInto(owner, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(owner, memory.interface(), undefined, owner.stream);
     try std.testing.expect(!owner.shard.operational_state.latches[0].resolved);
 }

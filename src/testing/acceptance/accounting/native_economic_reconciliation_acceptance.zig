@@ -5,6 +5,7 @@ const std = @import("std");
 const canonical = @import("../../../model/canonical_event.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const failover = @import("../../../runtime/failover.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const venue = @import("../../../execution/venue_adapter.zig");
@@ -82,13 +83,13 @@ fn ingestBootstrapRound(implementation: *okx.OkxVenueAdapter) !void {
         try std.testing.expect((try implementation.ingestPrivateRest(private_times, source, .{ .final = true }, frame)).rejection == null);
 }
 
-fn applyDrain(owner: *demo.Owner, adapter: venue.VenueAdapter) !bool {
+fn applyDrain(owner: *decision_writer.Owner, adapter: venue.VenueAdapter) !bool {
     const batch = (try adapter.tryDrain()) orelse return false;
     try owner.applyAdapterBatch(batch);
     return true;
 }
 
-fn bootstrapNativePrivateAccount(owner: *demo.Owner, implementation: *okx.OkxVenueAdapter, cash_text: []const u8) !void {
+fn bootstrapNativePrivateAccount(owner: *decision_writer.Owner, implementation: *okx.OkxVenueAdapter, cash_text: []const u8) !void {
     const adapter = implementation.adapter();
     try implementation.beginPrivateSession();
     const bootstrap = [_][]const u8{
@@ -131,9 +132,9 @@ fn exerciseStored(mode: Case, supplied_store: ?durable.Store, io: std.Io) !void 
     defer memory.deinit();
     const store = supplied_store orelse memory.interface();
     const stream: durable.StreamIdentity = .{ .domain = .decision_log, .id = 91 };
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, store, io, stream);
+    try decision_writer.Owner.bootstrapInto(owner, store, io, stream);
     const pair = @import("../../../trading/asset_registry.zig").testDefinitions(12, 9);
     var definitions = [_]canonical.AssetDefinition{ pair[0], pair[1], pair[0] };
     const third: canonical.AssetIdentity = 0x424e42;
@@ -287,9 +288,9 @@ fn exerciseStored(mode: Case, supplied_store: ?durable.Store, io: std.Io) !void 
     }
     if (mode == .stale_balance) try std.testing.expectEqual(@as(i128, 3_000_000_000_000), try owner.shard.currentNativeRiskCash(okx.btc_usdt_spot));
     if (mode == .stale_debt) try std.testing.expectError(error.ExchangeOpeningGateClosed, owner.shard.currentNativeRiskCash(okx.btc_usdt_spot));
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, store, io, stream);
+    try decision_writer.Owner.recoverInto(recovered, store, io, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const bytes = try std.heap.page_allocator.alloc(u8, durable.max_snapshot_bytes);
     defer std.heap.page_allocator.free(bytes);
@@ -318,7 +319,7 @@ test "independent native economic reconciliation cannot heal numeric faults or U
     try exercise(.unknown);
 }
 
-fn exerciseInterval(owner: *demo.Owner, implementation: *okx.OkxVenueAdapter, chain: *live.Chain, store: durable.Store, io: std.Io, stream: durable.StreamIdentity, difference: bool, unapplied: bool, bad_query: bool, third_fee: bool, pagination: enum { single, complete, missing_tail, bad_cursor }, recover_raw: bool, incomplete_recovery: bool) !void {
+fn exerciseInterval(owner: *decision_writer.Owner, implementation: *okx.OkxVenueAdapter, chain: *live.Chain, store: durable.Store, io: std.Io, stream: durable.StreamIdentity, difference: bool, unapplied: bool, bad_query: bool, third_fee: bool, pagination: enum { single, complete, missing_tail, bad_cursor }, recover_raw: bool, incomplete_recovery: bool) !void {
     const adapter = implementation.adapter();
     try std.testing.expectEqual(venue.SendResult.accepted, try adapter.trySend(.{ .account_reconciliation = .{ .identity = 300, .exchange_account = 2, .expected_session = 1, .economic_boundary_utc_ns = 1_800_000_000_002_000_000, .economic_through_utc_ns = 1_800_000_000_200_000_000 } }));
     _ = try applyDrain(owner, adapter);
@@ -424,9 +425,9 @@ fn exerciseInterval(owner: *demo.Owner, implementation: *okx.OkxVenueAdapter, ch
     try std.testing.expectEqualDeep(before.portfolio, owner.shard.economicSummary().portfolio);
     try std.testing.expectEqualDeep(before.exchange, owner.shard.economicSummary().exchange);
     if (unapplied or bad_query or cursor_fault or difference or pagination == .missing_tail) try std.testing.expect(!owner.shard.operational_state.effectiveTradingAuthority());
-    const recovered = try std.heap.page_allocator.create(demo.Owner);
+    const recovered = try std.heap.page_allocator.create(decision_writer.Owner);
     defer std.heap.page_allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, store, io, stream);
+    try decision_writer.Owner.recoverInto(recovered, store, io, stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const snapshot = try std.heap.page_allocator.alloc(u8, durable.max_snapshot_bytes);
     defer std.heap.page_allocator.free(snapshot);
@@ -472,7 +473,7 @@ test "independent native bill pagination retains padded rows and requires exact 
     try exercise(.interval_bad_cursor);
 }
 
-fn checkEconomicSweep(owner: *demo.Owner, original: *okx.OkxVenueAdapter, store: durable.Store, io: std.Io, stream: durable.StreamIdentity, proof: canonical.AdapterOutputBatch, raw_cut: u2) !void {
+fn checkEconomicSweep(owner: *decision_writer.Owner, original: *okx.OkxVenueAdapter, store: durable.Store, io: std.Io, stream: durable.StreamIdentity, proof: canonical.AdapterOutputBatch, raw_cut: u2) !void {
     const recovery = @import("../../../adapters/okx/okx_private_recovery.zig");
     const allocator = std.heap.page_allocator;
     const raw_stream: durable.StreamIdentity = .{ .domain = .raw_ingress, .id = 1 };
@@ -481,9 +482,9 @@ fn checkEconomicSweep(owner: *demo.Owner, original: *okx.OkxVenueAdapter, store:
     defer std.heap.page_allocator.destroy(expected);
     @memcpy(std.mem.asBytes(expected), std.mem.asBytes(&owner.shard));
     for (proof.slice()) |record| _ = try expected.apply(.{ .venue = record });
-    const recovered = try allocator.create(demo.Owner);
+    const recovered = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered);
-    try demo.Owner.recoverWithIngressInto(recovered, store, io, stream, raw_stream);
+    try decision_writer.Owner.recoverWithIngressInto(recovered, store, io, stream, raw_stream);
     try std.testing.expect(recovered.shard.recovery_admission_pending);
     var sink = try raw_ingress.DurableSink.recover(store, io, raw_stream);
     var transport = Transport{};
@@ -496,7 +497,7 @@ fn checkEconomicSweep(owner: *demo.Owner, original: *okx.OkxVenueAdapter, store:
     defer allocator.destroy(reconciler);
     reconciler.* = .{};
     implementation.attachPrivateReconciler(reconciler);
-    var committed = try recovery.CommittedInputs.init(store, io, stream);
+    var committed = try recovery.CommittedInputs.init(recovered);
     try implementation.adapter().start(.{ .venue = 1, .environment = .demo, .exchange_account = 2, .adapter_session = 1, .request_capacity = 4, .output_capacity = 4, .asset_definitions = owner.shard.activatedAssets(), .instrument_definitions = owner.shard.instrument_registry, .native_settlement_atoms = true });
     try implementation.beginPrivateSession();
     if (owner.shard.oms.command_history_count != 0) {

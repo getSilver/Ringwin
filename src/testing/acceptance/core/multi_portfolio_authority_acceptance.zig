@@ -1,6 +1,6 @@
 const std = @import("std");
 const allocation = @import("../../../trading/deployment_allocation.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const durable = @import("../../../persistence/durable_store.zig");
 const existing = @import("multi_account_authority_acceptance.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
@@ -23,9 +23,9 @@ fn exercisePortfolioForced(comptime scenario: enum { provenance, tamper, pnl }) 
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try cycleConfiguration();
     try existing.initializePythonOwnerForConfiguration(owner, &manifest);
     for ([_]u128{ 20, 30 }) |account| {
@@ -72,9 +72,9 @@ fn exercisePortfolioForced(comptime scenario: enum { provenance, tamper, pnl }) 
         try std.testing.expectEqual(@as(i64, 0), projection.portfolioLayer(11).?.swap.quantity);
     }
     try owner.checkpoint();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     const before_retry = recovered.shard.canonicalStateDigest();
     _ = try recovered.apply(.{ .core = forced });
@@ -86,7 +86,7 @@ fn exercisePortfolioForced(comptime scenario: enum { provenance, tamper, pnl }) 
         _ = try owner.apply(.{ .core = forced });
         try std.testing.expectEqualDeep(economic_before, projection.digest());
         try owner.checkpoint();
-        try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqualDeep(owner.shard.canonicalStateDigest(), recovered.shard.canonicalStateDigest());
     }
     if (scenario == .tamper) {
@@ -106,7 +106,7 @@ fn exercisePortfolioForced(comptime scenario: enum { provenance, tamper, pnl }) 
     }
 }
 
-fn applyForcedOpeningFill(owner: *demo.Owner, order_id: u64, identity: u64, quantity: i64, price: i128, sequence: u64) !void {
+fn applyForcedOpeningFill(owner: *decision_writer.Owner, order_id: u64, identity: u64, quantity: i64, price: i128, sequence: u64) !void {
     const order = owner.shard.oms.orderById(order_id).?;
     var event = fixture.canonicalAt(51 + sequence, sequence, .{ .fill = .{
         .identity = identity,
@@ -178,7 +178,7 @@ pub fn configuration() !allocation.Configuration {
     return manifest;
 }
 
-pub fn expectImmutableFillSourceSnapshot(owner: *demo.Owner, other_portfolio: u128, other_strategy: u128) !void {
+pub fn expectImmutableFillSourceSnapshot(owner: *decision_writer.Owner, other_portfolio: u128, other_strategy: u128) !void {
     try std.testing.expect(owner.shard.economic_projection.applied_fill_count != 0);
     try owner.decision_journal.seal();
     const bytes = try std.testing.allocator.alloc(u8, 32 * 1024 * 1024);
@@ -218,9 +218,9 @@ fn exercisePortfolioDispatchArchive(comptime account: u128) !void {
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try cycleConfiguration();
     try existing.initializePythonOwnerForConfiguration(owner, &manifest);
     const venue_identity: u64 = if (account == 20) 1 else 21;
@@ -316,9 +316,9 @@ fn exercisePortfolioDispatchArchive(comptime account: u128) !void {
     foreign.key.origin.account = account;
     try std.testing.expectError(error.NotSent, gateway.retryArchivedDispatch(&owner.shard, foreign, &result));
     try owner.checkpoint();
-    const recovered_owner = try allocator.create(demo.Owner);
+    const recovered_owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(recovered_owner);
-    try demo.Owner.recoverInto(recovered_owner, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered_owner, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered_owner.shard.canonicalStateDigest());
     const recovered = try allocator.create(execution.Gateway);
     defer allocator.destroy(recovered);
@@ -335,7 +335,7 @@ fn exercisePortfolioDispatchArchive(comptime account: u128) !void {
     try std.testing.expectEqual(@as(u64, 4), simulator.sends);
 }
 
-pub fn initializeEconomicsOwner(owner: *demo.Owner) !void {
+pub fn initializeEconomicsOwner(owner: *decision_writer.Owner) !void {
     const manifest = try configuration();
     try owner.pinDeploymentDigest(manifest.header.?.expected_digest);
     try owner.installDeployment(&manifest);
@@ -377,9 +377,9 @@ test "04 Owner activates and funds independent portfolio layers through Core sna
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try initializeEconomicsOwner(owner);
     const projection = &owner.shard.accountState(20).?.economic_projection;
     try std.testing.expectEqual(@as(u128, 10), projection.primary_portfolio_identity);
@@ -424,18 +424,18 @@ test "04 three portfolio economics have canonical identity order across activati
         defer std.testing.allocator.destroy(memory);
         memory.* = .init();
         defer memory.deinit();
-        const owner = try std.testing.allocator.create(demo.Owner);
+        const owner = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(owner);
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
         try existing.initializePythonOwnerForConfiguration(owner, &manifest);
         for (activation_order) |portfolio| for ([_]u128{ 20, 30 }) |account| {
             try applyHostCore(owner, account, .{ .virtual_portfolio_activated = .{ .portfolio_identity = portfolio } });
             try applyHostCore(owner, account, .{ .portfolio_transfer = .{ .portfolio_identity = portfolio, .amount_atoms = if (portfolio == 11) 200 else 100 } });
         };
         try owner.checkpoint();
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         var digests: [2][32]u8 = undefined;
         for ([_]u128{ 20, 30 }, 0..) |account, index| {
@@ -459,9 +459,9 @@ test "04 configured Owner preserves two portfolio memberships and independent bu
     defer allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try allocator.create(demo.Owner);
+    const owner = try allocator.create(decision_writer.Owner);
     defer allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try configuration();
     for (0..2) |missing| {
         var incomplete = manifest;
@@ -469,9 +469,9 @@ test "04 configured Owner preserves two portfolio memberships and independent bu
         incomplete.portfolio_slice_count = 1;
         incomplete.header.?.portfolio_slice_count = 1;
         incomplete.header.?.expected_digest = incomplete.contentDigest();
-        const rejected = try allocator.create(demo.Owner);
+        const rejected = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(rejected);
-        try demo.Owner.bootstrapInto(rejected, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.bootstrapInto(rejected, memory.interface(), undefined, owner.stream);
         try rejected.pinDeploymentDigest(incomplete.header.?.expected_digest);
         try std.testing.expectError(error.InvalidDeploymentSlice, rejected.installDeployment(&incomplete));
         try std.testing.expectEqual(@as(u64, 0), rejected.shard.authoritativeBarrier());
@@ -510,9 +510,9 @@ test "04 two portfolio Host authorities share session and revoke independently" 
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try configuration();
     try owner.pinDeploymentDigest(manifest.header.?.expected_digest);
     try owner.installDeployment(&manifest);
@@ -572,9 +572,9 @@ test "04 two portfolio Host authorities share session and revoke independently" 
     try std.testing.expectError(error.HostNotActivated, owner.shard.appliedHostActivationForStrategy(&owner.decision_journal, 9));
     try std.testing.expectError(error.HostNotActivated, owner.shard.appliedHostActivationForStrategy(&owner.decision_journal, 19));
     try owner.sealBootstrap();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqual(@as(u128, 11), recovered.shard.strategyAuthority(19).portfolio_identity);
     try std.testing.expectError(error.HostNotActivated, recovered.shard.appliedHostActivationForStrategy(&recovered.decision_journal, 9));
     try std.testing.expectError(error.HostNotActivated, recovered.shard.appliedHostActivationForStrategy(&recovered.decision_journal, 19));
@@ -582,7 +582,7 @@ test "04 two portfolio Host authorities share session and revoke independently" 
     try std.testing.expectError(error.InvalidStrategyActivation, applyHostCore(owner, null, .{ .strategy_activated = .{ .strategy_identity = 29, .portfolio_identity = 11, .config_version = 1, .activation_identity = 1 } }));
 }
 
-fn applyHostCore(owner: *demo.Owner, account: ?u128, payload: trading.CorePayload) !void {
+fn applyHostCore(owner: *decision_writer.Owner, account: ?u128, payload: trading.CorePayload) !void {
     _ = try owner.apply(fixture.atGroup(10, .{ .identity = owner.shard.authoritativeBarrier() + 1, .account_scope = account, .payload = payload }));
 }
 
@@ -591,9 +591,9 @@ test "04 physical capability configuration is independent of portfolio strategy 
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try initializeEconomicsOwner(owner);
     try applyHostCore(owner, null, .{ .strategy_activated = .{ .portfolio_identity = 11, .strategy_identity = 19, .config_version = 2, .activation_identity = 1 } });
     var profile: @import("../../../trading/trading_shard_event.zig").CapabilityProfileActivation = .{
@@ -623,9 +623,9 @@ test "04 physical capability configuration is independent of portfolio strategy 
     try std.testing.expectEqual(@as(u64, 1), owner.shard.strategyAuthority(9).strategy_config_version);
     try std.testing.expectEqual(@as(u64, 2), owner.shard.strategyAuthority(19).strategy_config_version);
     try owner.sealBootstrap();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     profile.version = 3;
     profile.config_version = 0;
@@ -637,9 +637,9 @@ test "04 global control closure revokes every portfolio Host activation" {
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try cycleConfiguration();
     try existing.initializePythonOwnerForConfiguration(owner, &manifest);
     try applyHostCore(owner, 20, .{ .virtual_portfolio_activated = .{ .portfolio_identity = 11 } });
@@ -661,9 +661,9 @@ test "04 global control closure revokes every portfolio Host activation" {
     for ([_]u128{ 9, 19 }) |strategy|
         try std.testing.expectError(error.HostNotActivated, owner.shard.appliedHostActivationForStrategy(&owner.decision_journal, strategy));
     try owner.checkpoint();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     for ([_]u128{ 9, 19 }) |strategy|
         try std.testing.expectError(error.HostNotActivated, recovered.shard.appliedHostActivationForStrategy(&recovered.decision_journal, strategy));
 }
@@ -685,9 +685,9 @@ test "04 startup activates a strategy funded only in a secondary account" {
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try cycleConfiguration();
     try existing.initializePythonOwnerForConfiguration(owner, &manifest);
     try applyHostCore(owner, 30, .{ .virtual_portfolio_activated = .{ .portfolio_identity = 11 } });
@@ -698,9 +698,9 @@ test "04 startup activates a strategy funded only in a secondary account" {
     try std.testing.expectEqual(@as(u128, 11), owner.shard.strategyAuthority(19).portfolio_identity);
     try std.testing.expect(owner.shard.accountState(30).?.economic_projection.portfolioLayer(11).?.funded);
     try owner.checkpoint();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
 }
 
@@ -711,9 +711,9 @@ fn exerciseInitialHostAuthorization(primary_started: bool) !void {
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 9101 });
     try @import("shared_venue_delivery_acceptance.zig").initializeMultiPortfolio(owner, 0);
     var baseline: trading.canonical.AccountBootstrapSnapshot = .{ .identity = 90, .exchange_account = 2, .scope = .{ .balances_complete = true, .positions_complete = true, .margins_complete = true }, .source_stream = 999, .source_sequence = 1, .balance_count = 1, .position_count = 0, .margin_count = 8 };
     const zero: trading.canonical.AssetAmount = .{ .asset = 1, .atoms = 0 };
@@ -778,9 +778,9 @@ fn exerciseInitialHostAuthorization(primary_started: bool) !void {
     }
     try std.testing.expectEqual(primary_started, owner.shard.strategy_active);
     try owner.checkpoint();
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+    try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
     try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
     if (primary_started) {
         owner.shard.instrument_registry.getPtr(1).?.unscoped_trading_authorization = true;
@@ -801,9 +801,9 @@ fn exerciseLifecycleProgress(filled: bool) !void {
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try cycleConfiguration();
     try existing.initializePythonOwnerForConfiguration(owner, &manifest);
     for ([_]u128{ 20, 30 }) |account| {
@@ -850,10 +850,10 @@ test "04 complete groups in two portfolios keep independent cycle ownership" {
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
     const manifest = try cycleConfiguration();
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     try existing.initializePythonOwnerForConfiguration(owner, &manifest);
     for ([_]u128{ 20, 30 }) |account| {
         try applyHostCore(owner, account, .{ .virtual_portfolio_activated = .{ .portfolio_identity = 11 } });
@@ -935,9 +935,9 @@ fn exercisePortfolioCycleClosure(comptime scenario: enum { perpetual, residual, 
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try cycleConfiguration();
     if (spot) try existing.initializeSpotOwnerForConfiguration(owner, &manifest) else try existing.initializePythonOwnerForConfiguration(owner, &manifest);
     for ([_]u128{ 20, 30 }) |account| {
@@ -1137,9 +1137,9 @@ fn exercisePortfolioCycleClosure(comptime scenario: enum { perpetual, residual, 
         }
         try std.testing.expect(owner.shard.cycles.find(9, 33001) != null);
         try owner.checkpoint();
-        const recovered = try std.testing.allocator.create(demo.Owner);
+        const recovered = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
+        try decision_writer.Owner.recoverInto(recovered, memory.interface(), undefined, owner.stream);
         try std.testing.expectEqualSlices(u8, &owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         try expectImmutableFillSourceSnapshot(owner, 11, 19);
     }
@@ -1169,9 +1169,9 @@ test "04 spot sells reserve each portfolio inventory and the physical account in
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try cycleConfiguration();
     try existing.initializeSpotOwnerForConfiguration(owner, &manifest);
     for ([_]u128{ 20, 30 }) |account| {
@@ -1221,9 +1221,9 @@ test "04 another portfolio reservation does not consume a small portfolios cash 
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try cycleConfiguration();
     try existing.initializePythonOwnerForConfiguration(owner, &manifest);
     for ([_]u128{ 20, 30 }, [_]u128{ 101, 102 }) |account, instrument| {
@@ -1251,9 +1251,9 @@ test "04 Core funding preserves a unique portfolio and suspends an unactivated m
         defer std.testing.allocator.destroy(memory);
         memory.* = .init();
         defer memory.deinit();
-        const owner = try std.testing.allocator.create(demo.Owner);
+        const owner = try std.testing.allocator.create(decision_writer.Owner);
         defer std.testing.allocator.destroy(owner);
-        try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+        try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
         var manifest: allocation.Configuration = .{};
         if (multiple) {
             manifest = try cycleConfiguration();
@@ -1314,9 +1314,9 @@ test "04 portfolio risk slices remain independent beneath one shared Domain leas
     defer std.testing.allocator.destroy(memory);
     memory.* = .init();
     defer memory.deinit();
-    const owner = try std.testing.allocator.create(demo.Owner);
+    const owner = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, memory.interface(), undefined, .{ .domain = .decision_log, .id = 91 });
     const manifest = try cycleConfiguration();
     try existing.initializePythonOwnerForConfiguration(owner, &manifest);
     for ([_]u128{ 20, 30 }) |account| {

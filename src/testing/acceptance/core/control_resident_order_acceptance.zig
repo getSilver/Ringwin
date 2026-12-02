@@ -1,7 +1,7 @@
 //! Control retirement with a resident, unsent order and its original authority.
 const std = @import("std");
 const acceptance = @import("../history/order_gateway_archive_acceptance.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const trading = @import("../../../trading/trading_shard.zig");
 
@@ -45,9 +45,9 @@ test "08 resident order pins its old authorization while unrelated completed con
     }
     try std.testing.expect(harness.owner.shard.archived_control_records >= before_archived + 40);
     const digest = harness.owner.shard.canonicalStateDigest();
-    const restored = try std.testing.allocator.create(demo.Owner);
+    const restored = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(restored);
-    try demo.Owner.recoverInto(restored, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.recoverInto(restored, harness.backend.interface(), undefined, harness.stream);
     try std.testing.expectEqualDeep(digest, restored.shard.canonicalStateDigest());
     try expectPinnedAuthority(&restored.shard, original, stop_identity);
     try std.testing.expectEqual(@as(u64, 0), harness.gateway.send_attempt_count);

@@ -14,12 +14,7 @@ const history = @import("../../persistence/business_history.zig");
 const snapshot_codec = @import("../../persistence/snapshot_codec.zig");
 const writer = @import("../decision_writer.zig");
 
-pub const Owner = writer.Owner;
-pub const max_private_resume_bytes = writer.max_private_resume_bytes;
-pub const PrivateRecoveryBoundary = writer.PrivateRecoveryBoundary;
-pub const PrivateCheckpointView = writer.PrivateCheckpointView;
-pub const privateCheckpointView = writer.privateCheckpointView;
-pub const recoverPrivateCheckpoint = writer.recoverPrivateCheckpoint;
+const Owner = writer.Owner;
 
 /// Explicit local Demo policy. It supplies authorization limits, never an
 /// account balance, lease token, Venue fact, or send proof.
@@ -126,7 +121,8 @@ pub const Policy = struct {
     pub fn initializePendingHost(self: Policy, owner: *Owner, mark_price_atoms: i128, guard: *failover.GatewayLeaseGuard, now_ns: u64, adapter_session: u64) !void {
         try self.activateInstrumentConfiguration(owner);
         if (!owner.shard.activatedAssets().consumerCompatible(self.native_settlement_atoms)) return error.AssetPrecisionUnsupported;
-        if (owner.ready or owner.closed or owner.shard.authoritativeBarrier() == 0 or
+        const shard = owner.bootstrapSource() catch return error.InvalidDemoBootstrap;
+        if (shard.authoritativeBarrier() == 0 or
             owner.stream.id != self.decision_stream_id or mark_price_atoms <= 0 or
             now_ns == 0 or adapter_session == 0 or
             guard.lease.key.exchange_account != self.exchange_account or
@@ -225,12 +221,13 @@ pub const Policy = struct {
     }
 
     pub fn activateHost(self: Policy, owner: *Owner, session: @import("../../strategy/strategy_host_ipc.zig").Session, barrier: u64, digest: [32]u8) !void {
-        if (owner.ready or owner.closed or barrier == 0 or barrier != owner.shard.authoritativeBarrier() or
-            !std.mem.eql(u8, &digest, &owner.shard.canonicalStateDigest()) or
-            owner.shard.strategy_identity != self.strategy_identity or
-            owner.shard.strategy_config_version != self.config_version or
-            owner.shard.strategy_activation_identity != self.activation_identity or
-            session.fencing == 0 or session.fencing != owner.shard.fencing_token or session.generation == 0)
+        const shard = owner.bootstrapSource() catch return error.InvalidHostActivation;
+        if (barrier == 0 or barrier != shard.authoritativeBarrier() or
+            !std.mem.eql(u8, &digest, &shard.canonicalStateDigest()) or
+            shard.strategy_identity != self.strategy_identity or
+            shard.strategy_config_version != self.config_version or
+            shard.strategy_activation_identity != self.activation_identity or
+            session.fencing == 0 or session.fencing != shard.fencing_token or session.generation == 0)
             return error.InvalidHostActivation;
         const core = struct {
             fn put(target: *Owner, identity: u64, payload: trading.CorePayload) !void {
@@ -914,12 +911,12 @@ test "Checkpoint owner durable private bundle owns its seed and rejects mixed me
             const core_buffer = try std.testing.allocator.alloc(u8, durable.max_snapshot_bytes);
             defer std.testing.allocator.free(core_buffer);
             const gateway_snapshot = try owner.committedSnapshot(core_buffer);
-            try std.testing.expect((try privateCheckpointView(gateway_snapshot)).boundary == null);
+            try std.testing.expect((try writer.privateCheckpointView(gateway_snapshot)).boundary == null);
             const raw_recovery = try memory.interface().recover(undefined, stream);
             const bundle = try std.testing.allocator.dupe(u8, raw_recovery.snapshot);
             defer std.testing.allocator.free(bundle);
             bundle[raw_recovery.snapshot.len - 1] ^= 1;
-            try std.testing.expectError(error.InvalidPrivateResumeCheckpoint, privateCheckpointView(bundle[0..raw_recovery.snapshot.len]));
+            try std.testing.expectError(error.InvalidPrivateResumeCheckpoint, writer.privateCheckpointView(bundle[0..raw_recovery.snapshot.len]));
         }
     };
     var context: Context = .{};

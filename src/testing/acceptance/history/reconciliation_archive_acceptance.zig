@@ -5,7 +5,7 @@ const funding_acceptance = @import("funding_archive_acceptance.zig");
 const fixture = @import("../../support/trading_shard_fixture.zig");
 const canonical = @import("../../../model/canonical_event.zig");
 const trading = @import("../../../trading/trading_shard.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const history = @import("../../../persistence/business_history.zig");
 const codec = @import("../../../persistence/snapshot_codec.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
@@ -121,9 +121,9 @@ test "07 Owner ten closed funding windows preserve holdings economics and exact 
         try std.testing.expectEqualDeep(input.venue, stored.window.original);
         try harness.owner.checkpoint();
         try harness.gateway.checkpointDurableDispatch();
-        const recovered = try allocator.create(demo.Owner);
+        const recovered = try allocator.create(decision_writer.Owner);
         defer allocator.destroy(recovered);
-        try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+        try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
         try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
         try std.testing.expectEqualDeep(harness.owner.shard.reconciliation_cursor, recovered.shard.reconciliation_cursor);
         try std.testing.expectEqualDeep(before, recovered.shard.economicSummary());
@@ -266,8 +266,8 @@ test "07 Owner complete empty windows advance with zero holdings and no economic
     }
     try std.testing.expectEqual(@as(u64, 0), harness.owner.shard.reconciliation_cursor.?.closed_economic_fact_count);
     try std.testing.expectEqual(@as(i64, 0), harness.owner.shard.economic_projection.portfolio.swap.quantity);
-    const recovered = try std.testing.allocator.create(demo.Owner);
+    const recovered = try std.testing.allocator.create(decision_writer.Owner);
     defer std.testing.allocator.destroy(recovered);
-    try demo.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
+    try decision_writer.Owner.recoverInto(recovered, harness.backend.interface(), undefined, harness.stream);
     try std.testing.expectEqualSlices(u8, &harness.owner.shard.canonicalStateDigest(), &recovered.shard.canonicalStateDigest());
 }

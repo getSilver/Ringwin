@@ -64,7 +64,7 @@ pub const AuthoritySet = struct {
 
 pub const Authority = struct {
     shard: *trading.TradingShard,
-    journal: *trading.journal.Journal,
+    journal: *const trading.journal.Journal,
     context: *anyopaque,
     commit: *const fn (*anyopaque, trading.CorePayload) anyerror!void,
     strategy: u128,

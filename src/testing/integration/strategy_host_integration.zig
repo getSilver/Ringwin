@@ -466,7 +466,7 @@ fn refreshOutputCrc(frame: []u8) void {
 
 fn runMultiAccountGroupCheck(init: std.process.Init, python: []const u8, script: []const u8, post_only: bool) !void {
     const engine = @import("../../trading/trading_shard.zig");
-    const demo = @import("../../runtime/demo/demo_authority.zig");
+    const decision_writer = @import("../../runtime/decision_writer.zig");
     const durable = @import("../../persistence/durable_store.zig");
     const multi = @import("../acceptance/core/multi_account_authority_acceptance.zig");
     var path_buffer: [2048]u8 = undefined;
@@ -478,9 +478,9 @@ fn runMultiAccountGroupCheck(init: std.process.Init, python: []const u8, script:
     adapter.* = .{ .dir = undefined };
     if (builtin.os.tag == .windows) try adapter.initWindowsVerification(init.io, path) else try adapter.initLinux(init.io, path);
     defer adapter.close(init.io);
-    const owner = try init.gpa.create(demo.Owner);
+    const owner = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, adapter.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, adapter.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
     try multi.initializePythonOwner(owner);
     if (post_only) for ([_]u128{ 20, 30 }, [_]u128{ 101, 102 }) |account, instrument| {
         var view: engine.TradingShard = undefined;
@@ -546,9 +546,9 @@ fn runMultiAccountGroupCheck(init: std.process.Init, python: []const u8, script:
     adapter.close(init.io);
     adapter.* = .{ .dir = undefined };
     if (builtin.os.tag == .windows) try adapter.initWindowsVerification(init.io, path) else try adapter.initLinux(init.io, path);
-    const restored = try init.gpa.create(demo.Owner);
+    const restored = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(restored);
-    try demo.Owner.recoverInto(restored, adapter.interface(), init.io, owner.stream);
+    try decision_writer.Owner.recoverInto(restored, adapter.interface(), init.io, owner.stream);
     try std.testing.expectEqualSlices(u8, &digest, &restored.shard.canonicalStateDigest());
     try std.testing.expectEqualDeep(owner.shard.oms.findCommand(1).?, restored.shard.oms.findCommand(1).?);
     std.debug.print("host_multi_account_file_recovery: accounts=2, commands=2, cycles=1, native_post_only={}, duplicate=stable, path={s}\n", .{ post_only, path });

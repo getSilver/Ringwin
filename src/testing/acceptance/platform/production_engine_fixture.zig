@@ -1,7 +1,7 @@
 //! Provision an isolated Writer for formal Linux role acceptance.
 const std = @import("std");
 const durable = @import("../../../persistence/durable_store.zig");
-const Owner = @import("../../../runtime/demo/demo_authority.zig").Owner;
+const Owner = @import("../../../runtime/decision_writer.zig").Owner;
 const fixture = @import("../core/multi_account_authority_acceptance.zig");
 
 pub fn main(init: std.process.Init) !void {

@@ -6,7 +6,7 @@ const package = @import("../../../strategy/strategy_package_authority.zig");
 const lifecycle = @import("../../../strategy/strategy_host_lifecycle.zig");
 const execution = @import("../../../execution/execution_gateway.zig");
 const durable = @import("../../../persistence/durable_store.zig");
-const demo = @import("../../../runtime/demo/demo_authority.zig");
+const decision_writer = @import("../../../runtime/decision_writer.zig");
 const simulated = @import("../../../adapters/simulated/simulated_venue.zig");
 const hyperliquid = @import("../../../runtime/hyperliquid_runtime.zig");
 const hl = @import("../../../adapters/hyperliquid/hyperliquid_venue_adapter.zig");
@@ -15,12 +15,9 @@ const raw = @import("../../../persistence/raw_ingress.zig");
 
 const Node = struct {
     run: fixture.LiveRun,
-    joint: ?*demo.Owner = null,
+    joint: ?*decision_writer.Owner = null,
     fn shard(self: *Node) *trading.TradingShard {
         return if (self.joint) |owner| &owner.shard else &self.run.shard;
-    }
-    fn journal(self: *Node) *trading.journal.Journal {
-        return if (self.joint) |owner| &owner.decision_journal else &self.run.decision_journal;
     }
     fn reconcile(context: *anyopaque) !@import("../../../runtime/recovery_cutover.zig").VenueEvidence {
         const self: *Node = @ptrCast(@alignCast(context));
@@ -37,7 +34,7 @@ const Node = struct {
         if (self.joint) |owner| {
             if (payload == .mark_price) input.core.account_scope = 20;
             _ = try owner.apply(input);
-        } else _ = try trading.applyStable(self.shard(), self.journal(), input);
+        } else _ = try trading.applyStable(&self.run.shard, &self.run.decision_journal, input);
     }
 };
 
@@ -70,10 +67,10 @@ pub fn main(init: std.process.Init) !void {
     defer init.gpa.destroy(core_store);
     core_store.* = .initWithAllocator(init.gpa);
     defer core_store.deinit();
-    const joint = try init.gpa.create(demo.Owner);
+    const joint = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(joint);
     if (group) {
-        try demo.Owner.bootstrapInto(joint, core_store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
+        try decision_writer.Owner.bootstrapInto(joint, core_store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
         if (multiple) {
             const manifest = try @import("../core/multi_portfolio_authority_acceptance.zig").cycleConfiguration();
             try @import("../core/multi_account_authority_acceptance.zig").initializePythonOwnerForConfiguration(joint, &manifest);
@@ -111,7 +108,7 @@ pub fn main(init: std.process.Init) !void {
     const plan = lifecycle.developmentPlan(1, 1, 0);
     var authority: package.Authority = .{
         .shard = node.shard(),
-        .journal = node.journal(),
+        .journal = if (node.joint) |owner| try owner.committedTail() else &node.run.decision_journal,
         .context = node,
         .commit = Node.commit,
         .strategy = if (group) 9 else 16,
@@ -210,7 +207,7 @@ pub fn main(init: std.process.Init) !void {
             price_input.venue.envelope.instrument = 3;
             price_input.venue.envelope.identity.stream = 9000;
             price_input.venue.envelope.source_stream = 9000;
-            _ = try trading.applyStable(node.shard(), node.journal(), price_input);
+            _ = try trading.applyStable(&node.run.shard, &node.run.decision_journal, price_input);
             try output.interface.print("{{\"cursor\":{d}}}\n", .{node.shard().authoritativeBarrier()});
         } else if (std.mem.eql(u8, request.value.operation, "advance")) {
             try Node.commit(node, .{ .mark_price = .{ .instrument = if (group) 101 else 3, .price_atoms = if (group) 10 else 50_000_000_000 } });
@@ -238,9 +235,9 @@ fn serveDeployedScanner(init: std.process.Init) !void {
     defer init.gpa.destroy(store);
     store.* = .initWithAllocator(init.gpa);
     defer store.deinit();
-    const owner = try init.gpa.create(demo.Owner);
+    const owner = try init.gpa.create(decision_writer.Owner);
     defer init.gpa.destroy(owner);
-    try demo.Owner.bootstrapInto(owner, store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
+    try decision_writer.Owner.bootstrapInto(owner, store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
     try @import("../core/scanner_authorization_acceptance.zig").initializeMixedEnvironmentPairOwner(owner);
     const storage = try init.gpa.alloc(u8, engine.max_authority_bytes);
     defer init.gpa.free(storage);
