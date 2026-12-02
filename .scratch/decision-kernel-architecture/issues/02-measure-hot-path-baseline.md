@@ -23,5 +23,6 @@ Parent: [模块地图](../map.md) · [原规格](01-decision-kernel-architecture
 ## 实施记录
 
 目标 Debian 11 / ext4 完成一次单轮验收和二十轮固定负载量测，取得分段耗时与串行吞吐。
-独立 MarketFeed / Engine 角色、实时 Book 到候选、真实订单报文端点和队列水位仍缺本负载证据，
-工单保留在 Frontier。参见[量测记录与复跑命令](../hot-path-baseline.md)。
+另一台 Ubuntu 24.04 / ext4 目标机通过 OKX BTC-USDT 原始 WebSocket 行情到规范 Book 的验收，
+并通过文件 RawIngress 回读。独立 Engine 角色、实时 Book 到候选、真实订单报文端点和队列水位
+仍缺同一负载的证据，工单保留在 Frontier。参见[量测记录与复跑命令](../hot-path-baseline.md)。

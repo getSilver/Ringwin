@@ -1,5 +1,29 @@
 # 02 Linux 热路径量测记录
 
+## OKX 原始行情目标机验收（2026-12-02）
+
+在 `163.47.135.143` 的 Ubuntu 24.04 / Linux 6.8.0-31-generic / x86_64 上执行。状态与制品位于 `/dev/vda1` 的 ext4，6 个逻辑 CPU（Xeon E5-2697 v3），3914 MiB 内存。Python 3.12.3 和隔离目录中的 websockets 15.0.1 运行单订阅、单 scanner worker，使用公开接口。
+
+从 OKX 公开 REST 接口取得 BTC-USDT SPOT 品种规则，经现有 Zig scanner discovery 生成绑定。随后订阅 `wss://ws.okx.com/ws/v5/public` 的 `books`，在 09:47:52.860–09:48:02.759 UTC 处理 **1 帧快照和 99 帧增量**。逐帧核对原文 SHA-256 与 worker 的 RawIngress 摘要，100 帧均返回健康且有规范深度。关闭 worker 后重新打开文件 DurableStore，审计读到 102 条完整捕获（含元数据和订阅确认）、205 条持久记录，且末帧原文与摘要一致。无不完整尾部。
+
+| 量测区间 | 样本数 | p50（ms） | p99（ms） | p99.9（ms） |
+| --- | ---: | ---: | ---: | ---: |
+| 用户态 WebSocket 收到完整帧至规范 Book 响应 | 100 | 20.132 | 26.920 | 41.397 |
+| WebSocket recv 阻塞等待 | 100 | 79.512 | 85.129 | 85.563 |
+
+窗口 9.919 s，吞吐 10.08 行情帧/s。第一行包含 Python 分类、worker pipe、RawIngress 文件同步提交、规范化、Book 投影与响应编码。第二行含上游推送节奏。100 帧的 p99.9 为样本最大值。此次串行采集没有量测队列水位，量测止于 scanner 的规范 Book 响应。先前 Debian 上的模拟订单基线使用独立负载，两次结果各自保留端点与机器身份。
+
+Zig `0.17.0-dev.315+5b647b792`，目标 `x86_64-linux-gnu`、`ReleaseSafe`，64 MiB 链接栈，目标进程栈上限 512 MiB。部署归档对应 `7aae4e43f74f3c1da0c3c90a0e10e191ace45234`，SHA-256 为 `7733336c30d06dea7e1d86b9de921d118da08cc4f36f1abe17119e73ed00b8b9`。scanner ELF SHA-256 为 `a6651a8d53a85b5321b9cdd62467d32527f7cf77c6cd9e982023e259491bd4cf`。
+
+```sh
+python tools/zig-entry.py build-exe src/runtime/scanner_market_node.zig -target x86_64-linux-gnu -O ReleaseSafe --stack 67108864 '-femit-bin=.scratch/build/scanner-market'
+ulimit -s 524288
+python3 tools/measure-raw-market.py .scratch/build/scanner-market .scratch/build/okx-raw-evidence --frames 100
+.scratch/build/scanner-market "$PWD/.scratch/build/okx-raw-evidence/raw" 2
+```
+
+完整归档与逐帧数据保存在本地 `.scratch/build/hot-path/raw-evidence.tar.gz` 和 `.scratch/build/hot-path/raw-samples.jsonl`。归档 SHA-256 为 `37776ad357bea15a007656704116037c191a5abc5193d2c149c2bd6d6061d102`。目标机保留 `/tmp/rwraw.25T75f/evidence-live`。
+
 ## 目标 Linux 复跑（2026-12-02）
 
 通过 SSH 在 `8.133.180.119` 的私有目录 `/tmp/rw02.zZE5oS` 执行。目标为 Debian 11 / Linux 5.10.0-15-amd64 / x86_64，状态和 ELF 均落在 `/dev/vda1` 的 ext4。机器为 Intel(R) Xeon(R) Platinum，2 个逻辑 CPU，1740 MiB 内存，无 swap。以 root 控制现有 role，栈上限 512 MiB。Python 3.9.2、SQLite 3.34.1、cryptography 44.0.3，Python 依赖仅放在本次目录。
