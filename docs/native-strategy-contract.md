@@ -92,3 +92,26 @@ Book 策略使用 Writer 的归档段与活动段，从完整已提交历史逐�
 IntentSequence，恢复阶段抑制候选提交。实时与重放从同一已提交状态取价。缺失历史、提交边界或持久发布绑定时拒绝恢复。
 当前每个 Writer 可绑定一个 Book 原生策略。恢复沿用 Web 保存的不可变 ConfigVersion 绑定，Writer 复核日志中的发布、
 定义和配置版本。现有权威节点嵌入端消费签名发布绑定，模拟执行路径消费 Writer 的已提交命令并提交回报。
+
+## Linux Engine 与 Web 绑定
+
+正式 Engine 通过 `engine.json` 的 `native_strategy` 选择已有 StrategyInstance。字段为
+`{"identity":9,"shard":1}`，identity 对应已提交的部署归属。此配置要求 `recovery_sources`，
+同一 Engine 配置选择一个原生实例或 Python StrategyHost。Engine 从状态目录读取 32 字节的
+`native-control.key`，并从实际运行映像计算 SHA-256。文件按现有节点权限配置交付。
+
+监督器向 Web 提供原有 `--engine-authority-fd`，通过 `relay_engine_strategy(..., native=True)`
+转发有界 `T` 帧。共享 Engine 连接上的其他命令使用同一把锁串行化完整请求和回复。
+未显式启用原生转发时保留现有的只读和配对审批权限。Web 启动参数 `--native-strategy-config`
+指向 JSON 配置，包含 `release_root`、`version_root`、`release_records`、`release_key`、
+`control_key`、`native_inventory`、`shard` 和 `placement`。placement 包含
+`decision_domain`、`portfolio_identity`、`scopes`、`risk_budget`，与节点预先配置的部署归属一致。
+control_key 指向与 Engine 同一份控制密钥的受限副本。
+
+先由原有签名 ReleaseArtifact 发布流程安装不可变制品，并从 `current/ringwin` 启动 role。
+Web 读取发布记录并复核签名、包摘要和安装字节，Engine 再复核实际运行映像、编译清单与部署归属。
+Web 将绑定、状态、启停和恢复请求交给 Engine 内的同一 Writer。正式原生入口在一个 Writer 回合内
+持久提交并应用激活屏障。Venue 恢复完成前拒绝原生请求。暂停挂单关闭后，Writer 从当前 OMS 与对账
+状态提交生命周期进度。Engine 重启后撤销旧激活，Web 恢复记录后须再次显式 EnableTrading。
+
+此入口支持已发布的 Book 原生实例及其生命周期。制品发布仍由现有节点发布流程负责，静态换代仍经节点发布与重启。

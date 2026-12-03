@@ -483,7 +483,7 @@ class InstanceManager:
             package.require(self.source.authority is not None, "native node authority unavailable")
             package.require(identity in self._hosts, "instance is not running")
             self._require_idle(identity, allow_transition=command["kind"] == "kill_switch")
-            record = self._records[identity]
+            record, host = self._records[identity], self._hosts[identity]
             package.require(command["target_identity"] == int(record["binding"]["decision_domain"], 16), "command target mismatch")
             enabling = command["kind"] == "enable_trading"
             package.require(not enabling or record["status"] == "Ready", "instance is not Ready")
@@ -496,10 +496,13 @@ class InstanceManager:
                     envelope=control_plane.sign_command(command, key).hex(), evidence=dict(record["evidence"],
                         cursor=self._hosts[identity]["cursor"], next_input_batch=self._hosts[identity]["next_input_batch"])))
                 if enabling:
-                    ack, outputs = self._exchange(identity, result["host_command"])
-                    package.require(not outputs, "activation barrier produced output")
-                    result = self.source.authority.request(dict(operation="applied", strategy_identity=identity,
-                        cursor=ack["cursor"]))
+                    if host.get("native") and "host_command" not in result:
+                        host["cursor"] = result["cursor"]
+                    else:
+                        ack, outputs = self._exchange(identity, result["host_command"])
+                        package.require(not outputs, "activation barrier produced output")
+                        result = self.source.authority.request(dict(operation="applied", strategy_identity=identity,
+                            cursor=ack["cursor"]))
                     package.require(result["trading_authorized"] is True, "native activation was not applied")
                     record = dict(record, status="Trading", trading_authorized=True, authority=result, reason="")
                     if self._monitor is None:
@@ -1165,6 +1168,7 @@ class InstanceManager:
         result = self.source.authority.request(dict(operation="native_prepare", strategy_identity=identity,
             definition_identity=binding["definition_identity"], config_json=binding["config_json"],
             config_version=binding["config_version"], release_identity=release_identity,
+            decision_domain=binding["decision_domain"], portfolio_identity=binding["portfolio_identity"],
             scopes=binding["scopes"], **build))
         result["host_generation"] = generation
         self._hosts[identity] = dict(native=True, cursor=result["cursor"], next_input_batch=1)

@@ -15,6 +15,7 @@ import threading
 import time
 
 import owner_session
+from control_plane_node import relay_engine_strategy as relay_strategy_reads
 
 
 def receive(stream, size):
@@ -25,24 +26,6 @@ def receive(stream, size):
             raise EOFError("authority connection closed")
         data.extend(part)
     return data
-
-
-def relay_strategy_reads(web, engine, *, pair_approval=False):
-    commands = (b"P", b"Q") if pair_approval else (b"P",)
-    try:
-        while True:
-            header = receive(web, 5)
-            size, = struct.unpack("<I", header[1:])
-            if header[0:1] not in commands or not 0 < size <= 256 * 1024:
-                raise ValueError("invalid strategy query")
-            engine.sendall(header + receive(web, size))
-            reply = receive(engine, 4)
-            size, = struct.unpack("<I", reply)
-            if not 0 < size <= 256 * 1024:
-                raise ValueError("invalid strategy reply")
-            web.sendall(reply + receive(engine, size))
-    except (EOFError, OSError, ValueError):
-        web.close()
 
 
 @contextlib.contextmanager

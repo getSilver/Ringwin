@@ -22,7 +22,7 @@ pub const Role = enum { engine, market_feed, execution_gateway, telemetry, contr
 pub const Phase = enum { stopped, starting, ready, recovering, trading, draining, forced_stop, failed };
 pub const RolePhase = enum { stopped, starting, ready, recovering, draining, forced_stop, failed };
 pub const Venue = enum { simulated };
-pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', recover_venue = 'U', query_snapshot = 'X', dispatch_evidence = 'V', dispatch_committed = 'W', take_order_query = 'J', order_query_evidence = 'H', order_confirmation_evidence = 'N', query_committed_order = 'Z', settle_order_query = 'K' };
+pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', native_strategy_request = 'T', recover_venue = 'U', query_snapshot = 'X', dispatch_evidence = 'V', dispatch_committed = 'W', take_order_query = 'J', order_query_evidence = 'H', order_confirmation_evidence = 'N', query_committed_order = 'Z', settle_order_query = 'K' };
 pub const Status = enum(u8) { hello = 'H', ready = 'R', risk_enabled = 'A', draining = 'G', stopped = 'T', forced_stop = 'F', failed = 'X', recovery_only = 'V' };
 
 pub const BoundedQueue = struct {
@@ -293,11 +293,11 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
     const generation = if (state_dir) |dir| try advanceGeneration(init.io, dir) else startup.fixture_generation;
     if (generation == 0) return error.InvalidRoleConfiguration;
     var live_engine = if (role == .engine and state_dir != null)
-        try production_engine.Engine.open(init, state_dir.?, startup.state_dir)
+        try production_engine.Engine.open(init, state_dir.?, startup.state_dir, generation)
     else
         null;
     defer if (live_engine) |engine| {
-        if (engine.host != null) production_engine.revokeHosts(engine.owner) catch |err|
+        if (engine.host != null or engine.native != null) production_engine.revokeHosts(engine.owner) catch |err|
             std.log.err("strategy_host_revoke: {s}", .{@errorName(err)});
         engine.close(init);
     };
@@ -494,8 +494,8 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                     else => return error.InvalidRoleTransition,
                 }
             },
-            .read_strategy_authority, .mutate_pair_approval => {
-                const active_engine = live_engine orelse return error.EngineUnavailable;
+            .read_strategy_authority, .mutate_pair_approval, .native_strategy_request => {
+                const active_engine = if (live_engine) |*current| current else return error.EngineUnavailable;
                 const size = try readFrameInt(&stream, init.io, u32);
                 if (size == 0 or size > production_engine.max_authority_bytes) return error.InvalidAuthorityFrame;
                 const request = try init.gpa.alloc(u8, size);
@@ -505,6 +505,8 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                     active_engine.readAuthority(init.gpa, request)
                 else if (draining)
                     error.EngineDraining
+                else if (command == .native_strategy_request)
+                    active_engine.nativeRequest(init.gpa, request)
                 else
                     production_engine.changePairApproval(active_engine.owner, init.gpa, request)) catch |err|
                     try std.json.Stringify.valueAlloc(init.gpa, .{ .@"error" = @errorName(err) }, .{});

@@ -1,6 +1,6 @@
 """Run the existing authenticated Web control plane with configured public scanning."""
 import argparse
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import getpass
 import json
 import os
@@ -8,8 +8,11 @@ from pathlib import Path
 import secrets
 import socket
 import struct
+import subprocess
 import threading
 
+import release_lifecycle
+import strategy_instance
 import strategy_package
 
 from control_plane import CommandServer
@@ -21,46 +24,80 @@ DEFAULT_PROJECTION_PROBE = Path(__file__).resolve().parents[1] / "zig-out" / "bi
     "ringwin-control-projection.exe" if os.name == "nt" else "ringwin-control-projection")
 
 
+def _receive(stream, size):
+    result = bytearray()
+    while len(result) < size:
+        chunk = stream.recv(size - len(result))
+        if not chunk:
+            raise OSError("engine authority disconnected")
+        result.extend(chunk)
+    return result
+
+
+def relay_engine_strategy(web, engine, *, pair_approval=False, native=False, engine_lock=None):
+    """Forward only supervisor-authorized framed operations on the Engine connection."""
+    commands = {b"P"}
+    if pair_approval:
+        commands.add(b"Q")
+    if native:
+        commands.add(b"T")
+    limit = EngineStrategyAuthority.max_frame_bytes
+    try:
+        while True:
+            header = _receive(web, 5)
+            size, = struct.unpack("<I", header[1:])
+            if bytes(header[:1]) not in commands or not 0 < size <= limit:
+                raise ValueError("invalid strategy request")
+            frame = header + _receive(web, size)
+            with engine_lock if engine_lock is not None else nullcontext():
+                engine.sendall(frame)
+                reply = _receive(engine, 4)
+                size, = struct.unpack("<I", reply)
+                if not 0 < size <= limit:
+                    raise ValueError("invalid strategy response")
+                payload = _receive(engine, size)
+            web.sendall(reply + payload)
+    except (OSError, ValueError):
+        web.close()
+
+
 class EngineStrategyAuthority:
     """Use the bounded engine authority relay supplied by the node supervisor."""
 
     max_frame_bytes = 256 * 1024
 
-    def __init__(self, stream):
-        self.stream = stream
-        stream.settimeout(3)
-        self.lock = threading.Lock()
+    native_operations = ("native_prepare", "native_catchup", "control", "status", "fault", "restart")
 
-    def receive(self, size):
-        result = bytearray()
-        while len(result) < size:
-            chunk = self.stream.recv(size - len(result))
-            if not chunk:
-                raise OSError("engine authority disconnected")
-            result.extend(chunk)
-        return result
+    def __init__(self, stream, *, native=False):
+        self.stream = stream
+        self.native = native
+        stream.settimeout(30 if native else 3)
+        self.lock = threading.Lock()
 
     def request(self, value):
         operation = value.get("operation")
         mutations = ("approve_pair", "revoke_pair")
         receipts = ("pair_approval_status", "pair_revocation_status")
-        strategy_package.require(operation in ("pair_trading_list", "strategy_instances", "pair_authorization_version")
+        native = self.native and operation in self.native_operations
+        strategy_package.require(native or operation in ("pair_trading_list", "strategy_instances", "pair_authorization_version")
                                  or operation in mutations + receipts,
                                  "engine strategy operation unavailable")
         data = strategy_package.canonical(value)
         strategy_package.require(len(data) <= self.max_frame_bytes, "engine request too large")
         with self.lock:
             try:
-                command = b"Q" if operation in mutations else b"P"
+                command = b"T" if native else b"Q" if operation in mutations else b"P"
                 self.stream.sendall(command + struct.pack("<I", len(data)) + data)
-                size, = struct.unpack("<I", self.receive(4))
+                size, = struct.unpack("<I", _receive(self.stream, 4))
                 if not 0 < size <= self.max_frame_bytes:
                     raise OSError("invalid engine response size")
-                result = json.loads(self.receive(size))
+                result = json.loads(_receive(self.stream, size))
                 if type(result) is not dict:
                     raise OSError("invalid engine response")
                 if set(result) == {"error"} and type(result["error"]) is str:
                     error = result["error"]
+                elif native:
+                    return result
                 elif operation == "strategy_instances":
                     if set(result) != {"instances"} or type(result["instances"]) is not list:
                         raise OSError("invalid engine strategy instances")
@@ -97,8 +134,8 @@ def open_node_web(*, directory, ui_path, port, projection, command_server, relea
     """Open the Web control plane. The node drives committed input via app.instance_manager."""
     if instance_source is not None and instance_source.authority is None:
         raise ValueError("strategy instance access requires node authority")
-    if (release_manager is None) != (lifecycle_outbox is None):
-        raise ValueError("strategy release management requires a lifecycle outbox")
+    if lifecycle_outbox is not None and release_manager is None:
+        raise ValueError("lifecycle outbox requires strategy release management")
 
     with ExitStack() as cleanup:
         cleanup.callback(command_server.close)
@@ -121,6 +158,24 @@ def open_node_web(*, directory, ui_path, port, projection, command_server, relea
             yield app, server
 
 
+def native_strategy_services(path, authority):
+    config = json.loads(path.read_bytes())
+    strategy_package.fields(config, {"release_root", "version_root", "release_records", "release_key",
+                                     "control_key", "native_inventory", "shard", "placement"})
+    key = Path(config["control_key"]).read_bytes()
+    signing_key = Path(config["release_key"]).read_bytes()
+    strategy_package.require(len(key) == len(signing_key) == 32, "invalid strategy signing key length")
+    inventory = json.loads(Path(config["native_inventory"]).read_bytes())
+    applier = release_lifecycle.FilesystemApplier(config["version_root"],
+                                                lambda command: subprocess.run(command, check=True))
+    releases = release_lifecycle.ReleaseManager(config["release_root"], config["version_root"],
+        config["release_records"], signing_key, lambda artifact: False, applier,
+        strategy_policy={"native_build": inventory})
+    source = strategy_instance.CandidateSource(shard=config["shard"], **config["placement"],
+                                               batches=(), authority=authority)
+    return releases, source, key
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
@@ -132,9 +187,11 @@ def main():
                         help="Supervisor-provided relay for engine strategy queries and pair approval changes")
     parser.add_argument("--engine-pair-approval", action="store_true",
                         help="Use a supervisor relay authorized to forward pair approval and revocation frames")
+    parser.add_argument("--native-strategy-config", type=Path,
+                        help="Installed native release and placement configuration for a strategy-enabled relay")
     args = parser.parse_args()
-    if args.engine_pair_approval and args.engine_authority_fd is None:
-        parser.error("--engine-pair-approval requires --engine-authority-fd")
+    if (args.engine_pair_approval or args.native_strategy_config) and args.engine_authority_fd is None:
+        parser.error("strategy mutations require --engine-authority-fd")
     args.directory.mkdir(parents=True, exist_ok=True)
     core_directory = args.core_directory or args.directory
     if not core_directory.is_dir():
@@ -147,11 +204,13 @@ def main():
                 parser.error("--engine-authority-fd requires Unix sockets")
             stream = cleanup.enter_context(socket.socket(
                 socket.AF_UNIX, socket.SOCK_STREAM, 0, fileno=args.engine_authority_fd))
-            authority = EngineStrategyAuthority(stream)
+            authority = EngineStrategyAuthority(stream, native=args.native_strategy_config is not None)
+        releases, source, key = (native_strategy_services(args.native_strategy_config, authority)
+                                 if args.native_strategy_config else (None, None, secrets.token_bytes(32)))
         _, server = cleanup.enter_context(open_node_web(
             directory=args.directory, ui_path=args.ui, port=args.port, projection=provider,
-            command_server=CommandServer(secrets.token_bytes(32)),
-            engine_strategy_reader=authority.instances if authority else None,
+            command_server=CommandServer(key), release_manager=releases, instance_source=source,
+            engine_strategy_reader=authority.instances if authority and source is None else None,
             engine_strategy_authority=authority if args.engine_pair_approval else None,
             engine_strategy_query=authority.request if authority else None))
         print("Web control plane: http://127.0.0.1:" + str(server.server_port), flush=True)

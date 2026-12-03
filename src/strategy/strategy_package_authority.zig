@@ -80,6 +80,7 @@ pub const Authority = struct {
     last_cursor: u64 = 0,
     reconciliation: ?*const fn (*anyopaque) anyerror!cutover.VenueEvidence = null,
     running_binary_sha256: ?[64]u8 = null,
+    native_generation: ?u64 = null,
     writer: ?*Owner = null,
     native_instance: ?NativeInstance = null,
     native_candidate: ?NativeInstance = null,
@@ -155,7 +156,8 @@ pub const Authority = struct {
                 if (self.shard.active_release != 0 and self.shard.active_release != value.release_identity) return error.StrategyBindingMismatch;
                 const binding = self.shard.strategyAuthority(strategy);
                 if (!binding.strategy_active or binding.strategy_config_version != value.config_version or
-                    binding.host_activation_identity != 0 or self.shard.operational_state.effectiveTradingAuthority()) return error.StrategyBindingMismatch;
+                    binding.host_activation_identity != 0 or (self.shard.operational_state.effectiveTradingAuthority() and
+                    (self.native_generation == null or self.shard.active_release == 0))) return error.StrategyBindingMismatch;
                 if (self.native_instance) |current| {
                     if (!current.sameConfig(instance)) return error.StrategyBindingMismatch;
                 }
@@ -402,7 +404,11 @@ pub const Authority = struct {
             if (command.target_identity != self.decision_domain) return error.WrongDecisionDomain;
             if (command.kind == .enable_trading) {
                 const evidence = value.evidence orelse return error.ReadyEvidenceRequired;
-                if (evidence.cursor != self.shard.authoritativeBarrier() or evidence.host_generation == 0 or evidence.next_input_batch == 0 or self.applied)
+                const ready_cursor = if (self.native_generation != null)
+                    self.writer.?.native_book_pair.?.cursor
+                else
+                    evidence.cursor;
+                if (ready_cursor != self.shard.authoritativeBarrier() or evidence.host_generation == 0 or evidence.next_input_batch == 0 or self.applied)
                     return error.ReadyBarrierMismatch;
                 const strategy = self.shard.strategyAuthority(self.strategy);
                 if (strategy.strategy_config_version != self.config_version or !strategy.strategy_active)
@@ -418,7 +424,7 @@ pub const Authority = struct {
                     try self.shard.nextHostActivationIdentityForStrategy(self.strategy)
                 else
                     strategy.strategy_activation_identity;
-                const session: ipc.Session = .{ .fencing = self.fencing, .shard = self.shard_id, .generation = evidence.host_generation };
+                const session: ipc.Session = .{ .fencing = self.fencing, .shard = self.shard_id, .generation = self.native_generation orelse evidence.host_generation };
                 try self.commit(self.context, .{ .host_activated = .{
                     .strategy_identity = self.strategy,
                     .config_version = self.config_version,
@@ -427,6 +433,15 @@ pub const Authority = struct {
                     .session = session,
                     .state_digest = digest,
                 } });
+                if (self.native_generation != null) {
+                    const applied = try self.writer.?.appliedHostActivation(self.strategy);
+                    const instance = &self.writer.?.native_book_pair.?;
+                    if (applied.authorization.activation_identity != identity or applied.fact_sequence != instance.cursor or
+                        !std.meta.eql(applied.session, session)) return error.ActivationBarrierNotApplied;
+                    instance.activation = identity;
+                    self.applied = true;
+                    return self.status(gpa);
+                }
                 self.bridge = try gateway.Gateway.init(.{
                     .schema_registry = self.schema_registry,
                     .decision_domain = self.decision_domain,

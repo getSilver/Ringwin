@@ -2070,6 +2070,19 @@ pub const TradingShard = struct {
             layer.active and layer.funded and self.activeStrategyForPortfolio(portfolio) and self.fencing_token != 0 and self.risk_lease_atoms > 0;
     }
 
+    pub fn tradingPauseProgress(self: *const TradingShard) ?@import("operational.zig").LifecycleProgress {
+        const state = &self.operational_state;
+        if (state.active_operation_identity == 0 or state.active_operation_kind != .trading_pause or
+            !self.oms.openOrdersClosed() or self.economic_projection.reconciliation_break) return null;
+        return .{
+            .operation_identity = state.active_operation_identity,
+            .target_identity = state.target_identity,
+            .open_orders_closed = true,
+            .reconciliation_complete = true,
+            .position_quantity = self.portfolioPosition().quantity,
+        };
+    }
+
     fn portfolioPosition(self: *const TradingShard) Position {
         return .{ .quantity = self.economic_projection.portfolio.swap.quantity, .open_cost_atoms = self.economic_projection.portfolio.swap.open_cost_atoms };
     }

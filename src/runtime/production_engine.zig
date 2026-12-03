@@ -7,6 +7,8 @@ const trading = @import("../trading/trading_shard.zig");
 const strategy_authority = @import("../strategy/strategy_package_authority.zig");
 const strategy_host = @import("production_strategy_host.zig");
 const Owner = @import("decision_writer.zig").Owner;
+const native_registry = @import("../strategy/native_registry.zig");
+const control = @import("control_channel.zig");
 const pair = @import("../trading/pair_trading_authorization.zig");
 
 pub const max_input_bytes = codec.max_encoded_len - 1;
@@ -29,6 +31,7 @@ const Config = struct {
     deployment_digest: []const u8,
     recovery_sources: []const RecoverySource = &.{},
     strategy_host: ?strategy_host.Config = null,
+    native_strategy: ?struct { identity: u128, shard: u32 } = null,
 };
 
 pub const Engine = struct {
@@ -39,8 +42,14 @@ pub const Engine = struct {
     recovered_sources: u32 = 0,
     config: std.json.Parsed(Config),
     host: ?*strategy_host.Host = null,
+    native: ?*NativeAuthority = null,
 
-    pub fn open(init: std.process.Init, dir: std.Io.Dir, state_path: []const u8) !Engine {
+    const NativeAuthority = struct {
+        authority: strategy_authority.Authority,
+        key: [control.key_len]u8,
+    };
+
+    pub fn open(init: std.process.Init, dir: std.Io.Dir, state_path: []const u8, generation: u64) !Engine {
         var config_buffer: [4097]u8 = undefined;
         const bytes = try dir.readFile(init.io, "engine.json", &config_buffer);
         if (bytes.len == config_buffer.len) return error.InvalidEngineConfiguration;
@@ -48,7 +57,8 @@ pub const Engine = struct {
         errdefer parsed.deinit();
         const config = parsed.value;
         if (config.decision_stream == 0 or config.deployment_digest.len != 64 or
-            (config.strategy_host != null and config.recovery_sources.len == 0))
+            ((config.strategy_host != null or config.native_strategy != null) and config.recovery_sources.len == 0) or
+            (config.strategy_host != null and config.native_strategy != null))
             return error.InvalidEngineConfiguration;
         var digest: [32]u8 = undefined;
         _ = try std.fmt.hexToBytes(&digest, config.deployment_digest);
@@ -71,7 +81,88 @@ pub const Engine = struct {
             engine.sources[engine.source_count] = source;
             engine.source_count += 1;
         }
+        if (config.native_strategy) |native_config| {
+            const shard = try owner.source();
+            const binding = shard.strategyAuthority(native_config.identity);
+            if (native_config.identity == 0 or !binding.strategy_active or shard.strategyFenced(native_config.identity))
+                return error.InvalidNativeStrategyConfiguration;
+            const executable = try std.Io.Dir.cwd().readFileAlloc(init.io, "/proc/self/exe", init.gpa, .limited(256 * 1024 * 1024));
+            defer init.gpa.free(executable);
+            var digest_bytes: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(executable, &digest_bytes, .{});
+            var key_storage: [control.key_len + 1]u8 = undefined;
+            defer std.crypto.secureZero(u8, &key_storage);
+            const key = try dir.readFile(init.io, "native-control.key", &key_storage);
+            if (key.len != control.key_len) return error.InvalidNativeControlKey;
+            const committed_tail = try owner.committedTail();
+            const authority = try init.gpa.create(NativeAuthority);
+            authority.* = .{
+                .key = key[0..control.key_len].*,
+                .authority = .{
+                    .shard = &owner.shard,
+                    .journal = committed_tail,
+                    .context = owner,
+                    .commit = commitStrategyFact,
+                    .writer = owner,
+                    .strategy = native_config.identity,
+                    .config_version = binding.strategy_config_version,
+                    .schema_registry = @import("production_contract.zig").schema_registry_identity,
+                    .decision_domain = shard.decision_domain_identity,
+                    .fencing = shard.fencing_token,
+                    .shard_id = native_config.shard,
+                    .max_outputs = 0,
+                    .running_binary_sha256 = std.fmt.bytesToHex(digest_bytes, .lower),
+                    .native_generation = generation,
+                },
+            };
+            engine.native = authority;
+        }
         return engine;
+    }
+
+    fn commitStrategyFact(context: *anyopaque, payload: trading.CorePayload) !void {
+        const owner: *Owner = @ptrCast(@alignCast(context));
+        const utc: u64 = @intCast(std.Io.Clock.real.now(owner.io).nanoseconds);
+        const now: u64 = @intCast(std.Io.Clock.awake.now(owner.io).nanoseconds);
+        _ = try owner.apply(.{ .core = .{
+            .identity = (try owner.source()).authoritativeBarrier() + 1,
+            .source_time = utc,
+            .receive_time = utc,
+            .wall_time = utc,
+            .monotonic_time = now,
+            .time_presence = .{ .source = true, .receive = true, .wall = true, .monotonic = true },
+            .payload = payload,
+        } });
+    }
+
+    pub fn nativeRequest(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+        const native = self.native orelse return error.NativeStrategyUnavailable;
+        if (self.owner.ingressRecoveryPending()) return error.VenueRecoveryIncomplete;
+        const Request = struct {
+            operation: enum { native_prepare, native_catchup, control, status, fault, restart },
+            strategy_identity: []const u8,
+            definition_identity: []const u8 = "",
+            decision_domain: []const u8 = "",
+            portfolio_identity: []const u8 = "",
+        };
+        const parsed = try std.json.parseFromSlice(Request, gpa, bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const request = parsed.value;
+        const identity = @import("../strategy/native_definition.zig").identity;
+        if (try identity(request.strategy_identity) != native.authority.strategy) return error.StrategyIdentityMismatch;
+        switch (request.operation) {
+            .native_prepare => {
+                const shard = try self.owner.source();
+                const binding = shard.strategyAuthority(native.authority.strategy);
+                if (try identity(request.decision_domain) != shard.decision_domain_identity or
+                    try identity(request.portfolio_identity) != binding.portfolio_identity) return error.StrategyBindingMismatch;
+                const definition = native_registry.find(try identity(request.definition_identity)) orelse return error.NativeDefinitionNotRegistered;
+                if (definition.output != .intent_group) return error.UnsupportedNativeEntrypoint;
+            },
+            .control => if (self.owner.native_book_pair == null) return error.NativeNotReady,
+            else => {},
+        }
+        return native.authority.request(gpa, bytes, &native.key, self.owner.io);
     }
 
     pub fn sourceIndex(self: *const Engine, source: RecoverySource) ?u5 {
@@ -107,6 +198,10 @@ pub const Engine = struct {
 
     pub fn pumpHost(self: *Engine) !void {
         if (self.host) |host| try host.poll(self.owner);
+        if (self.native != null and !self.owner.ingressRecoveryPending()) {
+            if ((try self.owner.source()).tradingPauseProgress()) |progress|
+                try commitStrategyFact(self.owner, .{ .lifecycle_progress = progress });
+        }
     }
 
     pub fn readAuthority(self: *const Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
@@ -116,6 +211,10 @@ pub const Engine = struct {
 
     pub fn close(self: Engine, init: std.process.Init) void {
         if (self.host) |host| host.close(init);
+        if (self.native) |native| {
+            std.crypto.secureZero(u8, &native.key);
+            init.gpa.destroy(native);
+        }
         self.config.deinit();
         init.gpa.destroy(self.owner);
         self.file_store.close(init.io);
