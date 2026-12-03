@@ -7,7 +7,7 @@ const assets_registry = @import("../trading/asset_registry.zig");
 const instruments = @import("../trading/instrument_registry.zig");
 const durable = @import("../persistence/durable_store.zig");
 const execution = @import("../execution/execution_gateway.zig");
-const trading = @import("../trading/trading_shard.zig");
+const venue = @import("../execution/venue_adapter.zig");
 const shard_event = @import("../trading/trading_shard_event.zig");
 const SimulatedVenue = @import("../adapters/simulated/simulated_venue.zig").SimulatedVenue;
 const okx = @import("../adapters/okx/okx_venue_adapter.zig");
@@ -33,8 +33,6 @@ const Config = struct {
 pub const GatewayRole = struct {
     store: durable.LinuxFileAdapter,
     gateway: execution.Gateway,
-    shard: trading.TradingShard,
-    view: trading.TradingShard,
     adapters: [execution.max_routes]SimulatedVenue = undefined,
     accounts: [execution.max_routes]u128 = @splat(0),
     count: usize = 0,
@@ -157,7 +155,17 @@ pub const GatewayRole = struct {
         definitions.count = 1;
         const account = source.origin.account;
         const index = self.routeIndex(account) orelse
-            try self.addRoute(account, member.venue, instrument, capability, assets, definitions);
+            try self.addRoute(.{
+                .environment = .simulation,
+                .venue = member.venue,
+                .exchange_account = account,
+                .adapter_session = capability.adapter_session,
+                .request_capacity = 1,
+                .output_capacity = 1,
+                .asset_definitions = assets,
+                .instrument_definitions = definitions,
+                .native_settlement_atoms = instrument.margin.native_settlement_atoms,
+            }, capability, @enumFromInt(@intFromEnum(instrument.product)));
         const adapter = &self.adapters[index];
         adapter.asset_definitions = assets;
         adapter.instrument_definitions = definitions;
@@ -182,63 +190,40 @@ pub const GatewayRole = struct {
         return adapter.unknownDispatch(first_sequence, source.command.command_id, client_order_id);
     }
 
-    pub fn queryCycleOrder(self: *GatewayRole, io: std.Io, snapshot: []const u8, query: @import("../strategy/strategy_host_gateway.zig").OrderQuery) !canonical.AdapterOutputBatch {
-        const barrier = try self.restoreCommitted(snapshot);
-        if (query.cursor == 0 or query.cursor > barrier) return error.InvalidQueryCursor;
-        const authority = self.shard.strategyAuthority(query.strategy);
-        if (authority.host_activation_identity == 0 or query.cursor < authority.host_activation_fact_sequence)
-            return .{};
-        const command = execution.Gateway.cycleOrderCommand(&self.shard, query.strategy, query.first_sequence, query.intent_sequence) catch |err| switch (err) {
-            error.UnknownCycle, error.UnknownCycleOrder => return .{},
-        };
-        const order = self.shard.oms.orderById(command.order_id) orelse return error.UnknownOrder;
-        if (!(try @import("production_cycle_projection.zig").orderView(&self.shard, order)).queryable) return .{};
-        const index = try self.prepareRoute(command);
-        const capability = self.shard.pairInstrument(order.exchange_account, order.instrument).?.capability.?;
-        if (self.gateway.routes[index].capability.session != capability.adapter_session) return error.StaleQueryRoute;
+    pub fn queryCycleOrder(self: *GatewayRole, io: std.Io, evidence: *const writer.SimulationOrderQuery) !canonical.AdapterOutputBatch {
+        const index = try self.prepareQueryRoute(&evidence.order, evidence.capability);
+        const adapter = &self.adapters[index];
+        adapter.next_event_identity = @max(adapter.next_event_identity, try std.math.add(u64, evidence.ingress_sequence, 1));
         _ = self.setReceiptTimes(io, index);
-        const identity = @max(query.cursor, try std.math.add(u64, order.last_reconciliation_id, 1));
-        if (try self.gateway.queryCycleOrder(&self.shard, query.strategy, query.first_sequence, query.intent_sequence, identity) != .accepted)
+        if (try self.gateway.queryCommittedOrder(&evidence.order, evidence.identity, evidence.venue_order) != .accepted)
             return error.QueryNotAccepted;
-        const batch = (try self.adapters[index].adapter().tryDrain()) orelse return error.MissingVenueResult;
+        self.barrier = evidence.order.barrier;
+        const batch = (try adapter.adapter().tryDrain()) orelse return error.MissingVenueResult;
         self.gateway.observeAdapterOutput(batch);
         return batch;
     }
 
-    /// Close only a durable Unknown supported by the Writer's committed result.
-    pub fn settleCycleQuery(self: *GatewayRole, snapshot: []const u8, query: @import("../strategy/strategy_host_gateway.zig").OrderQuery) !void {
-        const barrier = try self.restoreCommitted(snapshot);
-        if (query.cursor == 0 or query.cursor > barrier) return error.InvalidQueryCursor;
-        const command = execution.Gateway.cycleOrderCommand(&self.shard, query.strategy, query.first_sequence, query.intent_sequence) catch return;
-        self.gateway.reconcileRecoveredDispatch(&self.shard, command.command_id) catch |err| switch (err) {
-            error.UnknownDispatch, error.UnreconciledDispatch => {},
-            else => return err,
-        };
+    pub fn settleCycleQuery(self: *GatewayRole, evidence: *const writer.SimulationOrderConfirmation) !void {
+        if (evidence.order.barrier < self.barrier) return error.InvalidOrderQueryEvidence;
+        try self.gateway.settleCommittedOrder(&evidence.order, evidence.reconciliation);
+        self.barrier = evidence.order.barrier;
     }
 
-    fn restoreCommitted(self: *GatewayRole, snapshot: []const u8) !u64 {
-        const barrier = try trading.TradingShard.restoreSnapshotInto(&self.shard, snapshot);
-        const deployment = self.shard.deployment.header orelse return error.DeploymentConfigurationRequired;
-        if (barrier < self.barrier or !self.shard.deployment.sealed or self.shard.decision_domain_identity == 0 or
-            !std.mem.eql(u8, &deployment.expected_digest, &self.digest)) return error.InvalidDispatchSnapshot;
-        self.barrier = barrier;
-        return barrier;
-    }
-
-    fn prepareRoute(self: *GatewayRole, command: trading.oms.Command) !usize {
-        const account = command.authority.exchange_account;
-        const deployed = self.shard.deployment.account(account) orelse return error.InvalidDispatchSnapshot;
-        if (deployed.environment != .simulation) return error.UnsupportedExecutionEnvironment;
-        const instrument = self.shard.pairInstrument(account, command.instrument) orelse return error.InvalidDispatchSnapshot;
-        const capability = instrument.capability orelse return error.InvalidDispatchSnapshot;
-        try self.shard.copyAccountViewInto(&self.view, account);
-        const index = self.routeIndex(account) orelse
-            try self.addRoute(account, deployed.venue, instrument, capability, self.view.activatedAssets(), self.view.instrument_registry);
-        for (self.shard.canonical_ingress_cursors[0..self.shard.canonical_ingress_cursor_count]) |cursor| {
-            if (cursor.scope.venue == deployed.venue and cursor.scope.account == account and cursor.identity.stream == 1)
-                self.adapters[index].next_event_identity = @max(self.adapters[index].next_event_identity, try std.math.add(u64, cursor.identity.sequence, 1));
-        }
-        return index;
+    fn prepareQueryRoute(self: *GatewayRole, source: *const execution.CommittedCycleOrder, capability: shard_event.CapabilityProfileActivation) !usize {
+        if (source.barrier < self.barrier or capability.instrument != source.command.instrument or
+            capability.exchange_account != source.origin.account or capability.environment != .simulation or
+            capability.venue != source.venue or capability.adapter_session != source.session)
+            return error.InvalidOrderQueryEvidence;
+        const account = source.origin.account;
+        if (self.routeIndex(account)) |index| return index;
+        return self.addRoute(.{
+            .environment = .simulation,
+            .venue = source.venue,
+            .exchange_account = account,
+            .adapter_session = source.session,
+            .request_capacity = 1,
+            .output_capacity = 1,
+        }, capability, @enumFromInt(@intFromEnum(capability.product)));
     }
 
     fn routeIndex(self: *const GatewayRole, account: u128) ?usize {
@@ -271,35 +256,25 @@ pub const GatewayRole = struct {
         std.debug.print("okx_order_body {d} {s} {s}\n", .{ command.identity, encoded.path(), encoded.bytes() });
     }
 
-    fn addRoute(self: *GatewayRole, account: u128, venue: u64, instrument: trading.InstrumentEntry, capability: shard_event.CapabilityProfileActivation, assets: assets_registry.Registry, definitions: instruments.Registry) !usize {
+    fn addRoute(self: *GatewayRole, config: venue.VenueConfig, capability: shard_event.CapabilityProfileActivation, product: canonical.Product) !usize {
         if (self.count == self.adapters.len) return error.GatewayRouteCapacity;
         const index = self.count;
         const adapter = &self.adapters[index];
         adapter.* = .{
             .ioc_fee_atoms = self.ioc_fee_atoms,
             .reducing_ioc_rebate_atoms = self.reducing_ioc_rebate_atoms,
-            .order_observer = if (venue == 1 and self.wire_capture != null) .{
+            .order_observer = if (config.venue == 1 and self.wire_capture != null) .{
                 .context = self,
                 .observe = captureOrder,
             } else null,
         };
         const interface = adapter.adapter();
-        try interface.start(.{
-            .environment = .simulation,
-            .venue = venue,
-            .exchange_account = account,
-            .adapter_session = capability.adapter_session,
-            .request_capacity = 1,
-            .output_capacity = 1,
-            .asset_definitions = assets,
-            .instrument_definitions = definitions,
-            .native_settlement_atoms = instrument.margin.native_settlement_atoms,
-        });
+        try interface.start(config);
         try self.gateway.add(.{
-            .account = account,
+            .account = config.exchange_account,
             .adapter = interface,
-            .venue_identity = venue,
-            .supported_products = execution.productMask(@enumFromInt(@intFromEnum(instrument.product))),
+            .venue_identity = config.venue,
+            .supported_products = execution.productMask(product),
             .capability = .{
                 .version = capability.version,
                 .rules_version = capability.rules_version,
@@ -313,7 +288,7 @@ pub const GatewayRole = struct {
                 .supports_market_protection = capability.supports_market_protection,
             },
         });
-        self.accounts[index] = account;
+        self.accounts[index] = config.exchange_account;
         self.count += 1;
         return index;
     }

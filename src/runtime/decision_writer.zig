@@ -8,6 +8,7 @@ const journal = @import("../persistence/journal.zig");
 const trading = @import("../trading/trading_shard.zig");
 const canonical = @import("../model/canonical_event.zig");
 const execution = @import("../execution/execution_gateway.zig");
+const shard_event = @import("../trading/trading_shard_event.zig");
 const raw_ingress = @import("../persistence/raw_ingress.zig");
 const history = @import("../persistence/business_history.zig");
 const snapshot_codec = @import("../persistence/snapshot_codec.zig");
@@ -35,6 +36,24 @@ pub const DispatchGroup = struct {
     } = @splat(null),
 };
 pub const max_dispatch_handoff_bytes = snapshot_codec.maxBareSize(DispatchGroup);
+
+pub const SimulationOrderQuery = struct {
+    order: execution.CommittedCycleOrder,
+    capability: shard_event.CapabilityProfileActivation,
+    identity: u64,
+    ingress_sequence: u64,
+    venue_order: ?canonical.VenueOrderRef,
+};
+
+pub const SimulationOrderConfirmation = struct {
+    order: execution.CommittedCycleOrder,
+    reconciliation: execution.OrderReconciliation,
+};
+
+pub const max_order_query_handoff_bytes = @max(
+    snapshot_codec.maxBareSize(SimulationOrderQuery),
+    snapshot_codec.maxBareSize(SimulationOrderConfirmation),
+);
 
 pub const PrivateRecoveryBoundary = struct {
     schema: u16 = 1,
@@ -1057,10 +1076,7 @@ pub const Owner = struct {
     /// Export the selected outbox rows and their current source facts from one
     /// durable cutoff. The transaction scratch is idle during this Writer turn.
     pub fn committedSimulationDispatch(self: *Owner, ids: []const u64, destination: []u8) ![]const u8 {
-        const shard = try self.source();
-        if (self.hasPendingCheckpoint() or self.ingressRecoveryPending() or !shard.deployment.sealed or
-            shard.authoritativeBarrier() != self.decision_journal.last_sequence)
-            return error.DecisionLogUnavailable;
+        const shard = try self.simulationHandoffSource();
         var group: DispatchGroup = .{
             .stream = self.stream.id,
             .domain = shard.decision_domain_identity,
@@ -1078,6 +1094,95 @@ pub const Owner = struct {
         return bytes;
     }
 
+    fn simulationHandoffSource(self: *const Owner) !*const trading.TradingShard {
+        const shard = try self.source();
+        if (self.hasPendingCheckpoint() or self.ingressRecoveryPending() or !shard.deployment.sealed or
+            shard.authoritativeBarrier() != self.decision_journal.last_sequence or shard.decision_stream_identity != self.stream.id)
+            return error.DecisionLogUnavailable;
+        return shard;
+    }
+
+    fn simulationCycleOrder(
+        self: *const Owner,
+        shard: *const trading.TradingShard,
+        command: trading.oms.Command,
+        cursor: u64,
+    ) !struct { order: trading.oms.Order, source: execution.CommittedCycleOrder, capability: shard_event.CapabilityProfileActivation } {
+        const barrier = shard.authoritativeBarrier();
+        if (cursor == 0 or cursor > barrier) return error.InvalidQueryCursor;
+        const order = shard.oms.orderById(command.order_id) orelse return error.UnknownOrder;
+        const account = shard.deployment.account(order.exchange_account) orelse return error.UnknownAccount;
+        const instrument = shard.pairInstrument(order.exchange_account, order.instrument) orelse return error.UnknownOmsInstrument;
+        const capability = instrument.capability orelse return error.InvalidOrderQueryEvidence;
+        if (account.environment != .simulation or capability.environment != .simulation or capability.venue != account.venue or
+            capability.exchange_account != order.exchange_account or capability.instrument != order.instrument or
+            shard.deployment.owner(order.exchange_account, order.instrument) != shard.decision_domain_identity or
+            !shard.deployment.ownsPortfolio(shard.decision_domain_identity, order.portfolio) or
+            command.authority.exchange_account != order.exchange_account or command.authority.virtual_portfolio != order.portfolio or
+            command.instrument != order.instrument or command.strategy_instance != order.strategy_instance or
+            !std.meta.eql(command.client_order_id, order.client_order_id))
+            return error.InvalidOrderQueryEvidence;
+        var wire_client_order_id: ?canonical.ClientOrderId = null;
+        for (shard.dispatch_ingress_history[0..shard.dispatch_ingress_history_count]) |receipt| {
+            const body = receipt.body;
+            if (body.command != command.command_id or body.account != order.exchange_account or body.venue != account.venue or
+                body.state == .not_sent or body.client_order_id.len == 0) continue;
+            if (wire_client_order_id) |earlier|
+                if (!std.meta.eql(earlier, body.client_order_id)) return error.InvalidOrderQueryEvidence;
+            wire_client_order_id = body.client_order_id;
+        }
+        return .{
+            .order = order,
+            .capability = capability,
+            .source = .{
+                .origin = .{ .decision_stream = self.stream.id, .account = order.exchange_account, .portfolio = order.portfolio },
+                .barrier = barrier,
+                .cursor = cursor,
+                .command = command,
+                .wire_client_order_id = wire_client_order_id,
+                .venue = account.venue,
+                .session = capability.adapter_session,
+            },
+        };
+    }
+
+    pub fn committedSimulationOrderQuery(self: *const Owner, query: host_gateway.OrderQuery) !?SimulationOrderQuery {
+        const shard = try self.simulationHandoffSource();
+        const command = shard.cycleOrderCommand(query.strategy, query.first_sequence, query.intent_sequence) catch return null;
+        const cycle = try self.simulationCycleOrder(shard, command, query.cursor);
+        if (!(try @import("production_cycle_projection.zig").orderView(shard, cycle.order)).queryable) return null;
+        return .{
+            .order = cycle.source,
+            .capability = cycle.capability,
+            .identity = @max(query.cursor, try std.math.add(u64, cycle.order.last_reconciliation_id, 1)),
+            .ingress_sequence = simulationIngressSequence(shard, cycle.source.venue, cycle.order.exchange_account),
+            .venue_order = try execution.Gateway.cycleVenueOrder(shard, cycle.order, cycle.source.venue),
+        };
+    }
+
+    pub fn committedSimulationOrderConfirmation(self: *const Owner, query: host_gateway.OrderQuery) !?SimulationOrderConfirmation {
+        const shard = try self.simulationHandoffSource();
+        // The strategy can close its cycle before the Gateway receives the Writer's confirmation.
+        const command = for (shard.oms.command_history[0..shard.oms.command_history_count]) |original| {
+            if (original.operation == .place and original.strategy_instance == query.strategy and
+                original.intent_sequence == query.intent_sequence and original.authority.cycle.identity == query.first_sequence)
+                break original;
+        } else return null;
+        const cycle = try self.simulationCycleOrder(shard, command, query.cursor);
+        const result = execution.OrderReconciliation.fromOrder(cycle.order);
+        if (result.status == .unresolved) return null;
+        return .{ .order = cycle.source, .reconciliation = result };
+    }
+
+    fn simulationIngressSequence(shard: *const trading.TradingShard, venue: canonical.VenueIdentity, account: u128) u64 {
+        var sequence: u64 = 0;
+        for (shard.canonical_ingress_cursors[0..shard.canonical_ingress_cursor_count]) |cursor| {
+            if (cursor.scope.venue == venue and cursor.scope.account == account and cursor.identity.stream == 1)
+                sequence = @max(sequence, cursor.identity.sequence);
+        }
+        return sequence;
+    }
+
     fn simulatedCommandEvidence(self: *Owner, shard: *const trading.TradingShard, id: u64) ?SimulationDispatchEvidence {
         const outbox_command = shard.oms.findCommand(id) orelse return null;
         const account = outbox_command.authority.exchange_account;
@@ -1092,17 +1197,12 @@ pub const Owner = struct {
         const evidence = execution.CommittedCommand.fromAccount(account_view, outbox_command, true) catch return null;
         if (evidence.origin.decision_stream != self.stream.id or evidence.history_origin.decision_stream != self.stream.id)
             return null;
-        var ingress_sequence: u64 = 0;
-        for (shard.canonical_ingress_cursors[0..shard.canonical_ingress_cursor_count]) |cursor| {
-            if (cursor.scope.venue == deployed.venue and cursor.scope.account == account and cursor.identity.stream == 1)
-                ingress_sequence = @max(ingress_sequence, cursor.identity.sequence);
-        }
         const registry = account_view.activatedAssets();
         var result: SimulationDispatchEvidence = .{
             .source = evidence,
             .assets = @splat(null),
             .venue = deployed.venue,
-            .ingress_sequence = ingress_sequence,
+            .ingress_sequence = simulationIngressSequence(shard, deployed.venue, account),
         };
         for (registry.entries[0..registry.count], 0..) |entry, index| result.assets[index] = entry;
         return result;

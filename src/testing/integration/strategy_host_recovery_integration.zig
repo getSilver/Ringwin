@@ -223,7 +223,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, value, "--routed-dual-ioc-only"))
             return @import("production_dual_ioc_integration.zig").run(init, python, script);
         if (std.mem.eql(u8, value, "--ioc-recovery-only"))
-            return runCycleRecovery(init, python, .reconciling, .keep, .ioc_failure);
+            return runIocRecovery(init, python);
         if (std.mem.eql(u8, value, "--formal-ioc-query-only"))
             return @import("production_dual_ioc_integration.zig").runQuery(init, python, null);
         if (std.mem.eql(u8, value, "--routed-ioc-query-only"))
@@ -618,6 +618,20 @@ fn publishFeeFixture(io: std.Io, path: []const u8, revisions: []const []const u8
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = writer.buffered() });
 }
 
+fn runIocRecovery(init: std.process.Init, python: []const u8) !void {
+    const Runner = struct {
+        fn run(process: std.process.Init, executable: []const u8, failure: *?anyerror) void {
+            runCycleRecovery(process, executable, .reconciling, .keep, .ioc_failure) catch |err| {
+                failure.* = err;
+            };
+        }
+    };
+    var failure: ?anyerror = null;
+    const thread = try std.Thread.spawn(.{ .stack_size = 512 * 1024 * 1024 }, Runner.run, .{ init, python, &failure });
+    thread.join();
+    if (failure) |err| return err;
+}
+
 fn runCycleRecovery(init: std.process.Init, python: []const u8, phase: CyclePhase, transition: CycleTransition, scenario: CycleScenario) !void {
     const expired = scenario == .downtime;
     const loss = scenario == .loss;
@@ -633,7 +647,7 @@ fn runCycleRecovery(init: std.process.Init, python: []const u8, phase: CyclePhas
     const script = "python/test_strategy_cycle_recovery.py";
     var path_buffer: [2048]u8 = undefined;
     var cwd_buffer: [1024]u8 = undefined;
-    const cwd = cwd_buffer[0..try std.Io.Dir.cwd().realPath(init.io, &cwd_buffer)];
+    const cwd = cwd_buffer[0..try std.Io.Dir.cwd().realPathFile(init.io, ".", &cwd_buffer)];
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/.scratch/build/task09b-store-{d}", .{ cwd, std.Io.Clock.real.now(init.io).nanoseconds });
     const adapter = try init.gpa.create(durable.LinuxFileAdapter);
     defer init.gpa.destroy(adapter);
@@ -1428,19 +1442,27 @@ fn resolveIocRejection(input: *CycleIngress, gateway: *@import("../../execution/
     const canonical = @import("../../model/canonical_event.zig");
     const shard = &input.owner.shard;
     const order = shard.oms.orderById(2).?;
-    try std.testing.expectError(error.UnreconciledDispatch, gateway.reconcileRecoveredDispatch(shard, 2));
-    try std.testing.expectEqual(.accepted, try gateway.queryCycleOrder(shard, 9, 1, 2, 3));
+    const query: @import("../../strategy/strategy_host_gateway.zig").OrderQuery = .{
+        .strategy = 9,
+        .first_sequence = 1,
+        .intent_sequence = 2,
+        .cursor = shard.authoritativeBarrier(),
+    };
+    try std.testing.expectEqual(null, try input.owner.committedSimulationOrderConfirmation(query));
+    const view = (try input.owner.committedSimulationOrderQuery(query)) orelse return error.MissingQueryEvidence;
+    try std.testing.expectEqual(.accepted, try gateway.queryCommittedOrder(&view.order, view.identity, view.venue_order));
     try std.testing.expectEqualDeep(canonical.OrderReconciliationRequest{
-        .identity = 3,
+        .identity = view.identity,
         .exchange_account = 30,
         .order = order.id,
+        .client_order_id = gateway.dispatchClientOrderIdFromShard(shard, 2).?,
     }, adapter.query.?);
     try std.testing.expectEqual(@as(usize, 0), adapter.sends);
     var evidence = fixture.reconciliationEvidence(61, 5, order.id, 102, order.revision);
     evidence.scope.exchange_account = 30;
     evidence.scope.from_utc_ns = order.created_at_utc_ns;
     var resolved = fixture.canonicalAt(61, 5, .{ .order_reconciliation_result = .{
-        .identity = 3,
+        .identity = view.identity,
         .order = order.id,
         .revision = order.revision,
         .complete = true,
@@ -1459,9 +1481,9 @@ fn resolveIocRejection(input: *CycleIngress, gateway: *@import("../../execution/
     adapter.pending = results;
     try drainCycleAdapter(input, gateway);
     try std.testing.expectEqual(.rejected, shard.oms.orderById(2).?.state);
-    try std.testing.expectError(error.StaleOrderQuery, gateway.queryCycleOrder(shard, 9, 1, 2, 3));
-    try gateway.reconcileRecoveredDispatch(shard, 2);
-    try std.testing.expectEqual(@as(u64, 3), gateway.uncertain_dispatches[0].reconciliation_id);
+    const confirmation = (try input.owner.committedSimulationOrderConfirmation(query)) orelse return error.MissingQueryConfirmation;
+    try gateway.settleCommittedOrder(&confirmation.order, confirmation.reconciliation);
+    try std.testing.expectEqual(view.identity, gateway.uncertain_dispatches[0].reconciliation_id);
 }
 
 fn drainCycleAdapter(input: *CycleIngress, gateway: *@import("../../execution/execution_gateway.zig").Gateway) !void {

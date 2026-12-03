@@ -81,6 +81,41 @@ pub const DispatchOrigin = struct {
     portfolio: u128 = 0,
     test_shard: u32 = 0,
 };
+
+pub const CommittedCycleOrder = struct {
+    origin: DispatchOrigin,
+    barrier: u64,
+    cursor: u64,
+    command: oms.Command,
+    wire_client_order_id: ?canonical.ClientOrderId,
+    venue: canonical.VenueIdentity,
+    session: canonical.AdapterSessionIdentity,
+};
+
+pub const OrderReconciliation = struct {
+    identity: u64,
+    revision: u32,
+    status: oms.ReconciliationStatus,
+    state: oms.OrderState,
+
+    pub fn fromOrder(order: oms.Order) OrderReconciliation {
+        return .{
+            .identity = order.last_reconciliation_id,
+            .revision = order.last_reconciliation_revision,
+            .status = order.last_reconciliation_status,
+            .state = order.state,
+        };
+    }
+
+    fn resolves(self: OrderReconciliation, revision: u32, prior: u64) bool {
+        return self.identity > prior and self.revision >= revision and switch (self.status) {
+            .found_live => self.state == .live or self.state == .partially_filled,
+            .found_terminal, .confirmed_absent => self.state == .filled or self.state == .canceled or self.state == .rejected,
+            .unresolved => false,
+        };
+    }
+};
+
 /// Source-owned facts needed to recheck one committed outbox command.
 pub const CommittedCommand = struct {
     command: oms.Command,
@@ -660,25 +695,25 @@ pub const Gateway = struct {
             oms_command.authority.virtual_portfolio != orderPortfolio(shard, oms_command.order_id))
             return error.UnknownDispatch;
         const order = shard.oms.orderById(oms_command.order_id) orelse return error.UnreconciledDispatch;
-        if (order.last_reconciliation_id <= self.uncertain_dispatches[index].prior_reconciliation_id or
-            order.last_reconciliation_status == .unresolved or
-            order.last_reconciliation_revision < oms_command.revision or
-            switch (order.last_reconciliation_status) {
-                .found_live => order.state != .live and order.state != .partially_filled,
-                .found_terminal, .confirmed_absent => order.state != .filled and order.state != .canceled and order.state != .rejected,
-                .unresolved => true,
-            }) return error.UnreconciledDispatch;
-        if (self.uncertain_dispatches[index].reconciliation_id != 0) {
-            if (self.uncertain_dispatches[index].reconciliation_id == order.last_reconciliation_id and
-                self.uncertain_dispatches[index].reconciliation_status == order.last_reconciliation_status) return;
+        try self.recordDispatchResolution(index, oms_command.revision, OrderReconciliation.fromOrder(order));
+    }
+
+    fn recordDispatchResolution(self: *Gateway, index: usize, revision: u32, result: OrderReconciliation) !void {
+        const committed = self.durable_dispatch orelse return error.DurableDispatchUnavailable;
+        if (committed.store.safetyGate() != .open) return error.DurableDispatchUnavailable;
+        const attempt = self.uncertain_dispatches[index];
+        if (!attempt.attempt_confirmed or !result.resolves(revision, attempt.prior_reconciliation_id))
+            return error.UnreconciledDispatch;
+        if (attempt.reconciliation_id != 0) {
+            if (attempt.reconciliation_id == result.identity and attempt.reconciliation_status == result.status) return;
             return error.ConflictingDispatchResolution;
         }
         const resolution: DispatchResolution = .{
-            .origin = origin,
-            .account = shard.exchange_account_identity,
-            .command_id = command_id,
-            .reconciliation_id = order.last_reconciliation_id,
-            .status = order.last_reconciliation_status,
+            .origin = attempt.origin,
+            .account = attempt.account,
+            .command_id = attempt.command_id,
+            .reconciliation_id = result.identity,
+            .status = result.status,
         };
         var payload_buffer: [trading.journal.max_payload_size]u8 = undefined;
         const payload = snapshot_codec.encodeBare(&payload_buffer, resolution) catch return error.DurableDispatchUnavailable;
@@ -694,19 +729,40 @@ pub const Gateway = struct {
             .time_presence = .{},
             .payload = payload,
         } }) catch {
-            self.latchAccount(shard.exchange_account_identity);
+            self.latchAccount(attempt.account);
             return error.DurableDispatchUnavailable;
         };
         committed.store.commit(committed.io, committed.stream, committed.next_sequence) catch {
-            self.latchAccount(shard.exchange_account_identity);
+            self.latchAccount(attempt.account);
             return error.DurableDispatchUnavailable;
         };
         self.durable_dispatch.?.next_sequence = std.math.add(u64, committed.next_sequence, 1) catch {
-            self.latchAccount(shard.exchange_account_identity);
+            self.latchAccount(attempt.account);
             return error.DurableDispatchUnavailable;
         };
         self.uncertain_dispatches[index].reconciliation_id = resolution.reconciliation_id;
         self.uncertain_dispatches[index].reconciliation_status = resolution.status;
+    }
+
+    pub fn settleCommittedOrder(self: *Gateway, source: *const CommittedCycleOrder, result: OrderReconciliation) !void {
+        _ = try self.validateCommittedCycleOrder(source);
+        const client_id = try self.recordedCycleClientId(source);
+        const original = source.command;
+        for (self.uncertain_dispatches[0..self.uncertain_dispatch_count], 0..) |*attempt, index| {
+            if (!std.meta.eql(attempt.origin, source.origin) or attempt.reconciliation_id != 0) continue;
+            const proof = &(attempt.recovered_proof orelse continue);
+            const sent = &proof.command;
+            if (sent.order_id != original.order_id or sent.instrument != original.instrument or
+                sent.strategy_instance != original.strategy_instance or sent.authority.exchange_account != source.origin.account or
+                sent.authority.decision_domain != original.authority.decision_domain or
+                !std.mem.eql(u8, &sent.authority.configuration_digest, &original.authority.configuration_digest) or
+                (client_id != null and !std.meta.eql(sent.client_order_id, client_id.?)) or
+                proof.authority_barrier >= source.barrier) continue;
+            self.recordDispatchResolution(index, sent.revision, result) catch |err| switch (err) {
+                error.UnreconciledDispatch => continue,
+                else => return err,
+            };
+        }
     }
     pub fn add(self: *Gateway, route: Route) !void {
         for (self.routes[0..self.count]) |existing|
@@ -1326,26 +1382,94 @@ pub const Gateway = struct {
         const place = try cycleOrderCommand(shard, strategy, first_sequence, intent_sequence);
         const order = shard.oms.orderById(place.order_id) orelse return error.UnknownOrder;
         if (query_id == 0 or query_id <= order.last_reconciliation_id) return error.StaleOrderQuery;
-        const account = shard.accountState(order.exchange_account) orelse return error.UnknownAccount;
         const deployment = shard.deployment.account(order.exchange_account) orelse return error.UnknownAccount;
         const route = self.routeFor(order.exchange_account) orelse return error.UnknownAccount;
         if (route.venue_identity != deployment.venue or
             @intFromEnum(route.environment) != @intFromEnum(deployment.environment)) return error.CycleOrderRouteMismatch;
-        var venue_order: ?canonical.VenueOrderRef = null;
-        const economics = &account.economic_projection;
-        for (economics.applied_fills[0..economics.applied_fill_count]) |applied| {
-            const fill = applied.source.canonical_fill orelse continue;
-            if (fill.order != order.id) continue;
-            if (fill.venue_order.venue != deployment.venue or
-                (venue_order != null and !std.meta.eql(venue_order.?, fill.venue_order))) return error.CycleOrderVenueMismatch;
-            venue_order = fill.venue_order;
-        }
         return self.sendRequestForRoute(route, .{ .order_reconciliation = .{
             .identity = query_id,
             .exchange_account = order.exchange_account,
             .order = order.id,
+            .venue_order = try cycleVenueOrder(shard, order, deployment.venue),
+        } });
+    }
+
+    pub fn cycleVenueOrder(shard: *const trading.TradingShard, order: oms.Order, venue_id: canonical.VenueIdentity) !?canonical.VenueOrderRef {
+        const account = shard.accountState(order.exchange_account) orelse return error.UnknownAccount;
+        const economics = &account.economic_projection;
+        var venue_order: ?canonical.VenueOrderRef = null;
+        for (economics.applied_fills[0..economics.applied_fill_count]) |applied| {
+            const fill = applied.source.canonical_fill orelse continue;
+            if (fill.order != order.id) continue;
+            if (fill.venue_order.venue != venue_id or
+                (venue_order != null and !std.meta.eql(venue_order.?, fill.venue_order))) return error.CycleOrderVenueMismatch;
+            venue_order = fill.venue_order;
+        }
+        return venue_order;
+    }
+
+    pub fn queryCommittedOrder(self: *Gateway, source: *const CommittedCycleOrder, identity: u64, venue_order: ?canonical.VenueOrderRef) !venue.SendResult {
+        if (identity < source.cursor or (venue_order != null and venue_order.?.venue != source.venue))
+            return error.InvalidOrderQueryEvidence;
+        return self.sendRequest(.{ .order_reconciliation = .{
+            .identity = identity,
+            .exchange_account = source.origin.account,
+            .order = source.command.order_id,
+            .client_order_id = try self.committedQueryClientId(source),
             .venue_order = venue_order,
         } });
+    }
+
+    fn committedQueryClientId(self: *Gateway, source: *const CommittedCycleOrder) !canonical.ClientOrderId {
+        const committed = try self.validateCommittedCycleOrder(source);
+        const origin = source.origin;
+        const route = self.routeFor(origin.account) orelse return error.UnknownAccount;
+        if (route.environment != .simulation or route.venue_identity != source.venue or route.capability.session != source.session)
+            return error.CycleOrderRouteMismatch;
+        if (try self.recordedCycleClientId(source)) |recorded| return recorded;
+        return route.adapter.prepareClientOrderId(
+            originNamespace(committed.namespace, origin),
+            origin.account,
+            source.command.order_id,
+            source.command.client_order_id,
+        );
+    }
+
+    fn validateCommittedCycleOrder(self: *const Gateway, source: *const CommittedCycleOrder) !DurableDispatch {
+        const original = source.command;
+        const refs = original.authority;
+        const origin = source.origin;
+        const anchor = self.deployment_anchor orelse return error.InvalidOrderQueryEvidence;
+        if (source.cursor == 0 or source.cursor > source.barrier or origin.decision_stream == 0 or origin.test_shard != 0 or
+            original.command_id == 0 or original.order_id == 0 or original.operation != .place or original.client_order_id.len == 0 or
+            !refs.complete() or refs.decision_domain == 0 or !std.mem.eql(u8, &anchor, &refs.configuration_digest) or
+            refs.exchange_account != origin.account or refs.virtual_portfolio != origin.portfolio or
+            refs.deadline_barrier > source.cursor or refs.cycle.barrier > source.cursor)
+            return error.InvalidOrderQueryEvidence;
+        const committed = self.durable_dispatch orelse return error.DurableDispatchUnavailable;
+        if (committed.store.safetyGate() != .open) return error.DurableDispatchUnavailable;
+        return committed;
+    }
+
+    fn recordedCycleClientId(self: *const Gateway, source: *const CommittedCycleOrder) !?canonical.ClientOrderId {
+        const original = source.command;
+        const origin = source.origin;
+        const proof = if (self.uncertainIndex(origin, origin.account, original.command_id)) |index| attempt: {
+            const attempt = &self.uncertain_dispatches[index];
+            if (!attempt.attempt_confirmed) return error.DurableDispatchUnavailable;
+            break :attempt attempt.recovered_proof orelse return error.DurableDispatchUnavailable;
+        } else if (self.acceptedDispatchIndex(origin, origin.account, original.command_id)) |index|
+            self.accepted_dispatches[index].proof
+        else
+            return source.wire_client_order_id;
+        const client_id = proof.command.client_order_id;
+        if (source.wire_client_order_id) |recorded|
+            if (!std.meta.eql(recorded, client_id)) return error.InvalidOrderQueryEvidence;
+        var expected = original;
+        expected.client_order_id = client_id;
+        if (proof.authority_barrier > source.barrier or !std.meta.eql(expected, proof.command))
+            return error.InvalidOrderQueryEvidence;
+        return client_id;
     }
 
     /// Sends a non-order request through the same account-owned route.  Only

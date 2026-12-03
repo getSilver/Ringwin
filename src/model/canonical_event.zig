@@ -359,6 +359,7 @@ pub const OrderReconciliationRequest = struct {
     identity: u128,
     exchange_account: ExchangeAccountIdentity,
     order: OrderIdentity,
+    client_order_id: ?ClientOrderId = null,
     venue_order: ?VenueOrderRef = null,
 };
 

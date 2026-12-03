@@ -22,7 +22,7 @@ pub const Role = enum { engine, market_feed, execution_gateway, telemetry, contr
 pub const Phase = enum { stopped, starting, ready, recovering, trading, draining, forced_stop, failed };
 pub const RolePhase = enum { stopped, starting, ready, recovering, draining, forced_stop, failed };
 pub const Venue = enum { simulated };
-pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', recover_venue = 'U', query_snapshot = 'X', dispatch_evidence = 'V', dispatch_committed = 'W', take_order_query = 'J', query_committed_order = 'Z', settle_order_query = 'K' };
+pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', recover_venue = 'U', query_snapshot = 'X', dispatch_evidence = 'V', dispatch_committed = 'W', take_order_query = 'J', order_query_evidence = 'H', order_confirmation_evidence = 'N', query_committed_order = 'Z', settle_order_query = 'K' };
 pub const Status = enum(u8) { hello = 'H', ready = 'R', risk_enabled = 'A', draining = 'G', stopped = 'T', forced_stop = 'F', failed = 'X', recovery_only = 'V' };
 
 pub const BoundedQueue = struct {
@@ -610,8 +610,8 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 }
                 try output.interface.flush();
             },
-            .query_committed_order, .settle_order_query => {
-                const gateway = live_gateway orelse return error.ExecutionGatewayUnavailable;
+            .order_query_evidence, .order_confirmation_evidence => {
+                const active_engine = live_engine orelse return error.EngineUnavailable;
                 if (draining) return error.InvalidRoleTransition;
                 const query: @import("../strategy/strategy_host_gateway.zig").OrderQuery = .{
                     .strategy = try readFrameInt(&stream, init.io, u128),
@@ -619,16 +619,40 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                     .intent_sequence = try readFrameInt(&stream, init.io, u64),
                     .cursor = try readFrameInt(&stream, init.io, u64),
                 };
+                var storage: [decision_writer.max_order_query_handoff_bytes]u8 = undefined;
+                const bytes = switch (command) {
+                    .order_query_evidence => project: {
+                        const authority = (try active_engine.owner.source()).strategyAuthority(query.strategy);
+                        if (authority.host_activation_identity == 0 or query.cursor < authority.host_activation_fact_sequence) break :project "";
+                        const evidence = (try active_engine.owner.committedSimulationOrderQuery(query)) orelse break :project "";
+                        break :project try snapshot_codec.encodeBare(&storage, evidence);
+                    },
+                    .order_confirmation_evidence => if (try active_engine.owner.committedSimulationOrderConfirmation(query)) |evidence|
+                        try snapshot_codec.encodeBare(&storage, evidence)
+                    else
+                        "",
+                    else => unreachable,
+                };
+                var output = stream.writer(init.io, &.{});
+                try output.interface.writeInt(u32, @intCast(bytes.len), .little);
+                try output.interface.writeAll(bytes);
+                try output.interface.flush();
+            },
+            .query_committed_order, .settle_order_query => {
+                const gateway = live_gateway orelse return error.ExecutionGatewayUnavailable;
+                if (draining) return error.InvalidRoleTransition;
                 const size = try readFrameInt(&stream, init.io, u32);
-                if (size == 0 or size > dispatch_snapshot_limit) return error.InvalidDispatchSnapshot;
-                const snapshot = try init.gpa.alloc(u8, size);
-                defer init.gpa.free(snapshot);
-                try readExact(&stream, init.io, snapshot);
+                var storage: [decision_writer.max_order_query_handoff_bytes]u8 = undefined;
+                if (size == 0 or size > storage.len) return error.InvalidOrderQueryEvidence;
+                const bytes = storage[0..size];
+                try readExact(&stream, init.io, bytes);
                 if (command == .query_committed_order) {
-                    const batch = try gateway.queryCycleOrder(init.io, snapshot, query);
+                    const evidence = try snapshot_codec.decodeBare(bytes, decision_writer.SimulationOrderQuery);
+                    const batch = try gateway.queryCycleOrder(init.io, &evidence);
                     try business.writeBatch(stream, init.io, &batch);
                 } else {
-                    try gateway.settleCycleQuery(snapshot, query);
+                    const evidence = try snapshot_codec.decodeBare(bytes, decision_writer.SimulationOrderConfirmation);
+                    try gateway.settleCycleQuery(&evidence);
                     var output = stream.writer(init.io, &.{});
                     try output.interface.writeByte('K');
                     try output.interface.flush();

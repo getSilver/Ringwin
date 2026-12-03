@@ -59,20 +59,27 @@ def relay_order_queries(engine, gateway, *, barrier=0):
         if present != b"\1":
             raise ValueError("invalid Writer order query response")
         query = _receive(engine, 40)
-        _send_query(engine, gateway, b"Z", query)
+        if not _relay_query_evidence(engine, gateway, b"H", b"Z", query):
+            continue
         receipts = _gateway_receipts(gateway)
         if receipts:
             barrier = _commit_receipts(engine, receipts, barrier)
-            _send_query(engine, gateway, b"K", query)
-            if _receive(gateway, 1) != b"K":
+            if (_relay_query_evidence(engine, gateway, b"N", b"K", query)
+                    and _receive(gateway, 1) != b"K"):
                 raise ValueError("invalid Gateway order query settlement acknowledgment")
     return barrier
 
 
-def _send_query(engine, gateway, command, query):
-    snapshot = read_committed_snapshot(engine)
-    gateway.sendall(command + query + struct.pack("<I", len(snapshot)))
-    gateway.sendall(snapshot)
+def _relay_query_evidence(engine, gateway, writer_command, gateway_command, query):
+    engine.sendall(writer_command + query)
+    size, = struct.unpack("<I", _receive(engine, 4))
+    if size > MAX_DISPATCH_EVIDENCE_BYTES:
+        raise ValueError("invalid committed order query evidence size")
+    if not size:
+        return False
+    evidence = _receive(engine, size)
+    gateway.sendall(gateway_command + struct.pack("<I", size) + evidence)
+    return True
 
 
 def _gateway_receipts(gateway):

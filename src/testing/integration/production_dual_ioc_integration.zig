@@ -428,20 +428,20 @@ fn exerciseQuery(init: std.process.Init, path: []const u8, owner: *Owner, host: 
     try std.testing.expectEqual(null, try host.takeOrderQuery(owner));
     var root = try std.Io.Dir.openDirAbsolute(init.io, path, .{});
     defer root.close(init.io);
-    const storage = try init.gpa.alloc(u8, durable.max_snapshot_bytes);
-    defer init.gpa.free(storage);
-    const snapshot = try owner.committedSnapshot(storage);
+    const evidence = (try owner.committedSimulationOrderQuery(recovered_query)) orelse return error.MissingQueryEvidence;
     if (builtin.os.tag == .linux and remote != null) {
         const process = remote.?;
-        try commitUnresolvedQuery(owner, recovered_query.cursor, try process.queryOrder(init.io, snapshot, recovered_query));
-        try process.settleOrderQuery(init.io, try owner.committedSnapshot(storage), recovered_query);
+        try commitUnresolvedQuery(owner, recovered_query.cursor, try process.queryOrder(init.io, evidence));
+        if (try owner.committedSimulationOrderConfirmation(recovered_query)) |confirmation|
+            try process.settleOrderQuery(init.io, confirmation);
     } else {
         var config: [256]u8 = undefined;
         try root.writeFile(init.io, .{ .sub_path = "gateway.json", .data = try std.fmt.bufPrint(&config, "{{\"environment\":\"simulation\",\"deployment_digest\":\"{s}\",\"dispatch_stream\":92,\"initialize_dispatch\":true}}", .{std.fmt.bytesToHex(owner.shard.deployment.header.?.expected_digest, .lower)}) });
         const gateway = (try gateway_role.open(init, root, path)) orelse return error.GatewayUnavailable;
         defer gateway.close(init);
-        try commitUnresolvedQuery(owner, recovered_query.cursor, try gateway.queryCycleOrder(init.io, snapshot, recovered_query));
-        try gateway.settleCycleQuery(try owner.committedSnapshot(storage), recovered_query);
+        try commitUnresolvedQuery(owner, recovered_query.cursor, try gateway.queryCycleOrder(init.io, &evidence));
+        if (try owner.committedSimulationOrderConfirmation(recovered_query)) |confirmation|
+            try gateway.settleCycleQuery(&confirmation);
     }
     try restarted.pump(owner);
     try std.testing.expectEqual(null, try restarted.takeOrderQuery(owner));
@@ -495,26 +495,26 @@ const RemoteGateway = struct {
     child: std.process.Child,
     stream: std.Io.net.Stream,
 
-    fn queryOrder(self: *RemoteGateway, io: std.Io, snapshot: []const u8, query: @import("../../strategy/strategy_host_gateway.zig").OrderQuery) !canonical.AdapterOutputBatch {
-        try self.sendQuery(io, 'Z', snapshot, query);
+    fn queryOrder(self: *RemoteGateway, io: std.Io, evidence: @import("../../runtime/decision_writer.zig").SimulationOrderQuery) !canonical.AdapterOutputBatch {
+        try self.sendQuery(io, 'Z', evidence);
         return @import("../support/linux_role_business.zig").readBatch(self.stream, io);
     }
 
-    fn settleOrderQuery(self: *RemoteGateway, io: std.Io, snapshot: []const u8, query: @import("../../strategy/strategy_host_gateway.zig").OrderQuery) !void {
-        try self.sendQuery(io, 'K', snapshot, query);
+    fn settleOrderQuery(self: *RemoteGateway, io: std.Io, evidence: @import("../../runtime/decision_writer.zig").SimulationOrderConfirmation) !void {
+        try self.sendQuery(io, 'K', evidence);
         var bytes: [1]u8 = undefined;
         var reader = self.stream.reader(io, &bytes);
         if (try reader.interface.takeByte() != 'K') return error.InvalidQuerySettlement;
     }
 
-    fn sendQuery(self: *RemoteGateway, io: std.Io, command: u8, snapshot: []const u8, query: @import("../../strategy/strategy_host_gateway.zig").OrderQuery) !void {
+    fn sendQuery(self: *RemoteGateway, io: std.Io, command: u8, evidence: anytype) !void {
+        const codec = @import("../../persistence/snapshot_codec.zig");
+        var storage: [codec.maxBareSize(@TypeOf(evidence))]u8 = undefined;
+        const bytes = try codec.encodeBare(&storage, evidence);
         var output = self.stream.writer(io, &.{});
         try output.interface.writeByte(command);
-        try output.interface.writeInt(u128, query.strategy, .little);
-        for ([_]u64{ query.first_sequence, query.intent_sequence, query.cursor }) |value|
-            try output.interface.writeInt(u64, value, .little);
-        try output.interface.writeInt(u32, @intCast(snapshot.len), .little);
-        try output.interface.writeAll(snapshot);
+        try output.interface.writeInt(u32, @intCast(bytes.len), .little);
+        try output.interface.writeAll(bytes);
         try output.interface.flush();
     }
 
