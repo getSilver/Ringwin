@@ -48,6 +48,7 @@ def summarize(runs, native):
     evidence_bytes = []
     request_hashes = set()
     high_water = []
+    host_pending_facts = []
     elapsed = frames = commands = 0
     filled_orders = []
     fills = []
@@ -117,18 +118,25 @@ def summarize(runs, native):
         stages["last_gateway_accepted_to_settled"].append(settled - accepted)
         stages["receipt_engine_commit"].extend(row.end - row.start for row in receipts)
         engine_end = settled if native else rows[-1]["finished_ns"]
+        replay = stages_between(engine, "host_committed_replay", start, engine_end)
+        if replay:
+            host_pending_facts.append(max(row.value for row in replay))
         for row in engine:
             if row.stage != "engine_canonical_commit" and start <= row.start <= row.end <= engine_end:
                 stages[row.stage].append(row.end - row.start)
         for row in gateway:
             stages[row.stage].append(row.end - row.start)
 
-    return dict(runs=len(runs), frames=frames, commands=commands, filled_orders=sum(filled_orders) if filled_orders else None,
-                fills=sum(fills) if fills else None, window_s=elapsed / 1e9,
-                frames_per_second=frames * 1e9 / elapsed, commands_per_second=commands * 1e9 / elapsed,
-                queue_high_water_per_run=high_water, input_sha256=sorted(input_hashes),
-                request_sha256=sorted(request_hashes), gateway_evidence_bytes_per_group=evidence_bytes,
-                stages={key: percentiles(value) for key, value in sorted(stages.items())})
+    summary = dict(runs=len(runs), frames=frames, commands=commands,
+                   filled_orders=sum(filled_orders) if filled_orders else None,
+                   fills=sum(fills) if fills else None, window_s=elapsed / 1e9,
+                   frames_per_second=frames * 1e9 / elapsed, commands_per_second=commands * 1e9 / elapsed,
+                   queue_high_water_per_run=high_water, input_sha256=sorted(input_hashes),
+                   request_sha256=sorted(request_hashes), gateway_evidence_bytes_per_group=evidence_bytes,
+                   stages={key: percentiles(value) for key, value in sorted(stages.items())})
+    if host_pending_facts:
+        summary["host_max_pending_facts_per_run"] = host_pending_facts
+    return summary
 
 
 def main():

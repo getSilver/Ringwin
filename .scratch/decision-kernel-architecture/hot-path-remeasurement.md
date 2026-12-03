@@ -11,8 +11,8 @@ x86_64 Xeon E5-2697 v3，6 个逻辑 CPU，3914 MiB RAM，文件位于
 `/dev/vda1` 的 ext4，挂载后为 `rw,relatime`。root 本机控制，Python 3.12.3，
 Zig `0.17.0-dev.315+5b647b792`，目标 `x86_64-linux-gnu / ReleaseSafe`，
 链接栈 64 MiB、运行栈上限 512 MiB。目标机是共享虚拟机，运行前负载与内存见归档。
-Engine、Market Feed、Gateway 独立运行。Python 回放经 scanner worker 接入公开行情的
-离线归档，原生夹具用正式 Market Feed role 恢复前缀，计时从规范 Book 提交请求开始。
+Engine 与 Execution Gateway 采用独立 role。Python 回放由独立 scanner worker 读取
+公开行情离线归档。原生夹具用正式 Market Feed role 恢复前缀，计时从规范 Book 提交请求开始。
 所有轮次单 DecisionDomain、单 Writer、单 Gateway、全新文件状态，逐轮运行。
 
 两版使用 Linux 文件 DurableStore。RawIngress 提交原始帧，Writer 提交后放行已提交证据，
@@ -30,6 +30,8 @@ SHA-256 序列一致，首条为 `9dbb1da76dd07b6bfdc2649383a5056874608b196b2f90
 每轮在首条增量触发一个双腿 IOC 组，随后 19 条只更新 Book。
 当前共提交 200 条增量、20 条派发结果与 40 条 Fill，两腿每轮均达到 Filled。
 02 复跑驱动保留双腿发送尝试和回报提交时点。09 的 Filled 和 Fill 来自已提交事实的逐类计数。
+驱动观察已提交的 OMS 意图组，再以新状态夹具的固定命令 1 和 2 请求派发。
+Gateway 按提交屏障核对两个命令的派发证据。
 
 | 区间 | 原速 02 复跑 | 原速 09 | 8 倍速 02 复跑 | 8 倍速 09 |
 | --- | ---: | ---: | ---: | ---: |
@@ -66,12 +68,35 @@ SHA-256 序列一致，首条为 `9dbb1da76dd07b6bfdc2649383a5056874608b196b2f90
 
 有效窗口从首条入队到末条输入 ACK，期间消费者串行等待首组订单的两腿回报。Host 同时最多
 一个 pipe 批次在途。当前 ACK 打点包含 Writer 轮询消费的等待，基线是在同步 pump 中消费。
-表中可以观察 Writer 输入 ACK 缩短和 Host 完成等待增长。Host 未追赶 ShardSequence 的峰值
-与历史重读各自耗时在本轮没有独立打点。8 倍速仍在开始阶段积压 19 帧，
+表中可以观察 Writer 输入 ACK 缩短和 Host 完成等待增长。Host 的提交重放另有补测。
+8 倍速仍在开始阶段积压 19 帧，
 这组有限回放无法给出饱和吞吐或生产延迟预算。规范行情在 Engine 内提交的样本按规范记录计，
 一个原始帧可生成多条记录。02 无意图帧的 CoreDecisionLatency 包括同步 Host pump，
 原速为 33.588 / 42.640 / 42.640 ms，8 倍速为 34.059 / 41.372 / 41.372 ms，
 每档 95 帧。09 的无候选 Writer 和 Host 分段见上表，两端点不同。
+
+### 提交日志重放与基线快照补测
+
+目标机、归档、负载和构建口径沿用主复测，当前 Engine 增加一个 Host 交付打点。
+每次准备 Host 批次时记录 Writer 已提交屏障与 Host 游标的差值。计时覆盖读取提交段、
+校验与重放、生成 Book 观察及提交 pipe 任务。各次交付可以处理多个 ShardSequence，
+峰值以实际调度交付时的差值计。
+
+| 回放速率 | 提交日志重放至发布任务 p50 / p99 / p99.9（ms） | 样本数 | 五轮待交付 ShardSequence 峰值 |
+| --- | ---: | ---: | --- |
+| 原速 | 14.652 / 39.577 / 41.709 | 213 | 20 / 20 / 20 / 20 / 20 |
+| 8 倍速 | 14.436 / 38.002 / 40.311 | 219 | 20 / 20 / 20 / 20 / 20 |
+
+两档用于补测的当前 ELF SHA-256 为
+`3e89503e55538d53f77978b9d1adc0418bfa20cf34fa82a8fe0493b4b4434ce2`。
+每档原始帧哈希序列与主复测一致，五轮各提交十条派发结果及二十条 Fill。
+
+02 原归档缺少 Writer 快照导出的打点。在同一 02 源码的 `committedSnapshot` 调用处增加
+计时并按原负载再跑两档各五轮。驱动每组导出一次已提交快照，随后交付给 Gateway 两次。
+Writer 快照导出含提交视图核对、快照封存和编码。原速为 **39.842 / 55.036 / 55.036 ms**，
+8 倍速为 **41.236 / 50.559 / 50.559 ms**，各五个样本。补测原始帧序列和 Gateway 收到的快照字节量
+均与主复测一致。补测 ELF SHA-256 为
+`ac5a04307d92dc00a0a05cf654d9ba66f2a448eb99727b092f746a155242efb4`。
 
 ## 静态 Zig 业务负载
 
@@ -148,6 +173,12 @@ Book 更新（序号 5），前两条用于启用前验证与重新进入阈值�
   目标目录 `/tmp/rw09.p6XPA1`。保留诊断日志。原生试跑先纠正 inventory 的构建口径，
   再为 Web relay 与测量驱动共享的 Engine 连接恢复 08 的串行互斥。
   Python 两档各替换一轮与原生诊断时间重叠的试跑。
+- 两类补测的逐轮原始记录、环境、汇总和驱动另存于
+  `.scratch/build/decision-remeasure09/supplemental-stages.tar.gz`，SHA-256
+  `025e9b909e7f525f5946c8e343d7033ccb390d26d9ef08264e7bb7981e2dd3ca`。
+  02 快照补测从 `e700ffa1` 导出源码，将归档中的 `baseline-runtime.zig` 覆盖到
+  `src/runtime/production_runtime.zig` 后按 02 的入口构建。当前 Host 补测使用
+  09 提交中的 `host_committed_replay` 打点。两次编译均沿用主复测的目标和链接栈。
 
 Python 使用 [02 复跑命令](hot-path-baseline.md#归档行情贯通回放2026-12-02)。
 原生在短绝对路径下运行，当前制品位于工作目录的 `ringwin`，inventory 及 schemas
@@ -160,4 +191,6 @@ PYTHONPATH="$PWD/python" python3 native-driver.py native-1 /path/to/native-provi
 python3 tools/summarize-book-role.py base-1-[1-5]
 python3 tools/summarize-book-role.py python-1-[1-4] repeat-1-5
 python3 tools/summarize-book-role.py --native native-[1-5]
+python3 tools/summarize-book-role.py replay-1-[1-5]
+python3 tools/summarize-book-role.py snapshot-1-[1-5]
 ```

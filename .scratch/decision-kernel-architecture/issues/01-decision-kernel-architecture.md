@@ -1,7 +1,7 @@
 # 01 交易决策内核架构改进
 
 Type: task
-Status: ready-for-agent
+Status: resolved
 Assignee:
 Blocked by:
 Parent: [模块地图](../map.md)
@@ -86,14 +86,14 @@ SystemOwner 和维护者需要让内核按确定顺序处理盘口、订单与�
 - 在同一 Writer 内将输出作为候选 OrderIntent 或完整 IntentGroup 进入共同准入、预留与 OMS。策略回调只产生候选。下单授权来自现有的绑定、激活、显式启用和 SafetyGate。
 - 原生恢复沿已提交观察重建私有状态和 IntentSequence，使用明确的 schema 和当前支持的发布、恢复及 StrategySuccessor 规则。恢复阶段抑制发单，复权先满足当前屏障及权限。
 - 首个交易定义沿静态 Zig 制品发布。代码更新走节点发布与重启。共享库 ABI、在线装载与无重启换代属于另行设计。
-- [08](08-static-zig-strategy-orders.md)选择 `native_book_pair`，在 Windows 离线 Authority 节点贯通签名绑定、双腿模拟成交与同屏障恢复。正式 Linux role 的 Web relay 已贯通签名绑定、模拟成交、重启恢复与重新激活。目标平台可比量测由 09 完成。
+- [08](08-static-zig-strategy-orders.md)选择 `native_book_pair`，在 Windows 离线 Authority 节点贯通签名绑定、双腿模拟成交与同屏障恢复。正式 Linux role 的 Web relay 已贯通签名绑定、模拟成交、重启恢复与重新激活。[09](09-remeasure-hot-path.md)记录目标平台的量测。
 
 ## Testing Decisions
 
 从正常运行、已有进程验收和持久恢复接缝核对外部可观察行为。复用现有 Linux StrategyHost 进程链、SimulatedVenue 订单生命周期、Gateway Unknown 恢复、Writer 快照与重放，以及原生策略发布和运行验收。以下为完成条件，作为已有验收和量测的取证口径。
 
 - [x] Writer 通过现有入口提交规范输入。StrategyHost 等待期间，独立可处理的输入与安全事实继续提交。实时及恢复交付的 Book、健康状态与对应 ShardSequence 一致。会话撤权、追赶和再激活可从 Writer 事实及游标观察。
-- [ ] 常规派发使用收窄的已提交投影，Execution Gateway 的发送复核与当前快照路径等效。命令保持身份及期限，Unknown 经原查询与对账路径解决，ExecutionReport 和 Fill 仍由原 Writer 提交。
+- [x] 常规派发使用收窄的已提交投影，命令保持身份及期限，ExecutionReport 和 Fill 由原 Writer 提交。发送复核及 Unknown 的原单查询、持久确认和恢复证据见 [06](06-dispatch-from-committed-evidence.md) 与 [07](07-reconcile-unknown-from-committed-view.md)。
 - [x] 现有 Linux、Windows 验证及 Demo 的 Writer 调用复用同一提交职责。相同输入的连续运行与持久恢复在同一分片屏障上的 CanonicalStateDigest 收敛，未提交结果不进入可发送视图。Windows 和 Demo 的证据范围见 [05 验收记录](05-finish-shared-decision-writer.md#验收记录)。
 - [x] 选定的静态原生 StrategyDefinition 经正常发布、绑定与激活后，从规范 Book 产生候选并经过现有准入到达模拟执行。重放收敛到相同策略进度，恢复阶段保留原交易身份并抑制发送。
 - [x] 在同一目标平台按相同归档、Python 业务负载和文件 DurableStore 合同复跑两版。复测记录分段 p50、p99、p99.9、吞吐、队列水位与模拟 InternalOrderLatency。静态 Zig 另用 08 的规范 Book 夹具，按各自的计时端点记录。结论是保留 ADR 0003。见[09 复测报告](../hot-path-remeasurement.md)。

@@ -423,6 +423,8 @@ pub const Host = struct {
     }
 
     fn deliver(self: *Host, owner: *Owner, through: u64, suppress: bool, activation: ?lifecycle.Activation) !void {
+        const replay_start = trace.stamp(owner.io);
+        defer trace.record(owner.io, "host_committed_replay", replay_start, through - self.cursor);
         var delivery: Delivery = .{
             .host = self,
             .owner = owner,
