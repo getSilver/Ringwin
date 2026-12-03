@@ -39,16 +39,16 @@ class NativeStrategyBuild(unittest.TestCase):
         def remove_registration(fixture):
             path = fixture / "src/strategy/native_registry.zig"
             path.write_text(path.read_text().replace(
-                "pub const registrations = .{observer};",
-                "pub const registrations = .{};"))
+                "pub const registrations = .{ observer, book_pair };",
+                "pub const registrations = .{book_pair};"))
         self.assert_build_rejected(remove_registration, "MissingRegistration")
 
     def test_duplicate_identity_rejects_build(self):
         def duplicate_registration(fixture):
             path = fixture / "src/strategy/native_registry.zig"
             path.write_text(path.read_text().replace(
-                "pub const registrations = .{observer};",
-                "pub const registrations = .{ observer, observer };"))
+                "pub const registrations = .{ observer, book_pair };",
+                "pub const registrations = .{ observer, observer, book_pair };"))
         self.assert_build_rejected(duplicate_registration, "DuplicateDefinition")
 
     def test_manifest_mismatches_reject_build(self):
@@ -92,18 +92,19 @@ class NativeStrategyBuild(unittest.TestCase):
         manifest = json.loads((installed / "share/ringwin/native-strategies.json").read_text())
         self.assertEqual(manifest["format_version"], 1)
         self.assertEqual(manifest["runtime"], "native_static")
-        self.assertEqual(len(manifest["definitions"]), 1)
-        definition = manifest["definitions"][0]
-        for key in ("config_schema", "state_schema"):
-            schema = definition[key]
-            self.assertEqual(hashlib.sha256((installed / schema["path"]).read_bytes()).hexdigest(),
-                             schema["sha256"])
-        self.assertEqual(hashlib.sha256((ROOT / definition["algorithm_path"]).read_bytes()).hexdigest(),
-                         definition["algorithm_sha256"])
+        self.assertEqual(len(manifest["definitions"]), 2)
+        for definition in manifest["definitions"]:
+            for key in ("config_schema", "state_schema"):
+                schema = definition[key]
+                self.assertEqual(hashlib.sha256((installed / schema["path"]).read_bytes()).hexdigest(),
+                                 schema["sha256"])
+            self.assertEqual(hashlib.sha256((ROOT / definition["algorithm_path"]).read_bytes()).hexdigest(),
+                             definition["algorithm_sha256"])
         result = subprocess.run([str(installed / manifest["binary_path"]),
                                  "--native-strategy-build-test"], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("definition=" + definition["definition_identity"], result.stderr)
+        observer = next(d for d in manifest["definitions"] if d["entrypoint"] == "native_observer")
+        self.assertIn("definition=" + observer["definition_identity"], result.stderr)
 
 
 if __name__ == "__main__":

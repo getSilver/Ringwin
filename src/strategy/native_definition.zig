@@ -19,7 +19,7 @@ pub const Definition = struct {
     state_schema: Schema,
     compatibility: Compatibility,
     subscription: u32,
-    output: enum { none },
+    output: enum { none, intent_group },
 };
 
 pub fn sha256(comptime bytes: []const u8) []const u8 {

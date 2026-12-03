@@ -23,9 +23,19 @@ pub fn build(b: *std.Build) void {
     const native_json_path = native_files.add("native-strategies.json", native_json);
     const install_native_json = b.addInstallFile(native_json_path, "share/ringwin/native-strategies.json");
     b.getInstallStep().dependOn(&install_native_json.step);
-    for ([_][]const u8{ "native_observer_config.json", "native_observer_state.json" }) |file| {
-        b.getInstallStep().dependOn(&b.addInstallFile(b.path(b.fmt("src/strategy/{s}", .{file})), b.fmt("share/ringwin/contracts/{s}", .{file})).step);
+    const install_native_contracts = b.step("native-inventory", "Install the native strategy inventory and schema contracts");
+    install_native_contracts.dependOn(&install_native_json.step);
+    for ([_][]const u8{
+        "native_observer_config.json",
+        "native_observer_state.json",
+        "native_book_pair_config.json",
+        "native_book_pair_state.json",
+    }) |file| {
+        const source = b.path(b.fmt("src/strategy/{s}", .{file}));
+        const destination = b.fmt("share/ringwin/contracts/{s}", .{file});
+        install_native_contracts.dependOn(&b.addInstallFile(source, destination).step);
     }
+    b.getInstallStep().dependOn(install_native_contracts);
 
     const native_acceptance = b.addExecutable(.{
         .name = "native-contract",
@@ -92,7 +102,7 @@ pub fn build(b: *std.Build) void {
     authority_probe.stack_size = 512 * 1024 * 1024;
     const authority_step = b.step("strategy-authority-probe", "Build the offline package activation acceptance node");
     authority_step.dependOn(&b.addInstallArtifact(authority_probe, .{}).step);
-    authority_step.dependOn(&install_native_json.step);
+    authority_step.dependOn(install_native_contracts);
 
     const scanner_node = b.addExecutable(.{
         .name = "ringwin-scanner-market",

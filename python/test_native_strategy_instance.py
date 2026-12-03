@@ -31,14 +31,14 @@ class NativeWebTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        # Two registered observer definitions exercise selection without adding a shipping definition.
+        # Add a second observer to exercise replacement with the same observer configuration.
         cls.fixture = tempfile.TemporaryDirectory(prefix='ringwin-native-node-')
         cls.addClassCleanup(cls.fixture.cleanup)
         root = Path(cls.fixture.name)
         shutil.copytree(ROOT / 'src', root / 'src')
         shutil.copyfile(ROOT / 'build.zig', root / 'build.zig')
         registry = root / 'src/strategy/native_registry.zig'
-        registry.write_text(registry.read_text().replace('pub const registrations = .{observer};', '''
+        registry.write_text(registry.read_text().replace('pub const registrations = .{ observer, book_pair };', '''
 const second = struct {
     pub const implementation = observer.implementation;
     pub const definition: contract.Definition = blk: {
@@ -47,16 +47,16 @@ const second = struct {
         break :blk value;
     };
 };
-pub const registrations = .{ observer, second };'''))
+pub const registrations = .{ observer, second, book_pair };'''))
         manifest = root / 'src/strategy/native_manifest.zig'
-        text = manifest.read_text().replace('pub const definitions = [_]Definition{.{', 'const base: Definition = .{')
-        text = text.rstrip().removesuffix('}};') + '''};
-pub const definitions = [_]Definition{ base, blk: {
-    var value = base;
+        text = manifest.read_text().replace('pub const definitions =', 'const shipped =')
+        text += """
+pub const definitions = [_]Definition{ shipped[0], blk: {
+    var value = shipped[0];
     value.definition_identity = "a21994db11534bf5b193c5aa89000004";
     break :blk value;
-} };
-'''
+}, shipped[1] };
+"""
         manifest.write_text(text)
         # This fixture checks Web and native authority behavior. Build the isolated
         # registry without optimizing the entire core on every cold test run.

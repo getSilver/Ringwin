@@ -1164,7 +1164,8 @@ class InstanceManager:
             self._revoke(identity)
         result = self.source.authority.request(dict(operation="native_prepare", strategy_identity=identity,
             definition_identity=binding["definition_identity"], config_json=binding["config_json"],
-            config_version=binding["config_version"], release_identity=release_identity, **build))
+            config_version=binding["config_version"], release_identity=release_identity,
+            scopes=binding["scopes"], **build))
         result["host_generation"] = generation
         self._hosts[identity] = dict(native=True, cursor=result["cursor"], next_input_batch=1)
         record = dict(binding=binding, runtime="native_static", status="Ready", reason="", trading_authorized=False,

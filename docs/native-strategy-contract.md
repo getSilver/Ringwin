@@ -70,11 +70,16 @@ Python包或动态库。索引 `format_version=2`，每项包含 `definition_ide
 节点独立核对实际运行二进制SHA-256、编译器、target、优化模式和全部静态注册，
 不调用包内程序来证明身份。节点嵌入方须从实际运行映像取得摘要；缺失即拒绝。
 
-当前只执行已注册的观察入口：在同一节点Writer内创建静态Config/State，对已提交日志中的
-有效ReferencePrice调用观察函数并validate。不支持的入口或输出合同拒绝；观察策略不输出订单，
-也拒绝外部output帧。Ready前和撤权后均不能经核心增加风险。显式EnableTrading继续使用现有
-签名ControlCommand、共同激活屏障及核心SafetyGate，不调用Python加载器或Host API。
-共享屏障的会话字段仅用于既有核心准入，不表示创建了Python进程。
+节点执行两种静态合同。`native_observer` 继续读取完整驻留决策日志中的规范 ReferencePrice，并更新观察计数。
+`native_book_pair` 绑定同一 DecisionDomain 内两个 Venue 的账户与品种，按固定顺序输出买腿和卖腿的完整 IOC IntentGroup。
+Config 为两腿分别提供 `instrument`、`rules_version`、`limit_ticks` 和 `quantity_lots`。买腿使用健康 Book 的最优卖价，
+卖腿使用健康 Book 的最优买价。买价至多为买腿上限且卖价至少为卖腿下限时触发一次。两腿都具备健康报价时，任一价格离开入场区间即重新等待入场。
+失效 Book 或规则版本不符时暂停判断，保留入场状态。两腿各使用观察到的价格及各自规则版本，提交组不保证同步成交。
+
+Writer 在盘口事务持久提交后调用策略，并在每个自身提交屏障推进 StrategyCursor。回调只持有固定大小的配置和入场状态，
+每次触发占用两个连续 IntentSequence。显式 EnableTrading 使用现有签名 ControlCommand、共同激活屏障和 SafetyGate。
+新组沿现有规则验证配对方向与执行模式，并进入共同风险、预留和 OMS。未完成激活屏障、撤权或恢复期间只推进策略状态。
+静态实例拒绝外部 output 帧。共享屏障的会话字段仅用于现有核心准入。
 
 首次绑定及Successor使用节点持久提交回调记录VersionActivationEvent；回调的磁盘与热备
 保证由现有嵌入方负责。切换沿用DecisionDomain排空、责任闭合、旧实例封锁及Rebuild，
@@ -82,6 +87,8 @@ Python包或动态库。索引 `format_version=2`，每项包含 `definition_ide
 再创建新身份；仅能选当前二进制已经静态包含的定义，替换运行二进制须走既有节点发布/重启，
 不支持动态加载。原生v1未实现参数转换，明确拒绝；不隐式复用Python状态或Migrate。
 
-观察状态只在节点内持有；Web的checkpoint字段是版本化进度摘要，不是原生内存布局或可恢复
-私有载荷。无权恢复从完整已提交日志重建并核对持久激活身份，缺少日志起点或完整尾部时拒绝，
-不能在新后端上继承原权限。单实例运行容量沿用现有约束；多实例由10票处理。
+私有状态只在节点内持有。Web checkpoint 为版本化进度摘要。观察策略保留现有驻留日志恢复合同。
+Book 策略使用 Writer 的归档段与活动段，从完整已提交历史逐事务验证、重放规范 Book；历史触发重建入场状态和
+IntentSequence，恢复阶段抑制候选提交。实时与重放从同一已提交状态取价。缺失历史、提交边界或持久发布绑定时拒绝恢复。
+当前每个 Writer 可绑定一个 Book 原生策略。恢复沿用 Web 保存的不可变 ConfigVersion 绑定，Writer 复核日志中的发布、
+定义和配置版本。现有权威节点嵌入端消费签名发布绑定，模拟执行路径消费 Writer 的已提交命令并提交回报。

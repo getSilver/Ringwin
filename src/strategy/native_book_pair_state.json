@@ -1,0 +1,1 @@
+{"fields":[{"name":"inside_limits","type":"bool"},{"name":"next_intent_sequence","type":"u64","minimum":1}],"invariants":["next_intent_sequence%2==1"],"unknown_fields":"reject"}

@@ -1,8 +1,11 @@
-//! Typed in-node execution of the v1 observation-only static entrypoint.
+//! Typed in-node execution of the static entrypoints.
 const std = @import("std");
 const builtin = @import("builtin");
 const registry = @import("native_registry.zig");
 const contract = @import("native_definition.zig");
+const pair = @import("native_book_pair.zig");
+const gateway = @import("strategy_host_gateway.zig");
+const canonical = @import("../model/canonical_event.zig");
 const observer = @import("native_observer.zig");
 const trading = @import("../trading/trading_shard.zig");
 
@@ -36,13 +39,13 @@ pub fn verifyBuild(gpa: std.mem.Allocator, bytes: []const u8) !void {
     }
 }
 
-pub const Instance = struct {
+pub const Observer = struct {
     definition: u128,
     config: observer.Config,
     state: observer.State,
     cursor: u64 = 0,
 
-    pub fn create(gpa: std.mem.Allocator, definition: u128, config_json: []const u8) !Instance {
+    pub fn create(gpa: std.mem.Allocator, definition: u128, config_json: []const u8) !Observer {
         @setEvalBranchQuota(10_000);
         inline for (registry.registrations) |registration| {
             if (definition == comptime (contract.identity(registration.definition.definition_identity) catch unreachable)) {
@@ -52,13 +55,13 @@ pub const Instance = struct {
                     const state = try observer.create(config.value);
                     try observer.validate(config.value, state);
                     return .{ .definition = definition, .config = config.value, .state = state };
-                } else return error.UnsupportedNativeEntrypoint;
+                }
             }
         }
         return error.NativeDefinitionNotRegistered;
     }
 
-    pub fn catchUp(self: *Instance, journal: *const trading.journal.Journal, barrier: u64) !void {
+    pub fn catchUp(self: *Observer, journal: *const trading.journal.Journal, barrier: u64) !void {
         var candidate = self.*;
         var reader = try trading.journal.Reader.init(journal.bytes());
         // Without a supported native checkpoint, a complete journal is required.
@@ -82,5 +85,107 @@ pub const Instance = struct {
         try observer.validate(candidate.config, candidate.state);
         candidate.cursor = barrier;
         self.* = candidate;
+    }
+};
+
+pub const BookPair = struct {
+    strategy: u128,
+    config: pair.Config,
+    accounts: [2]u128,
+    state: pair.State,
+    cursor: u64 = 0,
+    activation: u128 = 0,
+
+    pub fn advance(self: *BookPair, shard: *const trading.TradingShard, input: trading.CanonicalEvent) !?pair.Signal {
+        self.cursor = shard.authoritativeBarrier();
+        if (input != .venue) return null;
+        const instrument = switch (input.venue.event) {
+            .l2_book_snapshot => |book| book.instrument,
+            .l2_book_delta => |delta| delta.instrument,
+            else => return null,
+        };
+        if (instrument != self.config.buy.instrument and instrument != self.config.sell.instrument) return null;
+        var prices: [2]?canonical.InstrumentPrice = .{ null, null };
+        for ([_]pair.Leg{ self.config.buy, self.config.sell }, 0..) |leg, index| {
+            const projection = shard.canonical_market.get(leg.instrument) orelse continue;
+            if (projection.health != .healthy) continue;
+            const book = projection.last_book orelse continue;
+            prices[index] = if (index == 0) book.best_ask else book.best_bid;
+        }
+        return pair.onBook(self.config, &self.state, prices);
+    }
+
+    pub fn candidate(self: BookPair, shard: *const trading.TradingShard, signal: pair.Signal) !?trading.CorePayload {
+        const authority = shard.strategyAuthority(self.strategy);
+        if (self.activation == 0 or self.activation != authority.host_activation_identity or
+            !authority.strategy_active or !shard.operational_state.effectiveTradingAuthority() or
+            shard.recovery_admission_pending or !shard.pairTradingScopeBound(self.strategy) or
+            self.cursor <= authority.host_activation_fact_sequence) return null;
+        var orders: [2]gateway.OutputOrder = undefined;
+        for ([_]pair.Leg{ self.config.buy, self.config.sell }, self.accounts, signal.prices, &orders, 0..) |leg, account, price, *order, index| {
+            const entry = shard.pairInstrument(account, leg.instrument) orelse return null;
+            if (entry.rules.version != price.rules_version or !entry.margin_configured) return null;
+            const asset = shard.asset_registry.get(entry.rules.settlement_asset) orelse return null;
+            const tick: canonical.Decimal = .{ .coefficient = entry.margin.price_tick_atoms, .scale = asset.definition.atomic_scale };
+            order.* = .{
+                .portfolio_identity = authority.portfolio_identity,
+                .exchange_account_identity = account,
+                .instrument_identity = leg.instrument,
+                .side = if (index == 0) .buy else .sell,
+                .time_in_force = .immediate_or_cancel,
+                .quantity = leg.quantity_lots,
+                .exact_limit_price = .{
+                    .ticks = std.math.cast(i64, price.ticks) orelse return error.Overflow,
+                    .rules_version = price.rules_version,
+                    .tick_coefficient = try tick.exactAtoms(gateway.ExactLimitPrice.tick_scale),
+                },
+            };
+        }
+        var group: gateway.GroupCandidate = .{ .len = 0 };
+        const frame = try gateway.encodeOutputGroupFrame(&group.bytes, .{
+            .schema_registry = @import("../runtime/production_contract.zig").schema_registry_identity,
+            .decision_domain = shard.decision_domain_identity,
+            .session = authority.host_activation_session,
+            .authorization = .{
+                .strategy_identity = self.strategy,
+                .config_version = authority.strategy_config_version,
+                .activation_identity = self.activation,
+                .activation_barrier = authority.host_activation_barrier,
+            },
+        }, 1, self.cursor, signal.sequence, &orders);
+        group.len = @intCast(frame.len);
+        return .{ .external_intent_group = group };
+    }
+};
+
+pub const Replay = struct {
+    shard: trading.TradingShard = .{},
+    scratch: trading.TradingShard = undefined,
+    instance: BookPair,
+    activation: ?@import("../trading/trading_shard_event.zig").VersionActivationEvent = null,
+
+    pub fn segment(context: *anyopaque, bytes: []const u8) !void {
+        const self: *Replay = @ptrCast(@alignCast(context));
+        var reader = try trading.journal.Reader.init(bytes);
+        while (true) {
+            const record = switch (try reader.next()) {
+                .end => {
+                    if (reader.offset != bytes.len) return error.NativeRecoveryLogUnavailable;
+                    return;
+                },
+                .record => |record| record,
+            };
+            if (record.sequence != self.instance.cursor + 1 or record.flags & 0xff != trading.journal.input_flag)
+                return error.NativeRecoveryLogUnavailable;
+            const input = try trading.decodeStableInput(record);
+            if (try trading.replayFactGroup(&reader, &self.shard, &self.scratch, record, input) != null)
+                return error.NativeRecoveryLogUnavailable;
+            _ = try self.instance.advance(&self.shard, input);
+            if (input == .core) switch (input.core.payload) {
+                .version_activation => |activation| self.activation = activation,
+                .version_activation_history_verified => |verified| self.activation = verified.activation,
+                else => {},
+            };
+        }
     }
 };

@@ -111,6 +111,7 @@ pub fn main(init: std.process.Init) !void {
         .journal = if (node.joint) |owner| try owner.committedTail() else &node.run.decision_journal,
         .context = node,
         .commit = Node.commit,
+        .writer = node.joint,
         .strategy = if (group) 9 else 16,
         .config_version = 1,
         .schema_registry = plan.compatibility.schema_registry,

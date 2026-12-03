@@ -3,6 +3,7 @@
 const std = @import("std");
 const trace = @import("hot_path_trace.zig");
 const durable = @import("../persistence/durable_store.zig");
+const native = @import("../strategy/native_instance.zig");
 const host_gateway = @import("../strategy/strategy_host_gateway.zig");
 const journal = @import("../persistence/journal.zig");
 const trading = @import("../trading/trading_shard.zig");
@@ -146,6 +147,7 @@ pub const Owner = struct {
     private_resume: [max_private_resume_bytes]u8 = undefined,
     private_resume_len: usize = 0,
     private_seed_restored: bool = false,
+    native_book_pair: ?native.BookPair = null,
 
     fn verifyRecoveredCursor(store: durable.Store, io: std.Io, root: history.Root, state: *const trading.AccountState) !void {
         const cursor = state.reconciliation_cursor orelse return;
@@ -461,7 +463,37 @@ pub const Owner = struct {
             self.closeAdmission();
             return error.PrivateRecoveryCapacity;
         };
-        return self.applyCommittedCandidate(input);
+        const before = self.shard.authoritativeBarrier();
+        const result = self.applyCommittedCandidate(input);
+        if (self.shard.authoritativeBarrier() != before and self.native_book_pair != null) {
+            self.advanceNativeBookPair(input) catch |err| {
+                self.native_book_pair.?.activation = 0;
+                std.log.err("native Book pair at decision barrier {d}: {s}", .{ self.shard.authoritativeBarrier(), @errorName(err) });
+            };
+        }
+        return result;
+    }
+
+    fn advanceNativeBookPair(self: *Owner, input: trading.CanonicalEvent) !void {
+        const instance = &self.native_book_pair.?;
+        const signal = (try instance.advance(&self.shard, input)) orelse return;
+        const payload = (try instance.candidate(&self.shard, signal)) orelse return;
+        const times = input.venue.envelope.times;
+        if (times.monotonic_ns == null) return;
+        _ = try self.apply(.{ .core = .{
+            .identity = self.shard.authoritativeBarrier() + 1,
+            .source_time = times.source_utc_ns orelse 0,
+            .receive_time = times.receive_utc_ns orelse 0,
+            .monotonic_time = times.monotonic_ns.?,
+            .wall_time = times.audit_utc_ns orelse 0,
+            .time_presence = .{
+                .source = times.source_utc_ns != null,
+                .receive = times.receive_utc_ns != null,
+                .monotonic = true,
+                .wall = times.audit_utc_ns != null,
+            },
+            .payload = payload,
+        } });
     }
 
     fn bindDecisionDomain(self: *Owner, event: trading.CoreEvent) anyerror!?trading.OrderCommand {

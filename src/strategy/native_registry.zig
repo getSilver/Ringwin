@@ -37,7 +37,39 @@ const observer = struct {
     };
 };
 
-pub const registrations = .{observer};
+const book_pair = struct {
+    pub const implementation = @import("native_book_pair.zig");
+    pub const definition: contract.Definition = .{
+        .definition_identity = "a21994db11534bf5b193c5aa89000010",
+        .name = "native_book_pair",
+        .entrypoint = "native_book_pair",
+        .algorithm_path = "src/strategy/native_book_pair.zig",
+        .algorithm_sha256 = contract.sha256(@embedFile("native_book_pair.zig")),
+        .config_schema = .{
+            .identity = "a21994db11534bf5b193c5aa89000011",
+            .version = 1,
+            .path = "share/ringwin/contracts/native_book_pair_config.json",
+            .sha256 = contract.sha256(@embedFile("native_book_pair_config.json")),
+        },
+        .state_schema = .{
+            .identity = "a21994db11534bf5b193c5aa89000012",
+            .version = 1,
+            .path = "share/ringwin/contracts/native_book_pair_state.json",
+            .sha256 = contract.sha256(@embedFile("native_book_pair_state.json")),
+        },
+        .compatibility = .{
+            .native_api = 1,
+            .canonical_schema = canonical.schema_version,
+            .schema_registry = core.schema_registry_identity,
+            .journal_schema = core.journal_schema_version,
+            .core_state_schema = core.state_schema_version,
+        },
+        .subscription = @intFromEnum(canonical.EventType.l2_book_snapshot),
+        .output = .intent_group,
+    };
+};
+
+pub const registrations = .{ observer, book_pair };
 
 // Compare slice contents, including nested schema strings, rather than addresses.
 fn equal(a: anytype, b: @TypeOf(a)) bool {
@@ -82,7 +114,10 @@ pub fn validate() !void {
         const Impl = registration.implementation;
         _ = @as(*const fn (Impl.Config) Impl.Error!Impl.State, &Impl.create);
         _ = @as(*const fn (Impl.Config, Impl.State) Impl.Error!void, &Impl.validate);
-        _ = @as(*const fn (Impl.Config, *Impl.State, u64, canonical.ReferencePrice) Impl.Error!void, &Impl.onReferencePrice);
+        switch (actual.output) {
+            .none => _ = @as(*const fn (Impl.Config, *Impl.State, u64, canonical.ReferencePrice) Impl.Error!void, &Impl.onReferencePrice),
+            .intent_group => _ = @as(*const fn (Impl.Config, *Impl.State, [2]?canonical.InstrumentPrice) Impl.Error!?Impl.Signal, &Impl.onBook),
+        }
     }
 }
 

@@ -405,8 +405,9 @@ def validate_native_bundle(files, policy):
         path(definition["algorithm_path"])
         digest(definition["algorithm_sha256"])
         native_compatibility(definition["compatibility"])
-        require(definition["subscription"] == 19 and type(definition["subscription"]) is int
-                and definition["output"] == "none", "unsupported native callback or output contract")
+        subscription, output = definition["subscription"], definition["output"]
+        require(type(subscription) is int and (subscription, output) in ((19, "none"), (17, "intent_group")),
+                "unsupported native callback or output contract")
         for kind in ("config_schema", "state_schema"):
             contract = definition[kind]
             fields(contract, {"identity", "version", "path", "sha256"})
@@ -424,7 +425,8 @@ def validate_native_bundle(files, policy):
                               package_manifest_sha256=manifest_hash), "native index identity or digest mismatch")
         record = dict(definition, runtime="native_static", manifest_path=inventory,
                       package_manifest_sha256=manifest_hash, validation="passed", trading_authorized=False,
-                      qualifications=[], subscriptions=[dict(event_type=19, schema_version=1)], output_kinds=[])
+                      qualifications=[], subscriptions=[dict(event_type=subscription, schema_version=1)],
+                      output_kinds=[] if output == "none" else [output])
         for kind in ("config_schema", "state_schema"):
             record[kind + "_sha256"] = definition[kind]["sha256"]
         records.append(record)

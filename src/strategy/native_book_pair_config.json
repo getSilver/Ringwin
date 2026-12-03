@@ -1,0 +1,1 @@
+{"fields":[{"name":"buy","type":"leg"},{"name":"sell","type":"leg"}],"leg_fields":[{"name":"instrument","type":"u128","minimum":1},{"name":"rules_version","type":"u64","minimum":1},{"name":"limit_ticks","type":"i64","minimum":1},{"name":"quantity_lots","type":"i64","minimum":1}],"invariants":["buy.instrument!=sell.instrument"],"unknown_fields":"reject"}
