@@ -1,5 +1,7 @@
 # 原生 StrategyDefinition 构建合同 v1
 
+以下静态合同继续用于 `strategy_bundle_v2`。独立发布的 Linux 共享库使用本文末尾的动态合同。
+
 本合同细化[02票](../.scratch/strategy-package-contract/issues/02-native-definition-build.md)，
 沿用 [GLOSSARY](../GLOSSARY.md) 与[共同合同](../.scratch/strategy-package-contract/issues/01-package-and-loading-contract.md)。
 它交付静态定义及构建清单；09票将其接入共同发布、实例绑定与显式启用。
@@ -115,3 +117,50 @@ Web 将绑定、状态、启停和恢复请求交给 Engine 内的同一 Writer�
 状态提交生命周期进度。Engine 重启后撤销旧激活，Web 恢复记录后须再次显式 EnableTrading。
 
 此入口支持已发布的 Book 原生实例及其生命周期。制品发布仍由现有节点发布流程负责，静态换代仍经节点发布与重启。
+
+## 独立发布 Linux 动态策略包
+
+使用节点批准的 Linux `native-strategies.json` 和项目锁定的 Zig。已有清单可直接使用。
+需要生成清单时，`zig build native-inventory -Dtarget=x86_64-linux-gnu` 只生成清单和合同。
+发布工具只编译 `native_book_pair.so`，为 Linux x86-64 GNU 目标使用 ReleaseSafe 和基线 CPU。
+
+```sh
+python tools/build-native-strategy-package.py \
+  --native-inventory /path/to/native-strategies.json \
+  --signing-key /path/to/release.key \
+  --definition-identity a21994db11534bf5b193c5aa89000101 \
+  --artifact-id native-book-pair-a --release-root /path/to/releases
+```
+
+更新算法时分配新的定义身份和制品 ID。制品使用 `payload_format=strategy_bundle_v3`。
+签名覆盖归档摘要，归档中的规范 JSON `strategy-manifest.json` 版本为 1，记录定义身份、库路径和
+SHA-256、配置和状态合同的身份、版本和摘要、核心兼容元组、Zig 版本、目标及 C ABI 版本。
+归档还包含实际库 `lib/native_book_pair.so` 和两份合同。包摘要是规范 JSON 的 SHA-256。
+
+在 Web 操作台点击「安装签名策略库」，输入命令输出中的节点本地 `manifest_path` 和
+`manifest_sha256`，确认审批。已安装的版本各有独立选项，按定义身份、包摘要和
+ReleaseArtifact 定位。重试同一制品复用目录。同一包以新制品 ID 重签时，回执返回已安装的
+制品 ID。安装只登记策略包和发布记录，保持 Engine 当前
+映像、进程和交易授权。
+
+### C ABI 1
+
+三个导出符号使用 C 调用约定。以下结构字段顺序固定，整数按目标的 64 位小端布局，
+各字段对齐为 8 字节。
+
+| 结构 | 字段 |
+| --- | --- |
+| Leg（40 字节） | `u64 instrument_low, instrument_high, rules_version`，`i64 limit_ticks, quantity_lots` |
+| Config（80 字节） | `Leg buy, sell` |
+| State（16 字节） | `u64 next_intent_sequence, inside_limits`。后者为 0 或 1 |
+| Price（24 字节） | `u64 rules_version, ticks_low`，`i64 ticks_high`。价格是有符号 i128，规则版本为 0 表示缺失健康报价 |
+
+- `uint32_t ringwin_native_book_pair_abi_version(void)` 返回 1。
+- `int32_t ringwin_native_book_pair_create(const Config *, State *)` 校验配置并初始化私有状态。
+- `int32_t ringwin_native_book_pair_on_book(const Config *, State *, const Price (*)[2], uint64_t *sequence)`
+  接收策略进程从已提交盘口和健康状态取出的两腿价格，顺序为买腿最优卖价、卖腿最优买价。
+  有信号时 `sequence` 返回第一腿的 IntentSequence，两腿沿用输入价格和配置数量。无信号时返回序号 0。
+
+调用方持有配置、私有状态和输入输出缓冲区。回调使用初始化时的同一份不可变配置和策略库返回的状态。
+初始化与回调返回 0 表示成功，返回 -1 时保留
+原缓冲区内容。状态布局仅供同版本 C ABI 调用；恢复合同使用 Rebuild。

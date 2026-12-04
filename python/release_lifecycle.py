@@ -14,8 +14,9 @@ import os
 import re
 import secrets
 import shutil
+import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Optional
 
 import strategy_package
@@ -119,6 +120,7 @@ class ReleaseArtifact:
     signature: str
     payload_bytes: bytes
     bundle: Optional[strategy_package.Bundle]
+    payload_format: str = "binary"
 
     @classmethod
     def load(cls, manifest_path: str, release_root: str, signing_key: bytes,
@@ -172,18 +174,20 @@ class ReleaseArtifact:
         if not isinstance(manifest["artifact_id"], str) or not manifest["artifact_id"]:
             raise ReleaseError("release artifact identity is invalid")
         payload_format = manifest.get("payload_format", "binary")
-        if payload_format not in ("binary", "strategy_bundle_v1", "strategy_bundle_v2"):
+        bundle_versions = {"strategy_bundle_v1": 1, "strategy_bundle_v2": 2,
+                           strategy_package.NATIVE_LIBRARY_FORMAT: 3}
+        if payload_format != "binary" and payload_format not in tuple(bundle_versions):
             raise ReleaseError("unsupported release payload format")
         try:
             bundle = (strategy_package.validate_bundle(payload_bytes, strategy_policy,
-                      version=2 if payload_format == "strategy_bundle_v2" else 1)
+                      version=bundle_versions[payload_format])
                       if payload_format != "binary" else None)
             registry = (bundle.packages[0]["compatibility"]["schema_registry"]
-                        if payload_format == "strategy_bundle_v2" else
+                        if bundle and payload_format != "strategy_bundle_v1" else
                         int(strategy_policy["compatibility"]["schema_registry"], 16) if bundle else None)
             if bundle and manifest["schema_registry"] != registry:
                 raise ReleaseError("release schema registry differs from the approved runtime")
-            if payload_format == "strategy_bundle_v2" and manifest["zig_version"] != strategy_policy["native_build"]["zig_version"]:
+            if bundle and payload_format != "strategy_bundle_v1" and manifest["zig_version"] != strategy_policy["native_build"]["zig_version"]:
                 raise ReleaseError("release compiler differs from the approved native build")
         except (ValueError, TypeError, KeyError, RecursionError) as error:
             raise ReleaseError(str(error)) from error
@@ -201,6 +205,7 @@ class ReleaseArtifact:
             signature=signature,
             payload_bytes=payload_bytes,
             bundle=bundle,
+            payload_format=payload_format,
         )
 
 
@@ -319,10 +324,25 @@ class FilesystemApplier:
         self.systemd_runner(["systemctl", "reload-or-restart", "ringwin-role.target"])
 
     def activate(self, artifact: ReleaseArtifact) -> None:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", artifact.artifact_id):
+        self.install(artifact)
+        pointer = os.path.join(self.version_root, "current")
+        previous_target = self.current_artifact()
+        try:
+            self._publish_pointer(artifact.artifact_id)
+            self._restart()
+        except Exception:
+            self._restore_previous(pointer, previous_target)
+            raise
+
+    def version_directory(self, artifact_id: str) -> str:
+        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", artifact_id)
+                or artifact_id.lower() == "current"):
             raise ReleaseError("release artifact identity is unsafe for a version directory")
+        return os.path.join(self.version_root, artifact_id)
+
+    def install(self, artifact: ReleaseArtifact) -> None:
+        final_dir = self.version_directory(artifact.artifact_id)
         os.makedirs(self.version_root, mode=0o750, exist_ok=True)
-        final_dir = os.path.join(self.version_root, artifact.artifact_id)
         if os.path.lexists(final_dir) and (self._is_link(final_dir) or not os.path.isdir(final_dir)):
             raise ReleaseError("existing version is not a regular version directory")
         temporary_dir = os.path.join(
@@ -364,7 +384,6 @@ class FilesystemApplier:
                         os.fsync(directory_fd)
                     finally:
                         os.close(directory_fd)
-            pointer = os.path.join(self.version_root, "current")
             if os.path.exists(final_dir):
                 expected_names = set(files) | {"manifest.sha256"}
                 if artifact.bundle:
@@ -412,14 +431,6 @@ class FilesystemApplier:
                 os.replace(temporary_dir, final_dir)
                 self._sync_root()
 
-            previous_target = self.current_artifact()
-
-            try:
-                self._publish_pointer(artifact.artifact_id)
-                self._restart()
-            except Exception as activation_error:
-                self._restore_previous(pointer, previous_target)
-                raise activation_error
         except Exception:
             self._discard_staging(temporary_dir)
             raise
@@ -523,8 +534,12 @@ class ReleaseManager:
                             record.get("command_fingerprint", ""), record["result"])
         if isinstance(self.applier, FilesystemApplier):
             self._publication_unknown = self.applier.current_artifact() != self.active_artifact()
-        if self._records and self._records[-1].get("event") == "release_activation_unknown":
-            self._publication_unknown = True
+        for record in reversed(self._records):
+            if record.get("event") == "release_activation_unknown":
+                self._publication_unknown = True
+                break
+            if record.get("event") == "release_activated":
+                break
 
     def records(self) -> list[dict]:
         return list(self._records)
@@ -532,7 +547,7 @@ class ReleaseManager:
     def _registrations(self) -> list[dict]:
         packages = {}
         for record in self._records:
-            if record.get("event") == "release_activated":
+            if record.get("event") in ("release_activated", "strategy_package_installed"):
                 for package in record.get("strategy_packages", []):
                     packages[package["definition_identity"]] = package
         if isinstance(self.applier, FilesystemApplier):
@@ -552,6 +567,8 @@ class ReleaseManager:
         packages = self._registrations()
         for package in packages:
             package["active_release"] = package["release_artifact"] == self.active_artifact()
+            if package.get("runtime") == "native_dynamic":
+                package["installed"] = True
         by_hash = {p["package_manifest_sha256"]: p for p in packages}
         rejected = []
         for path in self.qualification_manifests:
@@ -621,17 +638,18 @@ class ReleaseManager:
     def _run_locked(self, command_identity: int, manifest_path: str,
                     expected_active: Optional[str], operation: str,
                     fingerprint: str, expected_manifest_sha256=None) -> dict:
+        install_only = operation == "install_strategy_package"
         if command_identity in self._results:
             previous_fingerprint, previous_result = self._results[command_identity]
             if previous_fingerprint != fingerprint:
                 raise ReleaseError("release command identity conflict")
-            if not self._publication_unknown or previous_result["status"] == "unknown":
+            if install_only or not self._publication_unknown or previous_result["status"] == "unknown":
                 return previous_result
         current = self.active_artifact()
-        if self._publication_unknown:
+        if not install_only and self._publication_unknown:
             return {"status": "unknown", "reason": "release publication requires reconciliation",
                     "active_artifact": None}
-        if current != expected_active:
+        if not install_only and current != expected_active:
             result = {"status": "rejected", "reason": "active release precondition failed",
                       "active_artifact": current}
             self._record_result(command_identity, operation, result, current, fingerprint)
@@ -639,6 +657,13 @@ class ReleaseManager:
         try:
             artifact = ReleaseArtifact.load(manifest_path, self.release_root, self.signing_key,
                                             self.strategy_policy)
+            native_library = artifact.payload_format == strategy_package.NATIVE_LIBRARY_FORMAT
+            if native_library and not install_only:
+                raise ReleaseError("native library artifacts require the strategy package install operation")
+            if install_only and not native_library:
+                raise ReleaseError("strategy package install requires a native library artifact")
+            if install_only and (sys.platform != "linux" or not isinstance(self.applier, FilesystemApplier)):
+                raise ReleaseError("native library installation requires the Linux filesystem applier")
             if artifact.bundle and expected_manifest_sha256 is None:
                 raise ReleaseError("bundle requires the approved release manifest SHA-256")
             if expected_manifest_sha256 is not None and (
@@ -646,13 +671,12 @@ class ReleaseManager:
                     or not re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256)
                     or expected_manifest_sha256 != artifact.manifest_sha256):
                 raise ReleaseError("approved release manifest SHA-256 mismatch")
-            registered = {p["definition_identity"]: p["package_manifest_sha256"]
-                          for p in self._registrations()}
+            registered = {p["definition_identity"]: p for p in self._registrations()}
             if "strategy_packages" in artifact.test_results:
                 raise ReleaseError("qualification evidence is not a deployable runtime")
             if artifact.bundle:
                 schema_contents = {}
-                for package in self._registrations() + list(artifact.bundle.packages):
+                for package in (*registered.values(), *artifact.bundle.packages):
                     for kind in ("config_schema", "state_schema"):
                         schema = package[kind]
                         key = (schema["identity"], schema["version"])
@@ -661,11 +685,32 @@ class ReleaseManager:
                             raise ReleaseError("schema identity and version already names different content")
                 for package in artifact.bundle.packages:
                     previous = registered.get(package["definition_identity"])
-                    if previous is not None and previous != package["package_manifest_sha256"]:
+                    if previous is not None and previous["package_manifest_sha256"] != package["package_manifest_sha256"]:
                         raise ReleaseError("definition identity already names different package content")
         except ReleaseError as error:
             result = {"status": "rejected", "reason": str(error), "active_artifact": current}
             self._record_result(command_identity, operation, result, current, fingerprint)
+            return result
+        if install_only:
+            package = artifact.bundle.packages[0]
+            previous = registered.get(package["definition_identity"])
+            published = artifact
+            try:
+                if previous and previous["release_artifact"] != artifact.artifact_id:
+                    if os.path.lexists(self.applier.version_directory(artifact.artifact_id)):
+                        raise ReleaseError("artifact identity already names an installed release")
+                    # The package digest binds every file. Verify against the original release directory.
+                    published = replace(artifact, artifact_id=previous["release_artifact"],
+                                        manifest_sha256=previous["release_manifest_sha256"])
+                self.applier.install(published)
+            except (ValueError, OSError) as error:
+                result = {"status": "rejected", "reason": str(error), "active_artifact": current}
+            else:
+                result = {"status": "installed" if published is artifact else "reused",
+                          "artifact_id": published.artifact_id,
+                          "package_manifest_sha256": package["package_manifest_sha256"],
+                          "active_artifact": current, "trading_authorized": False}
+            self._record_result(command_identity, operation, result, current, fingerprint, artifact=artifact)
             return result
         if not self.candidate_check(artifact):
             result = {"status": "rejected", "reason": "candidate safety check failed",
@@ -700,6 +745,8 @@ class ReleaseManager:
                        current: Optional[str], command_fingerprint: str,
                        artifact: Optional[ReleaseArtifact] = None) -> None:
         event = {"activated": "release_activated",
+                 "installed": "strategy_package_installed",
+                 "reused": "strategy_package_reused",
                  "unknown": "release_activation_unknown"}.get(
                      result["status"], "release_rejected")
         record = {
@@ -712,22 +759,28 @@ class ReleaseManager:
             "active_before": current,
             "result": result,
         }
-        if artifact and artifact.bundle and result["status"] == "activated":
+        if artifact and artifact.bundle and result["status"] in ("activated", "installed"):
             record["strategy_packages"] = [dict(package, release_artifact=artifact.artifact_id)
                                            for package in artifact.bundle.packages]
+            if result["status"] == "installed":
+                record["strategy_packages"][0]["release_manifest_sha256"] = artifact.manifest_sha256
         try:
             self._append(record)
         except OSError:
-            self._publication_unknown = True
+            if operation != "install_strategy_package":
+                self._publication_unknown = True
             result.clear()
             result.update(status="unknown", reason="release result could not be persisted",
-                          active_artifact=None)
+                          active_artifact=self.active_artifact())
         self._results[command_identity] = (command_fingerprint, result)
 
     def deploy(self, command_identity: int, manifest_path: str,
                expected_active: Optional[str], expected_manifest_sha256=None) -> dict:
         return self._run(command_identity, manifest_path, expected_active, "deploy_release",
                          expected_manifest_sha256)
+
+    def install_strategy_package(self, command_identity: int, manifest_path: str, manifest_sha256) -> dict:
+        return self._run(command_identity, manifest_path, None, "install_strategy_package", manifest_sha256)
 
     def forward_rollback(self, command_identity: int, manifest_path: str,
                          expected_active: Optional[str], expected_manifest_sha256=None) -> dict:

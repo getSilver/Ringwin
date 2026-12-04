@@ -44,6 +44,7 @@ HIGH_RISK_KINDS = {
     "resolve_latch",
     "kill_switch",
     "deploy_release",
+    "install_strategy_package",
     "forward_rollback",
     "credential_activate",
     "credential_revoke",
@@ -61,6 +62,7 @@ CONSEQUENCE_TEXT = {
     "resolve_latch": "解除一个已锁存的安全栅栏原因；解除后仍需显式 EnableTrading。",
     "kill_switch": "立即禁止目标分片新增风险并撤销全部挂单；不自动平仓，需人工解除。",
     "deploy_release": "验证并激活指定签名 ReleaseArtifact，目标范围会经历排空和版本切换。",
+    "install_strategy_package": "安装指定签名的策略包。该操作只登记可选版本，交易授权仍需单独启用。",
     "forward_rollback": "以新的正向发布切换到指定旧代码；不回滚订单、成交、持仓或账本。",
     "credential_activate": "激活指定凭证版本；旧凭证按生命周期策略退出。",
     "credential_revoke": "吊销指定凭证版本；相关交易权限必须先安全关闭。",
@@ -120,7 +122,7 @@ def _commands_match(a: dict, b: dict) -> bool:
     if not all(int(a.get(field, 0) or 0) == int(b.get(field, 0) or 0)
                for field in integer_fields):
         return False
-    exact_fields = ("target", "manifest_path", "expected_active", "details", "strategy_identity")
+    exact_fields = ("target", "manifest_path", "manifest_sha256", "expected_active", "details", "strategy_identity")
     return all(a.get(field) == b.get(field) for field in exact_fields)
 
 
@@ -392,7 +394,7 @@ class ControlPlaneApp:
         if status != 200:
             return status, body
         kind = command.get("kind")
-        if kind not in CONSEQUENCE_TEXT:
+        if kind not in CONSEQUENCE_TEXT or kind == "install_strategy_package":
             return 400, {"ok": False, "error": "unknown command kind"}
         command_identity = _parse_u128(command.get("command_identity")) \
             if command.get("command_identity") is not None else None
@@ -467,11 +469,11 @@ class ControlPlaneApp:
         status, body = self.authorize(headers)
         if status != 200:
             return status, body
-        if self.release_manager is None or self.lifecycle_outbox is None:
-            return 503, {"ok": False, "error": "lifecycle backend unavailable"}
         kind = command.get("kind")
+        if self.release_manager is None or (self.lifecycle_outbox is None and kind != "install_strategy_package"):
+            return 503, {"ok": False, "error": "lifecycle backend unavailable"}
         supported = set(release_lifecycle.LIFECYCLE_KINDS) | {
-            "deploy_release", "forward_rollback"}
+            "deploy_release", "forward_rollback", "install_strategy_package"}
         if kind not in supported:
             return 400, {"ok": False, "error": "unknown lifecycle command"}
         command_identity = _parse_u128(command.get("command_identity"))
@@ -505,6 +507,9 @@ class ControlPlaneApp:
                 result = self.release_manager.forward_rollback(
                     command_identity, command["manifest_path"], command.get("expected_active"),
                     command.get("manifest_sha256"))
+            elif kind == "install_strategy_package":
+                result = self.release_manager.install_strategy_package(
+                    command_identity, command["manifest_path"], command["manifest_sha256"])
             else:
                 result = self.lifecycle_outbox.submit(
                     command_identity, kind, command.get("target", "global"),

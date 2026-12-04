@@ -53,7 +53,7 @@
 let CSRF = "";
 let SHARDS = [];
 const HIGH_RISK = ["enable_trading","de_risk","stop_keep_positions","resolve_latch","kill_switch"];
-const LIFECYCLE_HIGH_RISK = ["deploy_release","forward_rollback","credential_activate",
+const LIFECYCLE_HIGH_RISK = ["deploy_release","install_strategy_package","forward_rollback","credential_activate",
   "credential_revoke","failover"];
 const PAGES = ["总览","持仓挂单","风险与保证金","盈亏","操作台","命令历史","交易所凭证"];
 let currentPage = 0;
@@ -269,6 +269,7 @@ function escaped(value){
   return el.innerHTML;
 }
 let strategyPackageChoices = [];
+let selectedNativePackage = "";
 async function loadPackages(){
   const el = document.getElementById("packages"); if (!el) return;
   try {
@@ -276,10 +277,13 @@ async function loadPackages(){
     if (status !== 200) { el.textContent = body.error || "登记查询失败"; return; }
     const packages = body.strategy_packages || [];
     strategyPackageChoices = packages;
-    el.innerHTML = `<p>当前发布：${escaped(body.active_artifact || "未确认")}；安装不授予交易权限。</p>` +
+    el.innerHTML = `<p>当前发布：${escaped(body.active_artifact || "未确认")}；安装不授予交易权限。</p>
+      <button onclick="submitLifecycle('install_strategy_package',0)">安装签名策略库</button>` +
       (packages.length ? `<table><tr><th>定义 / 包摘要</th><th>发布 / 验证</th><th>资格范围</th></tr>` +
-        packages.map((p,index)=>`<tr><td>${escaped(p.name)} (${escaped(p.runtime || "python")})<br>${escaped(p.definition_identity)}<br>${escaped(p.package_manifest_sha256)}${p.active_release ? `<br><button onclick="selectStrategyPackage(${index})">选择定义并绑定实例</button>` : ""}</td>
-          <td>${escaped(p.release_artifact)}${p.active_release ? "（当前发布）" : "（已登记）"}<br>${escaped(p.validation)}；无交易授权</td>
+        packages.map((p,index)=>`<tr><td>${escaped(p.name)} (${escaped(p.runtime || "python")})<br>${escaped(p.definition_identity)}<br>${escaped(p.package_manifest_sha256)}${p.installed ? `<br><label><input type="radio" name="native-strategy-package"
+            ${p.package_manifest_sha256 === selectedNativePackage ? "checked" : ""} onchange="selectedNativePackage = strategyPackageChoices[${index}].package_manifest_sha256"> 选择此版本</label>`
+            : p.active_release ? `<br><button onclick="selectStrategyPackage(${index})">选择定义并绑定实例</button>` : ""}</td>
+          <td>${escaped(p.release_artifact)}${p.installed ? "（已安装）" : p.active_release ? "（当前发布）" : "（已登记）"}<br>${escaped(p.validation)}；无交易授权</td>
           <td>${p.qualifications.length ? p.qualifications.map(q=>`${escaped(q.status)}<br>${escaped(JSON.stringify(q.scope))}`).join("<br>") : "资格待取得"}</td></tr>`).join("") + `</table>` : "尚无策略包登记。") +
       (body.qualification_rejections || []).map(r=>`<p>资格报告拒绝：${escaped(r.reason)}</p>`).join("") +
       (body.release_records || []).slice(-10).reverse().map(r=>`<p>${escaped(r.artifact_id || "候选发布")}：${escaped(r.result.status)} ${escaped(r.result.reason || "")}</p>`).join("");
@@ -498,13 +502,14 @@ function newIdentity(){
 async function submitLifecycle(kind, target){
   const command = {kind, target_identity:String(target), target:String(target),
                    command_identity:newIdentity()};
-  if (kind === "deploy_release" || kind === "forward_rollback") {
-    command.manifest_path = prompt("请输入已批准 ReleaseArtifact manifest 路径:");
+  if (kind === "install_strategy_package" || kind === "deploy_release" || kind === "forward_rollback") {
+    const install = kind === "install_strategy_package";
+    command.manifest_path = prompt("请输入已批准 ReleaseArtifact manifest 路径");
     if (!command.manifest_path) return;
-    const digest = prompt("已批准制品清单 SHA-256（旧单二进制发布可留空）:");
-    if (digest === null) return;
+    const digest = prompt(install ? "已批准策略库制品清单 SHA-256" : "已批准制品清单 SHA-256（旧单二进制发布可留空）");
+    if (digest === null || (install && !digest)) return;
     if (digest) command.manifest_sha256 = digest;
-    command.expected_active = prompt("当前 active artifact（留空表示首次发布）:") || null;
+    if (!install) command.expected_active = prompt("当前 active artifact（留空表示首次发布）:") || null;
   } else if (kind === "credential_rotate") {
     const version = prompt("请输入凭证版本号:");
     if (!version) return;
@@ -513,14 +518,15 @@ async function submitLifecycle(kind, target){
   if (LIFECYCLE_HIGH_RISK.includes(kind)) {
     const [ws, warning] = await api("POST","/risk-warning",command);
     if (ws !== 200) return toast(`⚠ ${warning.error}`, "bad");
-    if (!confirmRiskDialog(warning)) return;
+    const subject = kind === "install_strategy_package" ? `制品清单 SHA-256 ${command.manifest_sha256}` : undefined;
+    if (!confirmRiskDialog(warning, subject)) return;
     command.risk_warning_acknowledged = true;
     command.risk_warning_identity = warning.warning_identity;
   }
   const [status, body] = await api("POST","/lifecycle",command);
   const result = body.result || {};
-  const accepted = status === 200 && ["activated", "queued"].includes(result.status);
-  const outcome = status === 200 ? `${result.status || "unknown"} ${result.reason || ""}` : body.error;
+  const accepted = status === 200 && ["activated", "installed", "reused", "queued"].includes(result.status);
+  const outcome = status === 200 ? `${result.status || "unknown"} ${result.reason || result.artifact_id || ""}` : body.error;
   toast(`${kind}：${outcome}`, accepted ? "ok" : "bad");
   feedLines.unshift(`${new Date().toTimeString().slice(0,8)} ${kind}` +
                     ` ${outcome}`);
@@ -530,10 +536,10 @@ function expectedVersion(target){
   const s = SHARDS.find(x=>String(x.target_identity)===String(target));
   return s ? s.operational_version : 0;
 }
-function confirmRiskDialog(warning){
+function confirmRiskDialog(warning, subject = `shard-${warning.target_identity}`){
   return window.confirm(
     `⚠ 高风险操作 RiskWarning (${warning.warning_identity})\n\n`+
-    `对象: shard-${warning.target_identity}\n操作: ${warning.kind}\n\n`+
+    `对象: ${subject}\n操作: ${warning.kind}\n\n`+
     `后果: ${warning.consequence}\n\n确认执行?`);
 }
 async function openLatchFlow(target){

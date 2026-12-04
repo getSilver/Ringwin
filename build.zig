@@ -1,6 +1,6 @@
 const std = @import("std");
 
-const expected_zig_version = "0.17.0-dev.315+5b647b792";
+const expected_zig_version = std.mem.trim(u8, @embedFile(".zig-version"), "\r\n");
 const native_registry = @import("src/strategy/native_registry.zig");
 const native_manifest = @import("src/strategy/native_manifest.zig");
 

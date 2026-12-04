@@ -23,6 +23,10 @@ COMPATIBILITY = {"host_build", "python_abi", "host_protocol", "schema_registry",
 MANIFEST = {"format_version", "definition_identity", "name", "runtime", "entrypoint",
             "strategy_api_version", "compatibility", "config_schema", "state_schema",
             "subscriptions", "output_kinds", "limits", "files", "evidence"}
+NATIVE_LIBRARY_FORMAT = "strategy_bundle_v3"
+NATIVE_LIBRARY_MANIFEST = "strategy-manifest.json"
+NATIVE_LIBRARY_PATH = "lib/native_book_pair.so"
+NATIVE_LIBRARY_TARGET = "x86_64-linux-gnu"
 
 
 class PackageError(ValueError):
@@ -217,7 +221,7 @@ def validate_bundle(data, policy, version=1):
             uint(maximum)
         subscriptions(policy["subscriptions"])
     else:
-        require(version == 2, "unsupported bundle version")
+        require(version in (2, 3), "unsupported bundle version")
         fields(policy, {"native_build"})
     require(len(data) <= MAX_BUNDLE_BYTES, "bundle capacity exceeded")
     files, folded, total = {}, set(), 0
@@ -255,6 +259,8 @@ def validate_bundle(data, policy, version=1):
 
     if version == 2:
         return validate_native_bundle(files, policy)
+    if version == 3:
+        return validate_native_library(files, policy["native_build"])
     require("runtime-lock.json" in files and "strategy-index.json" in files,
             "bundle runtime lock or strategy index missing")
     lock_bytes = files["runtime-lock.json"]
@@ -371,6 +377,50 @@ def native_compatibility(value):
     for v in value.values():
         uint(v, 64)
     require(value["native_api"] == 1, "unsupported native API")
+
+
+def validate_native_library(files, build):
+    manifest = parse_json(files[NATIVE_LIBRARY_MANIFEST])
+    fields(manifest, {"format_version", "runtime", "definition_identity", "name", "abi_version",
+                      "zig_version", "target", "compatibility", "config_schema", "state_schema",
+                      "library_path", "library_sha256"})
+    require(type(manifest["format_version"]) is int and manifest["format_version"] == 1
+            and manifest["runtime"] == "native_dynamic" and manifest["name"] == "native_book_pair",
+            "unsupported native library manifest")
+    require(type(manifest["abi_version"]) is int and manifest["abi_version"] == 1,
+            "unsupported native library ABI")
+    require(manifest["target"] == NATIVE_LIBRARY_TARGET and manifest["zig_version"] == build["zig_version"]
+            and build["target"].startswith(("x86_64-linux-", "x86_64-linux.")),
+            "native library toolchain or target mismatch")
+    identity(manifest["definition_identity"])
+    require(all(d["definition_identity"] != manifest["definition_identity"] for d in build["definitions"]),
+            "native library definition identity belongs to a static definition")
+    definition = next((d for d in build["definitions"] if d["name"] == "native_book_pair"), None)
+    require(definition is not None, "native book pair contract is missing from the approved inventory")
+    native_compatibility(manifest["compatibility"])
+    require(manifest["compatibility"] == definition["compatibility"], "native library compatibility mismatch")
+    require(manifest["library_path"] == NATIVE_LIBRARY_PATH, "unexpected native library path")
+    library = files[NATIVE_LIBRARY_PATH]
+    # ELF64 little-endian ET_DYN, EM_X86_64. Loading belongs to the strategy process.
+    require(library[:7] == b"\x7fELF\x02\x01\x01" and library[16:20] == b"\x03\x00\x3e\x00",
+            "invalid Linux x86-64 shared library")
+    require(hashlib.sha256(library).hexdigest() == manifest["library_sha256"], "native library digest mismatch")
+    expected = {NATIVE_LIBRARY_MANIFEST, NATIVE_LIBRARY_PATH}
+    for kind in ("config_schema", "state_schema"):
+        contract = manifest[kind]
+        require(canonical(contract) == canonical(definition[kind]), "native library schema contract mismatch")
+        name = contract["path"]
+        require(hashlib.sha256(files[name]).hexdigest() == contract["sha256"], "native library schema digest mismatch")
+        expected.add(name)
+    require(set(files) == expected, "undeclared native library file")
+    record = dict(manifest, manifest_path=NATIVE_LIBRARY_MANIFEST,
+                  package_manifest_sha256=hashlib.sha256(files[NATIVE_LIBRARY_MANIFEST]).hexdigest(),
+                  config_schema_sha256=manifest["config_schema"]["sha256"],
+                  state_schema_sha256=manifest["state_schema"]["sha256"],
+                  validation="passed", trading_authorized=False, qualifications=[],
+                  subscriptions=[dict(event_type=definition["subscription"], schema_version=1)],
+                  output_kinds=[definition["output"]])
+    return Bundle(MappingProxyType(files), (record,), ())
 
 
 def validate_native_bundle(files, policy):
