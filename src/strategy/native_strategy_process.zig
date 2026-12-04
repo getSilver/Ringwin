@@ -40,6 +40,11 @@ pub const Process = struct {
     library_path: []const u8,
     barrier: u64,
     session: Session,
+    release: u64 = 0,
+    schema: u32 = 0,
+    predecessor: ?u128 = null,
+    cutover_draining: bool = false,
+    cutover_barrier: ?u64 = null,
     restoring_binding: bool = false,
     activation: ?gateway.AppliedActivation = null,
     backlog_full: bool = false,
@@ -54,6 +59,7 @@ pub const Process = struct {
     phase: std.atomic.Value(Phase) = .init(.Recovering),
     failure: anyerror = undefined,
     cursor: u64 = 0,
+    queued_cursor: u64 = 0,
     state: abi.State = .{ .next_intent_sequence = 1, .inside_limits = 0 },
     observations: u64 = 0,
     suppressed_candidates: u64 = 0,
@@ -76,11 +82,15 @@ pub const Process = struct {
     }
 
     pub fn close(process: *Process) void {
-        process.cancelled.store(true, .release);
-        process.output.close(process.io);
+        process.cancel();
         process.thread.join();
         process.gpa.free(process.library_path);
         process.gpa.destroy(process);
+    }
+
+    pub fn cancel(process: *Process) void {
+        process.cancelled.store(true, .release);
+        process.output.close(process.io);
     }
 
     fn run(process: *Process) void {
@@ -204,13 +214,13 @@ pub const Process = struct {
     }
 
     pub fn enqueue(process: *Process, delivery: Delivery) void {
-        if (process.failed()) return;
+        if (process.failed() or delivery.cursor <= process.queued_cursor) return;
         const count = process.input.put(process.io, &.{delivery}, 0) catch unreachable;
         if (count == 0) {
             process.backlog_full = true;
             process.cancelled.store(true, .release);
             process.output.close(process.io);
-        }
+        } else process.queued_cursor = delivery.cursor;
     }
 
     pub fn take(process: *Process) ?Completion {
@@ -277,6 +287,8 @@ pub const Process = struct {
             .reason = if (process.backlog_full) "NativeObservationBacklogFull" else if (phase.failed()) @errorName(process.failure) else "",
             .cursor = if (phase != .Recovering and process.cursor >= process.barrier) process.cursor else 0,
             .barrier = process.barrier,
+            .cutover_draining = process.cutover_draining,
+            .cutover_barrier = process.cutover_barrier,
             .session = process.session,
             .recovery_incomplete = phase.failed() and process.restoring_binding and process.cursor < process.barrier,
             .state_digest = if (!failed_process and phase == .Ready) process.stateDigest() else null,

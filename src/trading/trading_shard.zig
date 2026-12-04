@@ -5402,9 +5402,9 @@ pub const TradingShard = struct {
         return result;
     }
 
-    /// V1 replacement cannot inherit unresolved management or economic work.
+    /// A successor can inherit settled portfolio positions, but no open strategy responsibility.
     pub fn requireSuccessorClosure(self: *const TradingShard, strategy: u128) !void {
-        if (!self.oms.openOrdersClosed() or self.oms.recovery_only or self.pending_history_candidate != null or
+        if (!self.oms.openOrdersClosed() or self.oms.recovery_only or self.unresolvedEconomicGate() or self.pending_history_candidate != null or
             self.pending_safety_history_candidate != null or self.deferred_history_admission_count != 0)
             return error.SuccessorResponsibilityOpen;
         for (self.cycles.records[0..self.cycles.count]) |cycle|
@@ -5428,11 +5428,10 @@ pub const TradingShard = struct {
                     return error.SuccessorResponsibilityOpen;
             }
             if (state.economic_projection.portfolioLayer(portfolio)) |layer| {
-                if (layer.spot.quantity != 0 or layer.swap.quantity != 0 or layer.spot_asset_atoms != 0 or layer.margin_atoms != 0)
+                // Legacy scalar positions lack the instrument ownership used for handoff.
+                if (layer.instrument_position_count == 0 and
+                    (layer.spot.quantity != 0 or layer.swap.quantity != 0 or layer.spot_asset_atoms != 0 or layer.margin_atoms != 0))
                     return error.SuccessorResponsibilityOpen;
-                for (layer.instrument_positions[0..layer.instrument_position_count]) |position|
-                    if (position.position.quantity != 0 or position.position.open_cost_atoms != 0 or position.spot_asset_atoms != 0 or position.margin_atoms != 0)
-                        return error.SuccessorResponsibilityOpen;
             }
             try state.economic_projection.assertClosed();
         }
@@ -7362,7 +7361,6 @@ fn validateSnapshotStateInner(shard: *const TradingShard, validate_partitions: b
             .{ refs.capability, EventKind.capability_profile_activated },
             .{ refs.instrument_rules, EventKind.instrument_rules_activated },
             .{ refs.margin_rules, EventKind.margin_rules_activated },
-            .{ refs.config, EventKind.strategy_activated },
         };
         inline for (typed_refs) |pair| {
             const ref = pair[0];
@@ -7373,6 +7371,17 @@ fn validateSnapshotStateInner(shard: *const TradingShard, validate_partitions: b
                 if (ref.barrier > shard.authoritativeBarrier() or ref.identity == 0 or ref.version == 0) return error.InvalidSnapshotState;
                 if (needs_facts and (shard.trace.factAt(ref.barrier) orelse return error.InvalidSnapshotState).kind != kind) return error.InvalidSnapshotState;
             }
+        }
+        const config_ref = refs.config;
+        if (config_ref.barrier == 0) {
+            if (config_ref.identity != 0 or config_ref.version != 0) return error.InvalidSnapshotState;
+        } else {
+            if (config_ref.barrier > shard.authoritativeBarrier() or config_ref.identity == 0 or config_ref.version == 0)
+                return error.InvalidSnapshotState;
+            if (needs_facts) switch ((shard.trace.factAt(config_ref.barrier) orelse return error.InvalidSnapshotState).kind) {
+                .strategy_activated, .version_activated => {},
+                else => return error.InvalidSnapshotState,
+            };
         }
         const trading_ref = refs.instrument_trading;
         if (trading_ref.barrier == 0) {

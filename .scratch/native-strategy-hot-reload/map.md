@@ -31,7 +31,8 @@ Status: open
 
 ## Frontier
 
-- [06 在同一 Engine 中由 A 切换到 B](issues/06-cut-over-successor.md)
+- [07 按 Writer 事实恢复中断的切换](issues/07-recover-interrupted-cutover.md)
+- [08 用历史签名内容完成 ForwardRollback](issues/08-forward-rollback.md)
 
 ## Decisions so far
 
@@ -53,9 +54,12 @@ Status: open
 同一屏障的状态摘要、游标和下一 IntentSequence 与连续运行一致。缺少已归档历史时拒绝启用，
 完整重放保留既有命令，显式重新启用后可继续原意图序号空间。
 
+[工单 06](issues/06-cut-over-successor.md#验收) 已验收同一 Engine 内的无权候选预热、旧责任门槛、
+单次持久换代和 VirtualPortfolio 历史承接。B 显式启用后按新的盘口边界提交双腿模拟成交。
+
 ## Not yet specified
 
-后续工单覆盖换代及其中断恢复与回退。
+后续工单覆盖切换中断恢复与回退。
 
 ## Out of scope
 
