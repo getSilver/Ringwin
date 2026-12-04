@@ -307,7 +307,11 @@ async function loadInstances(){
     el.innerHTML = body.instances.map(r=>`<div>${escaped(r.binding.strategy_identity)}：
       ${escaped(r.status)} ${escaped(r.reason)}；${r.trading_authorized ? "核心已授权交易" : "无交易授权"}<br>
       ${r.runtime === "native_dynamic" ? `已绑定 ${escaped(r.binding.release_artifact)} / ${escaped(r.binding.package_manifest_sha256)}<br>
-      StrategyCursor ${escaped(r.recovery.cursor)} / 屏障 ${escaped(r.recovery.barrier)}<br>` : ""}
+      ConfigVersion ${escaped(r.binding.config_version)} / ${escaped(r.binding.config_sha256)}<br>
+      会话 ${escaped(r.evidence?.session ? JSON.stringify(r.evidence.session) : "—")}<br>
+      StrategyCursor ${escaped(r.recovery.cursor)} / 屏障 ${escaped(r.recovery.barrier)}<br>
+      ${r.evidence?.state_digest ? `状态摘要 ${escaped(r.evidence.state_digest)}<br>下一 IntentSequence ${escaped(r.evidence.next_intent_sequence)}<br>` : ""}
+      ${r.evidence?.recovery_incomplete ? "恢复未完成<br>" : ""}` : ""}
       ${Array.isArray(r.pair_trading_list) ? r.pair_trading_list.length
         ? r.pair_trading_list.map(pair => renderPairApproval(pair, body.can_revoke_pairs)).join("")
         : "策略交易名单为空，请从跨所机会扫描器添加配对<br>"
@@ -326,7 +330,7 @@ async function loadInstances(){
       ${r.status === "Ready" || r.status === "Trading" ? `<button onclick="updateStrategyConfig('${escaped(r.binding.strategy_identity)}',${r.binding.config_version})">更新参数 Keep/Rebuild</button>` : ""}
       ${r.status === "Ready" ? `<button onclick="controlStrategyInstance('enable_trading','${escaped(r.binding.strategy_identity)}','${BigInt('0x'+r.binding.decision_domain)}','${escaped(r.evidence?.operational_version ?? "")}')">EnableTrading</button>` : ""}
       ${r.status === "Trading" ? `<button onclick="controlStrategyInstance('trading_pause','${escaped(r.binding.strategy_identity)}','${BigInt('0x'+r.binding.decision_domain)}','${escaped(r.evidence?.operational_version ?? "")}')">停用交易</button>` : ""}
-      ${r.status === "Stopped" ? `<button onclick="recoverStrategyInstance('${escaped(r.binding.strategy_identity)}')">从 checkpoint 无权恢复</button>` : ""}`}</div>`).join("") || "尚无实例。";
+      ${r.status === "Stopped" ? `<button onclick="recoverStrategyInstance('${escaped(r.binding.strategy_identity)}')">${r.runtime === "native_dynamic" ? "恢复原实例" : "从 checkpoint 无权恢复"}</button>` : ""}`}</div>`).join("") || "尚无实例。";
   } catch (error) { el.textContent = "实例查询失败，请重试。"; }
 }
 
@@ -437,7 +441,8 @@ async function recoverStrategyInstance(identity){
     try { [status, body] = await pending; } finally { clearInterval(timer); }
     const result = body.result || {};
     const ready = status === 200 && result.status === "Ready";
-    toast(ready ? "恢复至 Ready；无交易授权" : `恢复失败：${result.reason || body.error || "未知结果"}`, ready ? "ok" : "bad");
+    const rebuilding = status === 200 && result.status === "Recovering";
+    toast(ready ? "恢复至 Ready；无交易授权" : rebuilding ? "正在重放已提交历史" : `恢复失败：${result.reason || body.error || "未知结果"}`, ready || rebuilding ? "ok" : "bad");
     await loadInstances();
   } catch (error) { toast("恢复请求失败，请查询实例状态。", "bad"); }
 }

@@ -16,7 +16,7 @@ const Observation = extern struct {
     observe: u64,
     prices: [2]abi.Price,
 };
-const Reply = extern struct { cursor: u64, candidate_sequence: u64 };
+const Reply = extern struct { cursor: u64, candidate_sequence: u64, state: abi.State };
 const Startup = enum(u8) { ready, library_unavailable, library_mismatch, abi_mismatch, initialization_failed };
 
 const Delivery = struct {
@@ -25,7 +25,7 @@ const Delivery = struct {
     times: ?market.Times = null,
     published_ns: i96 = 0,
 };
-const Completion = struct { delivery: Delivery, sequence: u64 };
+const Completion = struct { delivery: Delivery, sequence: u64, state: abi.State };
 
 pub const Process = struct {
     io: std.Io,
@@ -40,6 +40,7 @@ pub const Process = struct {
     library_path: []const u8,
     barrier: u64,
     session: Session,
+    restoring_binding: bool = false,
     activation: ?gateway.AppliedActivation = null,
     backlog_full: bool = false,
     input_storage: [128]Delivery = undefined,
@@ -53,10 +54,20 @@ pub const Process = struct {
     phase: std.atomic.Value(Phase) = .init(.Recovering),
     failure: anyerror = undefined,
     cursor: u64 = 0,
+    state: abi.State = .{ .next_intent_sequence = 1, .inside_limits = 0 },
     observations: u64 = 0,
     suppressed_candidates: u64 = 0,
 
-    pub const Phase = enum(u8) { Recovering, Ready, Stopped };
+    pub const Phase = enum(u8) {
+        Recovering,
+        Ready,
+        Stopping,
+        Stopped,
+
+        fn failed(phase: Phase) bool {
+            return phase == .Stopping or phase == .Stopped;
+        }
+    };
 
     pub fn start(process: *Process) !void {
         process.input = .init(&process.input_storage);
@@ -76,18 +87,19 @@ pub const Process = struct {
         process.runThrough() catch |err| {
             process.failure = err;
         };
-        process.phase.store(.Stopped, .release);
+        process.phase.store(.Stopping, .release);
         if (process.child) |*child| {
             // Child.kill sends SIGTERM and waits, even if the strategy is stopped.
             std.posix.kill(child.id.?, .KILL) catch {};
             child.kill(process.io);
         }
+        process.phase.store(.Stopped, .release);
     }
 
     fn runThrough(process: *Process) !void {
         try process.rebuildThrough();
         var cursor = process.cursor;
-        var next_sequence = 1 + 2 * process.suppressed_candidates;
+        var next_sequence = process.state.next_intent_sequence;
         process.pid = process.child.?.id;
         process.phase.store(.Ready, .release);
         while (!process.cancelled.load(.acquire)) {
@@ -99,14 +111,10 @@ pub const Process = struct {
                 continue;
             }
             const delivery = deliveries[0];
-            const sequence = try process.exchange(cursor, delivery.cursor, delivery.times != null, delivery.prices);
-            if (sequence != 0) {
-                if (delivery.times == null or sequence != next_sequence or delivery.prices[0] == null or delivery.prices[1] == null)
-                    return error.InvalidNativeReply;
-                next_sequence = try std.math.add(u64, next_sequence, 2);
-            }
+            const reply = try process.exchange(cursor, delivery.cursor, delivery.times != null, delivery.prices, next_sequence);
+            next_sequence = reply.state.next_intent_sequence;
             cursor = delivery.cursor;
-            try process.output.putOne(process.io, .{ .delivery = delivery, .sequence = sequence });
+            try process.output.putOne(process.io, .{ .delivery = delivery, .sequence = reply.candidate_sequence, .state = reply.state });
         }
         return error.NativeStrategyCancelled;
     }
@@ -152,15 +160,14 @@ pub const Process = struct {
         const last = shard.authoritativeBarrier();
         if (!observed and last != process.barrier) return;
         const prices = if (observed) native.BookPair.bookPrices(process.instance.config, shard) else [2]?market.InstrumentPrice{ null, null };
-        const sequence = try process.exchange(process.cursor, last, observed, prices);
-        if (sequence != 0 and (!observed or sequence != 1 + 2 * process.suppressed_candidates))
-            return error.InvalidNativeReply;
+        const reply = try process.exchange(process.cursor, last, observed, prices, process.state.next_intent_sequence);
+        process.state = reply.state;
         process.cursor = last;
         process.observations += @intFromBool(observed);
-        process.suppressed_candidates += @intFromBool(sequence != 0);
+        process.suppressed_candidates += @intFromBool(reply.candidate_sequence != 0);
     }
 
-    fn exchange(process: *Process, previous: u64, last: u64, observed: bool, prices: [2]?market.InstrumentPrice) !u64 {
+    fn exchange(process: *Process, previous: u64, last: u64, observed: bool, prices: [2]?market.InstrumentPrice, next_sequence: u64) !Reply {
         try process.send(Observation{
             .first = previous + 1,
             .last = last,
@@ -169,8 +176,15 @@ pub const Process = struct {
         });
         var reply: Reply = undefined;
         try process.receive(std.mem.asBytes(&reply));
-        if (reply.cursor != last) return error.InvalidNativeReply;
-        return reply.candidate_sequence;
+        if (reply.cursor != last or reply.state.inside_limits > 1) return error.InvalidNativeReply;
+        var expected_next = next_sequence;
+        if (reply.candidate_sequence != 0) {
+            if (!observed or reply.candidate_sequence != next_sequence or prices[0] == null or prices[1] == null)
+                return error.InvalidNativeReply;
+            expected_next = try std.math.add(u64, next_sequence, 2);
+        }
+        if (reply.state.next_intent_sequence != expected_next) return error.InvalidNativeReply;
+        return reply;
     }
 
     fn observes(process: *const Process, input: trading.CanonicalEvent) bool {
@@ -204,6 +218,7 @@ pub const Process = struct {
         if ((process.output.get(process.io, &completed, 0) catch 0) == 0) return null;
         const result = completed[0];
         process.cursor = result.delivery.cursor;
+        process.state = result.state;
         process.observations += @intFromBool(result.delivery.times != null);
         return result;
     }
@@ -237,20 +252,35 @@ pub const Process = struct {
     }
 
     pub fn failed(process: *const Process) bool {
-        return process.backlog_full or process.status() == .Stopped;
+        return process.backlog_full or process.status().failed();
+    }
+
+    fn stateDigest(process: *const Process) [64]u8 {
+        var hash = Sha256.init(.{});
+        hash.update(&process.package_digest);
+        var encoded: [24]u8 = undefined;
+        std.mem.writeInt(u64, encoded[0..8], process.config_version, .little);
+        std.mem.writeInt(u64, encoded[8..16], process.state.next_intent_sequence, .little);
+        std.mem.writeInt(u64, encoded[16..24], process.state.inside_limits, .little);
+        hash.update(&encoded);
+        return std.fmt.bytesToHex(hash.finalResult(), .lower);
     }
 
     pub fn view(process: *const Process, gpa: std.mem.Allocator, shard: *const trading.TradingShard) ![]u8 {
         const phase = process.status();
-        const failed_process = process.backlog_full or phase == .Stopped;
+        const failed_process = process.backlog_full or phase.failed();
         const activation = if (failed_process) null else process.activation;
         const authorized = phase == .Ready and activation != null and
             process.cursor >= activation.?.fact_sequence and shard.operational_state.effectiveTradingAuthority();
         return std.json.Stringify.valueAlloc(gpa, .{
             .status = if (failed_process) "Stopped" else if (authorized) "Trading" else if (activation != null) "Activating" else @tagName(phase),
-            .reason = if (process.backlog_full) "NativeObservationBacklogFull" else if (phase == .Stopped) @errorName(process.failure) else "",
+            .reason = if (process.backlog_full) "NativeObservationBacklogFull" else if (phase.failed()) @errorName(process.failure) else "",
             .cursor = if (phase != .Recovering and process.cursor >= process.barrier) process.cursor else 0,
             .barrier = process.barrier,
+            .session = process.session,
+            .recovery_incomplete = phase.failed() and process.restoring_binding and process.cursor < process.barrier,
+            .state_digest = if (!failed_process and phase == .Ready) process.stateDigest() else null,
+            .next_intent_sequence = if (!failed_process and phase == .Ready) process.state.next_intent_sequence else null,
             .activation_barrier = if (activation) |fact| fact.authorization.activation_barrier else null,
             .activation_fact_sequence = if (activation) |fact| fact.fact_sequence else null,
             .activation_identity = if (activation) |fact| fact.authorization.activation_identity else null,
@@ -328,6 +358,6 @@ pub fn runChild(init: std.process.Init, path: []const u8, digest: []const u8) !v
         if (observation.observe != 0 and on_book.?(&config, &state, &observation.prices, &candidate) != 0)
             return error.NativeLibraryObservationFailed;
         cursor = observation.last;
-        try output.writeStreamingAll(init.io, std.mem.asBytes(&Reply{ .cursor = cursor, .candidate_sequence = candidate }));
+        try output.writeStreamingAll(init.io, std.mem.asBytes(&Reply{ .cursor = cursor, .candidate_sequence = candidate, .state = state }));
     }
 }

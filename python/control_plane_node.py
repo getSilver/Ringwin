@@ -67,7 +67,7 @@ class EngineStrategyAuthority:
     max_frame_bytes = 256 * 1024
 
     native_operations = ("native_prepare", "native_catchup", "control", "status", "fault", "restart",
-                         "native_dynamic_bind", "native_dynamic_status")
+                         "native_dynamic_bind", "native_dynamic_status", "native_dynamic_recover")
 
     def __init__(self, stream, *, native=False):
         self.stream = stream

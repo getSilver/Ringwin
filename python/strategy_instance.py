@@ -337,7 +337,7 @@ class InstanceManager:
         try:
             if locked:
                 for identity, record in list(self._records.items()):
-                    if record.get("runtime") == "native_dynamic" and record["status"] != "Stopped":
+                    if record.get("runtime") == "native_dynamic":
                         try:
                             evidence = self.source.authority.request(dict(operation="native_dynamic_status",
                                                                           strategy_identity=identity))
@@ -655,7 +655,6 @@ class InstanceManager:
             self.view()
             package.require(identity in self._records, "unknown strategy instance")
             previous = self._records[identity]
-            package.require(previous.get("runtime") != "native_dynamic", "dynamic strategy recovery is unavailable")
             package.require(not previous.get("superseded_by") and previous.get("successor_transition", {}).get("status") != "unknown",
                             "successor cutover forbids predecessor recovery")
             if previous.get("predecessor"):
@@ -664,6 +663,10 @@ class InstanceManager:
                                 "successor cutover unresolved; reconcile native version before recovery")
             package.require(previous.get("config_transition", {}).get("status") != "unknown",
                             "config cutover result unknown; reconcile native version before recovery")
+            if previous.get("runtime") == "native_dynamic":
+                package.require(previous["status"] == "Stopped", "dynamic strategy must be stopped before recovery")
+                evidence = self.source.authority.request(dict(operation="native_dynamic_recover", strategy_identity=identity))
+                return self._update_dynamic(previous, evidence)
             package.require(identity not in self._hosts, "stop the existing Host before recovery")
             try:
                 return self._read_pair_trading_list(dict(self._run(previous["binding"], previous)))

@@ -143,7 +143,7 @@ pub const Engine = struct {
     pub fn nativeRequest(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
         if (self.owner.ingressRecoveryPending()) return error.VenueRecoveryIncomplete;
         const Request = struct {
-            operation: enum { native_prepare, native_catchup, control, status, fault, restart, native_dynamic_bind, native_dynamic_status },
+            operation: enum { native_prepare, native_catchup, control, status, fault, restart, native_dynamic_bind, native_dynamic_status, native_dynamic_recover },
             strategy_identity: []const u8,
             definition_identity: []const u8 = "",
             decision_domain: []const u8 = "",
@@ -156,6 +156,7 @@ pub const Engine = struct {
         const strategy = try identity(request.strategy_identity);
         switch (request.operation) {
             .native_dynamic_bind => return self.bindDynamic(gpa, bytes, strategy),
+            .native_dynamic_recover => return self.recoverDynamic(gpa, strategy),
             .native_dynamic_status => {
                 for (self.dynamic.items) |process| {
                     if (process.instance.strategy == strategy) return process.view(gpa, try self.owner.source());
@@ -225,12 +226,12 @@ pub const Engine = struct {
                 return error.NativeWriterOccupied;
         }
         const instance = try strategy_authority.Authority.bookPairBinding(shard, gpa, strategy, strategy, request.config_json, request.scopes);
+        var initial_retry: ?usize = null;
         for (self.dynamic.items, 0..) |process, index| {
             if (process.portfolio != portfolio) continue;
             const phase = process.status();
-            if (phase == .Stopped and process.cursor < process.barrier) {
-                _ = self.dynamic.swapRemove(index);
-                process.close();
+            if (phase == .Stopped and !process.restoring_binding and process.cursor < process.barrier) {
+                initial_retry = index;
                 break;
             }
             if (process.instance.strategy != strategy or process.definition != definition or
@@ -242,26 +243,14 @@ pub const Engine = struct {
                 return error.NativeWriterOccupied;
             return process.view(gpa, shard);
         }
-        const barrier = shard.authoritativeBarrier();
-        const history = try self.file_store.pinCommittedReplay(self.owner.io, self.owner.stream, barrier);
-        const response = try std.json.Stringify.valueAlloc(gpa, .{
-            .status = "Recovering",
-            .reason = "",
-            .cursor = 0,
-            .barrier = barrier,
-            .trading_authorized = false,
-        }, .{ .emit_nonportable_numbers_as_strings = true });
-        errdefer gpa.free(response);
-        try self.dynamic.ensureUnusedCapacity(gpa, 1);
         const process = try gpa.create(dynamic_strategy.Process);
         errdefer gpa.destroy(process);
         const path = try gpa.dupe(u8, request.library_path);
         errdefer gpa.free(path);
-        const session_generation = @max(barrier, self.dynamic_generation + 1);
         process.* = .{
             .io = self.owner.io,
             .gpa = gpa,
-            .history = history,
+            .history = undefined,
             .instance = instance,
             .portfolio = portfolio,
             .definition = definition,
@@ -269,12 +258,65 @@ pub const Engine = struct {
             .library_digest = request.library_sha256,
             .config_version = request.config_version,
             .library_path = path,
-            .barrier = barrier,
-            .session = .{ .fencing = shard.fencing_token, .shard = request.shard, .generation = session_generation },
+            .barrier = undefined,
+            .session = .{ .fencing = shard.fencing_token, .shard = request.shard, .generation = 0 },
         };
+        return self.launchDynamic(process, initial_retry);
+    }
+
+    fn recoverDynamic(self: *Engine, gpa: std.mem.Allocator, strategy: u128) ![]u8 {
+        if (comptime @import("builtin").os.tag != .linux) return error.NativeStrategyUnavailable;
+        for (self.dynamic.items, 0..) |previous, index| {
+            if (previous.instance.strategy != strategy) continue;
+            if (previous.status() != .Stopped) return error.NativeStrategyNotStopped;
+            try self.revokeInactiveDynamic(previous);
+            const shard = try self.owner.source();
+            const binding = shard.strategyAuthority(strategy);
+            if (!binding.strategy_active or shard.strategyFenced(strategy) or binding.host_activation_identity != 0 or
+                binding.portfolio_identity != previous.portfolio or binding.strategy_config_version != previous.config_version)
+                return error.StrategyBindingMismatch;
+
+            const process = try gpa.create(dynamic_strategy.Process);
+            errdefer gpa.destroy(process);
+            const path = try gpa.dupe(u8, previous.library_path);
+            errdefer gpa.free(path);
+            process.* = .{
+                .io = previous.io,
+                .gpa = gpa,
+                .history = undefined,
+                .instance = previous.instance,
+                .portfolio = previous.portfolio,
+                .definition = previous.definition,
+                .package_digest = previous.package_digest,
+                .library_digest = previous.library_digest,
+                .config_version = previous.config_version,
+                .library_path = path,
+                .barrier = undefined,
+                .session = .{ .fencing = shard.fencing_token, .shard = previous.session.shard, .generation = 0 },
+                .restoring_binding = true,
+            };
+            return self.launchDynamic(process, index);
+        }
+        return error.NativeStrategyUnavailable;
+    }
+
+    fn launchDynamic(self: *Engine, process: *dynamic_strategy.Process, replace: ?usize) ![]u8 {
+        const shard = try self.owner.source();
+        const barrier = shard.authoritativeBarrier();
+        process.history = try self.file_store.pinCommittedReplay(self.owner.io, self.owner.stream, barrier);
+        process.barrier = barrier;
+        process.session.generation = @max(barrier, self.dynamic_generation + 1);
+        const gpa = process.gpa;
+        const response = try process.view(gpa, shard);
+        errdefer gpa.free(response);
+        if (replace == null) try self.dynamic.ensureUnusedCapacity(gpa, 1);
         try process.start();
-        self.dynamic.appendAssumeCapacity(process);
-        self.dynamic_generation = session_generation;
+        if (replace) |index| {
+            const previous = self.dynamic.items[index];
+            self.dynamic.items[index] = process;
+            previous.close();
+        } else self.dynamic.appendAssumeCapacity(process);
+        self.dynamic_generation = process.session.generation;
         self.owner.committed_observer = .{ .context = self, .notify = observeDynamic };
         return response;
     }
