@@ -521,7 +521,7 @@ pub const HostActivated = struct {
     activation_barrier: u64,
     state_digest: [32]u8,
 };
-pub const HostRevocationReason = enum(u8) { fault, control, session_replaced };
+pub const HostRevocationReason = enum(u8) { fault, control, session_replaced, strategy_process_fault };
 pub const HostActivationRevoked = struct {
     session: ?@import("../strategy/strategy_host_ipc.zig").Session = null,
     strategy_identity: u128,

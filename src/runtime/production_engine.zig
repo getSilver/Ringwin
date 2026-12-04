@@ -12,6 +12,7 @@ const native_registry = @import("../strategy/native_registry.zig");
 const dynamic_strategy = @import("../strategy/native_strategy_process.zig");
 const control = @import("control_channel.zig");
 const pair = @import("../trading/pair_trading_authorization.zig");
+const HostRevocationReason = @import("../trading/trading_shard_event.zig").HostRevocationReason;
 
 pub const max_input_bytes = codec.max_encoded_len - 1;
 pub const max_record_bytes = journal.max_payload_size;
@@ -345,23 +346,28 @@ pub const Engine = struct {
             !std.meta.eql(binding.host_activation_session, process.session))
         {
             process.activation = null;
-        } else if (process.backlog_full or process.status() == .Stopped or
-            shard.fencing_token != process.session.fencing or !binding.strategy_active or shard.strategyFenced(strategy) or
-            binding.strategy_config_version != process.config_version or !shard.operational_state.effectiveTradingAuthority())
-        {
-            try commitStrategyFact(self.owner, .{ .host_activation_revoked = .{
-                .strategy_identity = strategy,
-                .activation_identity = activation.authorization.activation_identity,
-                .reason = .control,
-            } });
-            process.activation = null;
+            return;
         }
+        const reason: HostRevocationReason = if (process.failed())
+            .strategy_process_fault
+        else if (shard.fencing_token != process.session.fencing or !binding.strategy_active or shard.strategyFenced(strategy) or
+            binding.strategy_config_version != process.config_version or !shard.operational_state.effectiveTradingAuthority())
+            .control
+        else
+            return;
+        try commitStrategyFact(self.owner, .{ .host_activation_revoked = .{
+            .strategy_identity = strategy,
+            .activation_identity = activation.authorization.activation_identity,
+            .reason = reason,
+        } });
+        process.activation = null;
     }
 
     fn pumpDynamic(self: *Engine, process: *dynamic_strategy.Process) !void {
         try self.revokeInactiveDynamic(process);
         if (process.status() != .Ready or process.backlog_full) return;
         const completed = process.take() orelse return;
+        if (process.failed()) return self.revokeInactiveDynamic(process);
         if (completed.sequence == 0) return;
         const activation = process.activation orelse {
             process.suppressed_candidates += 1;

@@ -184,3 +184,7 @@ Engine 固定当前 Writer 提交屏障，在策略进程内按 ShardSequence �
 在 Ready 实例上确认 EnableTrading 后，Writer 提交激活事实，Web 在子进程确认同一屏障前显示 Activating。
 随后 Web 显示 Trading 和已应用的激活提交序号。符合条件的双腿候选使用各自已提交盘口，
 按共同风控、预留和 OMS 路径提交，Gateway 从 Writer 读取已提交的派发证据。
+
+策略子进程的请求和响应由独立线程处理。单次响应超时、进程退出或观察队列已满时，
+Writer 以 `strategy_process_fault` 撤销对应实例的激活。Web 显示 Stopped 和故障原因。
+失权会话的候选无法创建新订单，原 Writer 继续提交已建订单的执行回报和对账事实。

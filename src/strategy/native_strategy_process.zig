@@ -77,7 +77,11 @@ pub const Process = struct {
             process.failure = err;
         };
         process.phase.store(.Stopped, .release);
-        if (process.child) |*child| child.kill(process.io);
+        if (process.child) |*child| {
+            // Child.kill sends SIGTERM and waits, even if the strategy is stopped.
+            std.posix.kill(child.id.?, .KILL) catch {};
+            child.kill(process.io);
+        }
     }
 
     fn runThrough(process: *Process) !void {
@@ -117,6 +121,10 @@ pub const Process = struct {
             .stderr = .inherit,
             .environ_map = &env,
         });
+        // A child can exit between deliveries. Keep EPIPE local to this worker.
+        var signals = std.posix.sigemptyset();
+        std.posix.sigaddset(&signals, .PIPE);
+        std.posix.sigprocmask(std.posix.SIG.BLOCK, &signals, null);
         try process.send(abi.Config.encode(process.instance.config));
         var startup: u8 = undefined;
         try process.receive(std.mem.asBytes(&startup));
@@ -182,7 +190,7 @@ pub const Process = struct {
     }
 
     pub fn enqueue(process: *Process, delivery: Delivery) void {
-        if (process.backlog_full or process.status() == .Stopped) return;
+        if (process.failed()) return;
         const count = process.input.put(process.io, &.{delivery}, 0) catch unreachable;
         if (count == 0) {
             process.backlog_full = true;
@@ -202,7 +210,10 @@ pub const Process = struct {
 
     fn send(process: *Process, value: anytype) !void {
         if (process.cancelled.load(.acquire)) return error.NativeRebuildCancelled;
-        try process.child.?.stdin.?.writeStreamingAll(process.io, std.mem.asBytes(&value));
+        process.child.?.stdin.?.writeStreamingAll(process.io, std.mem.asBytes(&value)) catch |err| switch (err) {
+            error.BrokenPipe => return error.NativeStrategyProcessExited,
+            else => return err,
+        };
     }
 
     fn receive(process: *Process, bytes: []u8) !void {
@@ -210,10 +221,11 @@ pub const Process = struct {
         var offset: usize = 0;
         while (offset < bytes.len) {
             if (process.cancelled.load(.acquire)) return error.NativeRebuildCancelled;
-            if (std.Io.Clock.awake.now(process.io).nanoseconds >= deadline) return error.NativeRebuildTimeout;
             const fd = process.child.?.stdout.?.handle;
             var poll = [_]std.posix.pollfd{.{ .fd = fd, .events = std.os.linux.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&poll, 25) == 0) continue;
+            const ready = try std.posix.poll(&poll, 25);
+            if (std.Io.Clock.awake.now(process.io).nanoseconds >= deadline) return error.NativeStrategyResponseTimeout;
+            if (ready == 0) continue;
             const n = try std.posix.read(fd, bytes[offset..]);
             if (n == 0) return error.NativeStrategyProcessExited;
             offset += n;
@@ -224,13 +236,18 @@ pub const Process = struct {
         return process.phase.load(.acquire);
     }
 
+    pub fn failed(process: *const Process) bool {
+        return process.backlog_full or process.status() == .Stopped;
+    }
+
     pub fn view(process: *const Process, gpa: std.mem.Allocator, shard: *const trading.TradingShard) ![]u8 {
         const phase = process.status();
-        const activation = process.activation;
-        const authorized = phase == .Ready and !process.backlog_full and activation != null and
+        const failed_process = process.backlog_full or phase == .Stopped;
+        const activation = if (failed_process) null else process.activation;
+        const authorized = phase == .Ready and activation != null and
             process.cursor >= activation.?.fact_sequence and shard.operational_state.effectiveTradingAuthority();
         return std.json.Stringify.valueAlloc(gpa, .{
-            .status = if (process.backlog_full or phase == .Stopped) "Stopped" else if (authorized) "Trading" else if (activation != null) "Activating" else @tagName(phase),
+            .status = if (failed_process) "Stopped" else if (authorized) "Trading" else if (activation != null) "Activating" else @tagName(phase),
             .reason = if (process.backlog_full) "NativeObservationBacklogFull" else if (phase == .Stopped) @errorName(process.failure) else "",
             .cursor = if (phase != .Recovering and process.cursor >= process.barrier) process.cursor else 0,
             .barrier = process.barrier,
