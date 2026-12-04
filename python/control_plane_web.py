@@ -678,7 +678,7 @@ class ControlPlaneApp:
         status, body = self.authorize(headers)
         if status != 200:
             return status, body
-        if binding is None and self.engine_strategy_reader is not None:
+        if binding is None and self.instance_manager is None and self.engine_strategy_reader is not None:
             try:
                 instances = self.engine_strategy_reader()
                 return 200, {"ok": True, "instances": instances, "read_only": True,
@@ -690,7 +690,14 @@ class ControlPlaneApp:
             return 503, {"ok": False, "error": "策略实例权威连接不可用"}
         try:
             if binding is None:
-                return 200, {"ok": True, "instances": self.instance_manager.view()}
+                instances = self.instance_manager.view()
+                if self.engine_strategy_reader is not None:
+                    managed = {record["binding"]["strategy_identity"] for record in instances}
+                    instances.extend(dict(record, read_only=True) for record in self.engine_strategy_reader()
+                                     if record["binding"]["strategy_identity"] not in managed)
+                return 200, {"ok": True, "instances": instances,
+                             "can_query_pair_receipts": self.engine_strategy_query is not None,
+                             "can_revoke_pairs": self.engine_strategy_authority is not None}
             if self.release_manager is None:
                 return 503, {"ok": False, "error": "strategy release and Host services unavailable"}
             if type(binding) is dict and binding.get("operation") == "recover":
@@ -703,7 +710,8 @@ class ControlPlaneApp:
                 result = self.instance_manager.replace(binding)
             else:
                 result = self.instance_manager.create(binding)
-            success = result["status"] == "Ready"
+            success = result["status"] == "Ready" or (
+                result.get("runtime") == "native_dynamic" and result["status"] == "Recovering")
             if type(binding) is dict and binding.get("operation") == "update_config":
                 success = result.get("config_transition", {}).get("status") == "completed"
             if type(binding) is dict and binding.get("operation") in ("replace", "forward_rollback"):

@@ -8,6 +8,7 @@ const strategy_authority = @import("../strategy/strategy_package_authority.zig")
 const strategy_host = @import("production_strategy_host.zig");
 const Owner = @import("decision_writer.zig").Owner;
 const native_registry = @import("../strategy/native_registry.zig");
+const dynamic_strategy = @import("../strategy/native_strategy_process.zig");
 const control = @import("control_channel.zig");
 const pair = @import("../trading/pair_trading_authorization.zig");
 
@@ -43,6 +44,7 @@ pub const Engine = struct {
     config: std.json.Parsed(Config),
     host: ?*strategy_host.Host = null,
     native: ?*NativeAuthority = null,
+    dynamic: std.ArrayList(*dynamic_strategy.Process) = .empty,
 
     const NativeAuthority = struct {
         authority: strategy_authority.Authority,
@@ -136,10 +138,9 @@ pub const Engine = struct {
     }
 
     pub fn nativeRequest(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
-        const native = self.native orelse return error.NativeStrategyUnavailable;
         if (self.owner.ingressRecoveryPending()) return error.VenueRecoveryIncomplete;
         const Request = struct {
-            operation: enum { native_prepare, native_catchup, control, status, fault, restart },
+            operation: enum { native_prepare, native_catchup, control, status, fault, restart, native_dynamic_bind, native_dynamic_status },
             strategy_identity: []const u8,
             definition_identity: []const u8 = "",
             decision_domain: []const u8 = "",
@@ -149,7 +150,23 @@ pub const Engine = struct {
         defer parsed.deinit();
         const request = parsed.value;
         const identity = @import("../strategy/native_definition.zig").identity;
-        if (try identity(request.strategy_identity) != native.authority.strategy) return error.StrategyIdentityMismatch;
+        const strategy = try identity(request.strategy_identity);
+        switch (request.operation) {
+            .native_dynamic_bind => return self.bindDynamic(gpa, bytes, strategy),
+            .native_dynamic_status => {
+                for (self.dynamic.items) |process| {
+                    if (process.instance.strategy == strategy) return process.view(gpa);
+                }
+                return error.NativeStrategyUnavailable;
+            },
+            else => {},
+        }
+        const native = self.native orelse return error.NativeStrategyUnavailable;
+        if (strategy != native.authority.strategy) return error.StrategyIdentityMismatch;
+        const static_portfolio = (try self.owner.source()).strategyAuthority(strategy).portfolio_identity;
+        for (self.dynamic.items) |process| {
+            if (process.portfolio == static_portfolio) return error.DynamicStrategyHasNoTradingAuthority;
+        }
         switch (request.operation) {
             .native_prepare => {
                 const shard = try self.owner.source();
@@ -163,6 +180,92 @@ pub const Engine = struct {
             else => {},
         }
         return native.authority.request(gpa, bytes, &native.key, self.owner.io);
+    }
+
+    fn bindDynamic(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8, strategy: u128) ![]u8 {
+        if (comptime @import("builtin").os.tag != .linux) return error.NativeStrategyUnavailable;
+        const Request = struct {
+            definition_identity: []const u8,
+            decision_domain: []const u8,
+            portfolio_identity: []const u8,
+            config_version: u64,
+            config_json: []const u8,
+            scopes: []const strategy_authority.Authority.BookPairScope,
+            package_manifest_sha256: [64]u8,
+            library_sha256: [64]u8,
+            library_path: []const u8,
+        };
+        const parsed = try std.json.parseFromSlice(Request, gpa, bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        const request = parsed.value;
+        const identity = @import("../strategy/native_definition.zig").identity;
+        const definition = try identity(request.definition_identity);
+        const portfolio = try identity(request.portfolio_identity);
+        const shard = try self.owner.source();
+        const binding = shard.strategyAuthority(strategy);
+        if (!binding.strategy_active or binding.strategy_identity != strategy or shard.strategyFenced(strategy) or
+            binding.host_activation_identity != 0 or binding.portfolio_identity != portfolio or
+            binding.strategy_config_version != request.config_version or
+            shard.decision_domain_identity != try identity(request.decision_domain))
+            return error.StrategyBindingMismatch;
+        if (self.owner.native_book_pair) |instance| {
+            if (shard.strategyAuthority(instance.strategy).portfolio_identity == portfolio)
+                return error.NativeWriterOccupied;
+        }
+        if (self.host) |host| {
+            const hosted = host.gateway.config.authorization.strategy_identity;
+            if (shard.strategyAuthority(hosted).portfolio_identity == portfolio)
+                return error.NativeWriterOccupied;
+        }
+        const instance = try strategy_authority.Authority.bookPairBinding(shard, gpa, strategy, strategy, request.config_json, request.scopes);
+        for (self.dynamic.items, 0..) |process, index| {
+            if (process.portfolio != portfolio) continue;
+            const phase = try process.status();
+            if (phase == .Stopped and process.cursor != process.barrier) {
+                _ = self.dynamic.swapRemove(index);
+                process.close();
+                break;
+            }
+            if (process.instance.strategy != strategy or process.definition != definition or
+                process.config_version != request.config_version or
+                !std.mem.eql(u8, &process.package_digest, &request.package_manifest_sha256) or
+                !std.mem.eql(u8, &process.library_digest, &request.library_sha256) or
+                !std.meta.eql(process.instance.config, instance.config) or
+                !std.meta.eql(process.instance.accounts, instance.accounts))
+                return error.NativeWriterOccupied;
+            return process.view(gpa);
+        }
+        const barrier = shard.authoritativeBarrier();
+        const history = try self.file_store.pinCommittedReplay(self.owner.io, self.owner.stream, barrier);
+        const response = try std.json.Stringify.valueAlloc(gpa, .{
+            .status = "Recovering",
+            .reason = "",
+            .cursor = 0,
+            .barrier = barrier,
+            .trading_authorized = false,
+        }, .{ .emit_nonportable_numbers_as_strings = true });
+        errdefer gpa.free(response);
+        try self.dynamic.ensureUnusedCapacity(gpa, 1);
+        const process = try gpa.create(dynamic_strategy.Process);
+        errdefer gpa.destroy(process);
+        const path = try gpa.dupe(u8, request.library_path);
+        errdefer gpa.free(path);
+        process.* = .{
+            .io = self.owner.io,
+            .gpa = gpa,
+            .history = history,
+            .instance = instance,
+            .portfolio = portfolio,
+            .definition = definition,
+            .package_digest = request.package_manifest_sha256,
+            .library_digest = request.library_sha256,
+            .config_version = request.config_version,
+            .library_path = path,
+            .barrier = barrier,
+        };
+        try process.start();
+        self.dynamic.appendAssumeCapacity(process);
+        return response;
     }
 
     pub fn sourceIndex(self: *const Engine, source: RecoverySource) ?u5 {
@@ -211,6 +314,8 @@ pub const Engine = struct {
 
     pub fn close(self: Engine, init: std.process.Init) void {
         if (self.host) |host| host.close(init);
+        for (self.dynamic.items) |process| process.close();
+        init.gpa.free(self.dynamic.allocatedSlice());
         if (self.native) |native| {
             std.crypto.secureZero(u8, &native.key);
             init.gpa.destroy(native);

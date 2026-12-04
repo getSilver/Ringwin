@@ -164,3 +164,15 @@ ReleaseArtifact 定位。重试同一制品复用目录。同一包以新制品 
 调用方持有配置、私有状态和输入输出缓冲区。回调使用初始化时的同一份不可变配置和策略库返回的状态。
 初始化与回调返回 0 表示成功，返回 -1 时保留
 原缓冲区内容。状态布局仅供同版本 C ABI 调用；恢复合同使用 Rebuild。
+
+### 首次绑定和 Rebuild
+
+Linux x86-64 GNU 的正式 `ringwin` 构建链接系统动态加载器。部署节点时仍只需发布一个 Engine
+可执行文件。Engine 为目标 StrategyInstance 启动同一映像的独立策略子进程，由子进程核对
+已安装库与签名登记的 SHA-256，并对同一份已校验的字节检查 C ABI 和初始化状态。
+
+在 Web 选中已安装的版本，点击「创建并预热新实例」，补齐目标 StrategyInstanceIdentity、
+VirtualPortfolio、DecisionDomain、ConfigVersion、配置摘要和节点已封存的放置范围。
+Engine 固定当前 Writer 提交屏障，在策略进程内按 ShardSequence 重建。盘口与健康状态来自
+每个已提交事实组的投影，缺失健康报价用 ABI 1 的规则版本 0 表示。子进程确认完整覆盖
+屏障后，Web 显示绑定的包、StrategyCursor 和 Ready。重建输出始终丢弃，Ready 阶段的交易授权为关闭。

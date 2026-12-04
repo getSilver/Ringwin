@@ -1102,6 +1102,34 @@ pub const LinuxFileAdapter = struct {
     }
 
     fn loadStream(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, create: bool) !*Stream {
+        return self.loadStreamAtManifest(io, identity, create, false);
+    }
+
+    /// Borrow the Writer's directory and pin its committed manifest entry.
+    /// Later appends may replace the active segment but preserve this prefix.
+    pub const CommittedReplay = struct {
+        dir: std.Io.Dir,
+        entry: ManifestEntry,
+
+        pub fn replay(self: CommittedReplay, io: std.Io, gpa: std.mem.Allocator, consumer: SegmentConsumer) !void {
+            const reader = try gpa.create(LinuxFileAdapter);
+            defer gpa.destroy(reader);
+            reader.* = .{ .dir = self.dir, .manifest_loaded = true };
+            reader.manifest[0] = self.entry;
+            _ = try reader.loadStreamAtManifest(io, self.entry.identity, false, true);
+            try reader.interface().replaySegments(io, self.entry.identity, consumer);
+        }
+    };
+
+    pub fn pinCommittedReplay(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, barrier: u64) !CommittedReplay {
+        const stream = try self.loadStream(io, identity, false);
+        const entry = (try findManifest(&self.manifest, identity, stream.segment_index, false)).*;
+        if (entry.last_sequence != barrier or entry.committed_barrier != barrier)
+            return error.UncommittedReplaySegment;
+        return .{ .dir = self.dir, .entry = entry };
+    }
+
+    fn loadStreamAtManifest(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, create: bool, pinned: bool) !*Stream {
         if (findStream(&self.streams, identity, false)) |stream| return stream else |_| {}
         try self.loadManifest(io);
         var selected: ?ManifestEntry = null;
@@ -1123,7 +1151,7 @@ pub const LinuxFileAdapter = struct {
             stream.committed_barrier = entry.committed_barrier;
             // The manifest authenticates its prefix; a later physical suffix is
             // still evidence and must reach Owner quarantine without promotion.
-            try rebuildJournal(stream, self.scratch[0..length]);
+            try rebuildJournal(stream, self.scratch[0..if (pinned) entry.byte_len else length]);
         }
         return stream;
     }

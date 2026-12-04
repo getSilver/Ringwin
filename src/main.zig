@@ -55,6 +55,12 @@ pub fn main(init: std.process.Init) !void {
     defer args.deinit();
     const executable = args.next() orelse return error.MissingExecutable;
     if (args.next()) |argument| {
+        if (@import("builtin").os.tag == .linux and std.mem.eql(u8, argument, "--native-strategy-process")) {
+            const path = args.next() orelse return error.MissingNativeLibrary;
+            const digest = args.next() orelse return error.MissingNativeLibraryDigest;
+            if (args.next() != null) return error.UnknownArgument;
+            return @import("strategy/native_strategy_process.zig").runChild(init, path, digest);
+        }
         if (std.mem.eql(u8, argument, "--credential")) {
             return @import("runtime/credential_enrollment.zig").run(init, &args);
         }

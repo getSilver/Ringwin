@@ -270,6 +270,7 @@ function escaped(value){
 }
 let strategyPackageChoices = [];
 let selectedNativePackage = "";
+let instanceRefresh;
 async function loadPackages(){
   const el = document.getElementById("packages"); if (!el) return;
   try {
@@ -296,19 +297,24 @@ function renderFeed(){
 }
 
 async function loadInstances(){
+  clearTimeout(instanceRefresh);
   const el = document.getElementById("instances"); if (!el) return;
   try {
     const [status, body] = await api("GET", "/api/strategy-instances");
     if (status !== 200) { el.textContent = body.error || "实例查询失败"; return; }
+    if (currentPage === 4 && body.instances.some(r => r.runtime === "native_dynamic" && r.status === "Recovering"))
+      instanceRefresh = setTimeout(loadInstances, 500);
     el.innerHTML = body.instances.map(r=>`<div>${escaped(r.binding.strategy_identity)}：
       ${escaped(r.status)} ${escaped(r.reason)}；${r.trading_authorized ? "核心已授权交易" : "无交易授权"}<br>
+      ${r.runtime === "native_dynamic" ? `已绑定 ${escaped(r.binding.release_artifact)} / ${escaped(r.binding.package_manifest_sha256)}<br>
+      StrategyCursor ${escaped(r.recovery.cursor)} / 屏障 ${escaped(r.recovery.barrier)}<br>` : ""}
       ${Array.isArray(r.pair_trading_list) ? r.pair_trading_list.length
         ? r.pair_trading_list.map(pair => renderPairApproval(pair, body.can_revoke_pairs)).join("")
         : "策略交易名单为空，请从跨所机会扫描器添加配对<br>"
         : r.pair_trading_list === null ? "策略交易名单不可用<br>" : ""}
       ${(r.inactive_pair_approvals || []).map(pair => renderPairApproval(pair, body.can_revoke_pairs, true)).join("")}
       ${body.can_query_pair_receipts ? renderPairReceipts(r.binding, body.can_revoke_pairs) : ""}
-      ${body.read_only ? "" : `${escaped(r.binding.definition_identity)} / ${escaped(r.binding.config_sha256)}<br>
+      ${body.read_only || r.read_only || r.runtime === "native_dynamic" ? "" : `${escaped(r.binding.definition_identity)} / ${escaped(r.binding.config_sha256)}<br>
       ${escaped(JSON.stringify(r.recovery || {}))}<br>
       ${escaped(JSON.stringify(r.evidence || {}))}<br>
       ${escaped(JSON.stringify(r.checkpoint || {}))}
@@ -463,13 +469,21 @@ async function selectStrategyPackage(index){
     package_manifest_sha256:selected.package_manifest_sha256, initialization:"new"});
 }
 async function createStrategyInstance(selection){
+  if (!selection && selectedNativePackage) {
+    const selected = strategyPackageChoices.find(p => p.installed && p.package_manifest_sha256 === selectedNativePackage);
+    if (!selected) { toast("已安装的版本已变化，请刷新后重试。", "bad"); return; }
+    selection = {definition_identity:selected.definition_identity, release_artifact:selected.release_artifact,
+      package_manifest_sha256:selected.package_manifest_sha256, initialization:"new"};
+  }
   const raw = prompt("补齐并核对运行绑定 JSON（定义/包摘要、配置内容及SHA-256、实例、VirtualPortfolio、DecisionDomain、账户品种范围与预算）：", selection ? JSON.stringify(selection) : "");
   if (!raw) return;
   try {
     const [status, body] = await api("POST", "/api/strategy-instances", JSON.parse(raw));
     const result = body.result || {};
     const ready = status === 200 && result.status === "Ready";
-    toast(ready ? "Ready；无交易授权" : `加载失败：${result.reason || body.error || "未知结果"}`, ready ? "ok" : "bad");
+    const recovering = status === 200 && result.status === "Recovering";
+    toast(ready ? "Ready；无交易授权" : recovering ? "Recovering；无交易授权" :
+      `加载失败：${result.reason || body.error || "未知结果"}`, ready || recovering ? "ok" : "bad");
     await loadInstances();
   } catch (error) { toast("绑定必须是有效 JSON；请求失败时请查询实例状态。", "bad"); }
 }

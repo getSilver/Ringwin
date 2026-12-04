@@ -9,6 +9,21 @@ const canonical = @import("../model/canonical_event.zig");
 const observer = @import("native_observer.zig");
 const trading = @import("../trading/trading_shard.zig");
 
+pub fn bookInstrument(input: trading.CanonicalEvent) ?u128 {
+    return switch (input) {
+        .core => |core| switch (core.payload) {
+            .instrument_rules_activated => |rules| rules.instrument_identity,
+            else => null,
+        },
+        .venue => |venue| switch (venue.event) {
+            .l2_book_snapshot => |book| book.instrument,
+            .l2_book_delta => |delta| delta.instrument,
+            .market_data_health_changed => |health| health.instrument,
+            else => null,
+        },
+    };
+}
+
 pub const Build = struct {
     format_version: u32,
     runtime: []const u8,
@@ -105,14 +120,18 @@ pub const BookPair = struct {
             else => return null,
         };
         if (instrument != self.config.buy.instrument and instrument != self.config.sell.instrument) return null;
+        return pair.onBook(self.config, &self.state, bookPrices(self.config, shard));
+    }
+
+    pub fn bookPrices(config: pair.Config, shard: *const trading.TradingShard) [2]?canonical.InstrumentPrice {
         var prices: [2]?canonical.InstrumentPrice = .{ null, null };
-        for ([_]pair.Leg{ self.config.buy, self.config.sell }, 0..) |leg, index| {
+        for ([_]pair.Leg{ config.buy, config.sell }, 0..) |leg, index| {
             const projection = shard.canonical_market.get(leg.instrument) orelse continue;
             if (projection.health != .healthy) continue;
             const book = projection.last_book orelse continue;
             prices[index] = if (index == 0) book.best_ask else book.best_bid;
         }
-        return pair.onBook(self.config, &self.state, prices);
+        return prices;
     }
 
     pub fn candidate(self: BookPair, shard: *const trading.TradingShard, signal: pair.Signal) !?trading.CorePayload {
@@ -163,6 +182,8 @@ pub const Replay = struct {
     scratch: trading.TradingShard = undefined,
     instance: BookPair,
     activation: ?@import("../trading/trading_shard_event.zig").VersionActivationEvent = null,
+    observe: ?*const fn (*anyopaque, *const trading.TradingShard, trading.CanonicalEvent) anyerror!void = null,
+    context: *anyopaque = undefined,
 
     pub fn segment(context: *anyopaque, bytes: []const u8) !void {
         const self: *Replay = @ptrCast(@alignCast(context));
@@ -180,7 +201,12 @@ pub const Replay = struct {
             const input = try trading.decodeStableInput(record);
             if (try trading.replayFactGroup(&reader, &self.shard, &self.scratch, record, input) != null)
                 return error.NativeRecoveryLogUnavailable;
-            _ = try self.instance.advance(&self.shard, input);
+            if (self.observe) |observe| {
+                try observe(self.context, &self.shard, input);
+                self.instance.cursor = self.shard.authoritativeBarrier();
+            } else {
+                _ = try self.instance.advance(&self.shard, input);
+            }
             if (input == .core) switch (input.core.payload) {
                 .version_activation => |activation| self.activation = activation,
                 .version_activation_history_verified => |verified| self.activation = verified.activation,

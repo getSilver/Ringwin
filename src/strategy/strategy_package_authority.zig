@@ -124,10 +124,12 @@ pub const Authority = struct {
         config_json: []const u8 = "",
         pair_request: ?@import("../trading/pair_trading_authorization.zig").Request = null,
         scope_accounts: []const []const u8 = &.{},
-        scopes: []const struct { exchange_account: []const u8, instrument: []const u8 } = &.{},
+        scopes: []const BookPairScope = &.{},
         cycle_first_sequence: u64 = 0,
         evidence: ?struct { host_generation: u64, cursor: u64, next_input_batch: u64 } = null,
     };
+
+    pub const BookPairScope = struct { exchange_account: []const u8, instrument: []const u8 };
 
     pub fn request(self: *Authority, gpa: std.mem.Allocator, bytes: []const u8, key: *const [32]u8, io: std.Io) ![]u8 {
         if (self.journal.last_sequence != self.shard.authoritativeBarrier()) return error.DecisionLogUnavailable;
@@ -588,7 +590,6 @@ pub const Authority = struct {
     }
 
     fn bindBookPair(self: *Authority, gpa: std.mem.Allocator, request_value: Request, strategy: u128) !native.BookPair {
-        const pair = @import("native_book_pair.zig");
         const writer = self.writer orelse return error.NativeWriterRequired;
         if (self.shard != &writer.shard or self.shard.decision_domain_identity != self.decision_domain or
             request_value.scopes.len != 2) return error.StrategyBindingMismatch;
@@ -597,26 +598,32 @@ pub const Authority = struct {
             if (current.runtime != .book_pair or writer.native_book_pair.?.strategy != self.strategy)
                 return error.NativeWriterOccupied;
         }
-        const parsed = try std.json.parseFromSlice(pair.Config, gpa, request_value.config_json, .{});
+        return bookPairBinding(self.shard, gpa, strategy, self.strategy, request_value.config_json, request_value.scopes);
+    }
+
+    pub fn bookPairBinding(shard: *const trading.TradingShard, gpa: std.mem.Allocator, strategy: u128, portfolio_strategy: u128, config_json: []const u8, scopes: []const BookPairScope) !native.BookPair {
+        const pair = @import("native_book_pair.zig");
+        if (scopes.len != 2) return error.StrategyBindingMismatch;
+        const parsed = try std.json.parseFromSlice(pair.Config, gpa, config_json, .{});
         defer parsed.deinit();
         const config = parsed.value;
         const state = try pair.create(config);
         var accounts: [2]u128 = @splat(0);
-        for (request_value.scopes) |scope| {
+        for (scopes) |scope| {
             const instrument = try AuthoritySet.nativeIdentity(scope.instrument);
             const index: usize = if (instrument == config.buy.instrument) 0 else if (instrument == config.sell.instrument) 1 else return error.StrategyBindingMismatch;
             if (accounts[index] != 0) return error.StrategyBindingMismatch;
             const account = try AuthoritySet.nativeIdentity(scope.exchange_account);
-            if (self.shard.deployment.owner(account, instrument) != self.decision_domain) return error.StrategyBindingMismatch;
-            const entry = self.shard.pairInstrument(account, instrument) orelse return error.StrategyBindingMismatch;
+            if (shard.deployment.owner(account, instrument) != shard.decision_domain_identity) return error.StrategyBindingMismatch;
+            const entry = shard.pairInstrument(account, instrument) orelse return error.StrategyBindingMismatch;
             const leg = if (index == 0) config.buy else config.sell;
-            const portfolio = self.shard.strategyAuthority(self.strategy).portfolio_identity;
+            const portfolio = shard.strategyAuthority(portfolio_strategy).portfolio_identity;
             if (entry.rules.version != leg.rules_version or
-                self.shard.deployment.portfolioSliceLimit(account, entry.rules.settlement_asset, portfolio) == null)
+                shard.deployment.portfolioSliceLimit(account, entry.rules.settlement_asset, portfolio) == null)
                 return error.StrategyBindingMismatch;
             accounts[index] = account;
         }
-        if (self.shard.deployment.account(accounts[0]).?.venue == self.shard.deployment.account(accounts[1]).?.venue)
+        if (shard.deployment.account(accounts[0]).?.venue == shard.deployment.account(accounts[1]).?.venue)
             return error.StrategyBindingMismatch;
         return .{ .strategy = strategy, .config = config, .accounts = accounts, .state = state };
     }

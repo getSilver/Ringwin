@@ -299,6 +299,8 @@ class InstanceManager:
                 self._index_successor(record)
         # Loading a record cannot restore a process or reuse Ready authority.
         for record in self._records.values():
+            if record.get("runtime") == "native_dynamic":
+                continue  # Engine owns this process and reports its current phase.
             if record.get("successor_transition", {}).get("status") in ("draining", "committing"):
                 record["successor_transition"].update(status="unknown", reason="interrupted successor cutover; reconcile native version before recovery")
             progress = record.get("successor_transition", {})
@@ -331,8 +333,21 @@ class InstanceManager:
 
     def view(self, *, include_pair_trading_list=True):
         locked = self._lock.acquire(blocking=False)
+        unavailable = {}
         try:
             if locked:
+                for identity, record in list(self._records.items()):
+                    if record.get("runtime") == "native_dynamic" and record["status"] in ("Recovering", "Ready"):
+                        try:
+                            evidence = self.source.authority.request(dict(operation="native_dynamic_status",
+                                                                          strategy_identity=identity))
+                            self._update_dynamic(record, evidence)
+                        except (OSError, ValueError) as error:
+                            if isinstance(error, ValueError) and str(error) == "NativeStrategyUnavailable":
+                                self._update_dynamic(record, dict(status="Stopped", reason=str(error),
+                                    cursor=0, barrier=record["recovery"]["barrier"], trading_authorized=False))
+                            else:
+                                unavailable[identity] = dict(record, status="Stopped", reason=str(error)[:2048])
                 for identity, host in list(self._hosts.items()):
                     if identity not in self._hosts:
                         continue
@@ -347,7 +362,9 @@ class InstanceManager:
                                 self._records[identity]["authority"] = authority
                         except (ValueError, OSError, KeyError) as error:
                             self._fail(identity, self._records[identity], str(error))
-            records = json.loads(package.canonical(list(self._records.values())))
+            records = json.loads(package.canonical([
+                unavailable.get(identity, record) for identity, record in self._records.items()
+            ]))
         finally:
             if locked:
                 self._lock.release()
@@ -570,11 +587,54 @@ class InstanceManager:
             package.require(hashlib.sha256(config).hexdigest() == binding["config_sha256"], "config digest mismatch")
             self.view()
             identity = binding["strategy_identity"]
+            registration = self._installed_dynamic(binding)
             previous = self._records.get(identity)
             if previous:
+                if (registration and previous.get("runtime") == "native_dynamic"
+                        and previous["status"] == "Stopped" and not previous["recovery"]["cursor"]):
+                    return self._bind_dynamic(binding, registration)
                 package.require(previous["binding"] == binding, "instance identity or ConfigVersion content conflict")
                 return self._read_pair_trading_list(dict(previous))
+            if registration:
+                return self._bind_dynamic(binding, registration)
             return self._read_pair_trading_list(dict(self._run(binding)))
+
+    def _installed_dynamic(self, binding):
+        for record in self.releases.records():
+            if record.get("event") == "strategy_package_installed" and record["artifact_id"] == binding["release_artifact"]:
+                registration, = record["strategy_packages"]
+                package.require(registration["definition_identity"] == binding["definition_identity"]
+                                and registration["package_manifest_sha256"] == binding["package_manifest_sha256"],
+                                "installed strategy package binding mismatch")
+                return registration
+        return None
+
+    def _bind_dynamic(self, binding, registration):
+        package.require(self.source.authority is not None, "installed native authority unavailable")
+        self.source.prepare(binding, batches=())
+        releases = self.releases
+        root = Path(releases.applier.version_directory(binding["release_artifact"]))
+        library = root / registration["library_path"]
+        package.require(all(sealed(path) for path in (root, library.parent, library))
+                        and (root / "manifest.sha256").read_text("ascii").strip() == registration["release_manifest_sha256"],
+                        "installed strategy package differs from approved release")
+        evidence = self.source.authority.request(dict(operation="native_dynamic_bind",
+            strategy_identity=binding["strategy_identity"], definition_identity=binding["definition_identity"],
+            config_json=binding["config_json"], config_version=binding["config_version"],
+            decision_domain=binding["decision_domain"], portfolio_identity=binding["portfolio_identity"],
+            scopes=binding["scopes"], package_manifest_sha256=binding["package_manifest_sha256"],
+            library_sha256=registration["library_sha256"], library_path=str(library.absolute())))
+        return self._update_dynamic(dict(binding=binding, runtime="native_dynamic", trading_authorized=False,
+            state_schema_version=registration["state_schema"]["version"]), evidence)
+
+    def _update_dynamic(self, record, evidence):
+        recovery = dict(cursor=evidence["cursor"], barrier=evidence["barrier"])
+        if evidence["status"] == "Stopped":
+            recovery["cursor"] = evidence["cursor"] or record.get("recovery", {}).get("cursor", 0)
+        updated = dict(record, status=evidence["status"], reason=evidence["reason"], recovery=recovery, evidence=evidence)
+        if updated != record:
+            self._save(updated)
+        return updated
 
     def recover(self, identity):
         package.identity(identity)
@@ -582,6 +642,7 @@ class InstanceManager:
             self.view()
             package.require(identity in self._records, "unknown strategy instance")
             previous = self._records[identity]
+            package.require(previous.get("runtime") != "native_dynamic", "dynamic strategy recovery is unavailable")
             package.require(not previous.get("superseded_by") and previous.get("successor_transition", {}).get("status") != "unknown",
                             "successor cutover forbids predecessor recovery")
             if previous.get("predecessor"):
@@ -619,6 +680,7 @@ class InstanceManager:
             package.require(len(self._successor_commands) < 1024, "successor command history capacity exceeded")
             package.require(identity in self._records, "unknown strategy instance")
             previous = self._records[identity]
+            package.require(previous.get("runtime") != "native_dynamic", "dynamic strategy replacement is unavailable")
             progress = previous.get("successor_transition", {})
             package.require(not previous.get("superseded_by") and progress.get("status") != "unknown", "successor cutover unresolved or already completed")
             old = previous["binding"]
@@ -722,6 +784,7 @@ class InstanceManager:
             self.view()
             package.require(identity in self._records, "unknown strategy instance")
             previous = self._records[identity]
+            package.require(previous.get("runtime") != "native_dynamic", "dynamic strategy configuration changes are unavailable")
             package.require(previous.get("runtime") != "native_static", "native parameter transitions are not supported by this definition")
             if previous.get("config_transition", {}).get("request_sha256") == operation:
                 return previous

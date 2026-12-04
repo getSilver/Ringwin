@@ -50,11 +50,15 @@ pub fn build(b: *std.Build) void {
     native_acceptance.root_module.addOptions("entry_options", native_options);
     const native_step = b.step("native-contract", "Verify native static registration and the minimal definition offline");
     native_step.dependOn(&b.addRunArtifact(native_acceptance).step);
+    const use_native_loader = target.result.os.tag == .linux and
+        target.result.cpu.arch == .x86_64 and target.result.abi == .gnu;
     const main_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = use_native_loader,
     });
+    if (use_native_loader) main_module.linkSystemLibrary("dl", .{});
 
     const exe = b.addExecutable(.{
         .name = "ringwin",

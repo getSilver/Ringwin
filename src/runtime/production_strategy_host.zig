@@ -642,20 +642,7 @@ const Delivery = struct {
         }
     }
 
-    fn bookInstrument(input: trading.CanonicalEvent) ?u128 {
-        return switch (input) {
-            .core => |core| switch (core.payload) {
-                .instrument_rules_activated => |rules| rules.instrument_identity,
-                else => null,
-            },
-            .venue => |venue| switch (venue.event) {
-                .l2_book_snapshot => |book| book.instrument,
-                .l2_book_delta => |delta| delta.instrument,
-                .market_data_health_changed => |health| health.instrument,
-                else => null,
-            },
-        };
-    }
+    const bookInstrument = @import("../strategy/native_instance.zig").bookInstrument;
 
     fn project(self: *Delivery, record: journal.Record, input: trading.CanonicalEvent, instrument: ?u128, had_depth: bool, sequence: u64, payload: []u8) !?bridge.EventEnvelope {
         if (input == .venue and input.venue.event == .market_trade and self.subscribed(.market_trade))
