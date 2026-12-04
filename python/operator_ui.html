@@ -302,7 +302,7 @@ async function loadInstances(){
   try {
     const [status, body] = await api("GET", "/api/strategy-instances");
     if (status !== 200) { el.textContent = body.error || "实例查询失败"; return; }
-    if (currentPage === 4 && body.instances.some(r => r.runtime === "native_dynamic" && r.status === "Recovering"))
+    if (currentPage === 4 && body.instances.some(r => r.runtime === "native_dynamic" && ["Recovering", "Activating", "Trading"].includes(r.status)))
       instanceRefresh = setTimeout(loadInstances, 500);
     el.innerHTML = body.instances.map(r=>`<div>${escaped(r.binding.strategy_identity)}：
       ${escaped(r.status)} ${escaped(r.reason)}；${r.trading_authorized ? "核心已授权交易" : "无交易授权"}<br>
@@ -324,8 +324,8 @@ async function loadInstances(){
       <br>Host 放置 / 重启影响：${escaped(JSON.stringify(r.host_placement || {members:[r.binding.strategy_identity]}))}
       ${r.status === "Ready" || r.status === "Trading" ? `<button onclick="replaceStrategyInstance('${escaped(r.binding.strategy_identity)}','${escaped(r.binding.definition_identity)}','replace')">替换代码 Rebuild</button><button onclick="replaceStrategyInstance('${escaped(r.binding.strategy_identity)}','${escaped(r.binding.definition_identity)}','forward_rollback')">ForwardRollback</button>` : ""}
       ${r.status === "Ready" || r.status === "Trading" ? `<button onclick="updateStrategyConfig('${escaped(r.binding.strategy_identity)}',${r.binding.config_version})">更新参数 Keep/Rebuild</button>` : ""}
-      ${r.status === "Ready" ? `<button onclick="controlStrategyInstance('enable_trading','${escaped(r.binding.strategy_identity)}','${BigInt('0x'+r.binding.decision_domain)}')">EnableTrading</button>` : ""}
-      ${r.status === "Trading" ? `<button onclick="controlStrategyInstance('trading_pause','${escaped(r.binding.strategy_identity)}','${BigInt('0x'+r.binding.decision_domain)}')">停用交易</button>` : ""}
+      ${r.status === "Ready" ? `<button onclick="controlStrategyInstance('enable_trading','${escaped(r.binding.strategy_identity)}','${BigInt('0x'+r.binding.decision_domain)}','${escaped(r.evidence?.operational_version ?? "")}')">EnableTrading</button>` : ""}
+      ${r.status === "Trading" ? `<button onclick="controlStrategyInstance('trading_pause','${escaped(r.binding.strategy_identity)}','${BigInt('0x'+r.binding.decision_domain)}','${escaped(r.evidence?.operational_version ?? "")}')">停用交易</button>` : ""}
       ${r.status === "Stopped" ? `<button onclick="recoverStrategyInstance('${escaped(r.binding.strategy_identity)}')">从 checkpoint 无权恢复</button>` : ""}`}</div>`).join("") || "尚无实例。";
   } catch (error) { el.textContent = "实例查询失败，请重试。"; }
 }
@@ -415,9 +415,9 @@ document.addEventListener("click", async event => {
   if (current) current.querySelector("output").textContent = `0x${identity} · ${message}`;
 });
 
-async function controlStrategyInstance(kind, identity, target){
+async function controlStrategyInstance(kind, identity, target, version = ""){
   const command = {kind, strategy_identity:identity, target_identity:target,
-    command_identity:newIdentity(), expected_version:expectedVersion(target)};
+    command_identity:newIdentity(), expected_version:version || expectedVersion(target)};
   if (HIGH_RISK.includes(kind)) {
     const [status, warning] = await api("POST", "/risk-warning", command);
     if (status !== 200) return toast(warning.error, "bad");

@@ -148,6 +148,10 @@ pub const Owner = struct {
     private_resume_len: usize = 0,
     private_seed_restored: bool = false,
     native_book_pair: ?native.BookPair = null,
+    committed_observer: ?struct {
+        context: *anyopaque,
+        notify: *const fn (*anyopaque, *const trading.TradingShard, *const trading.CanonicalEvent) void,
+    } = null,
 
     fn verifyRecoveredCursor(store: durable.Store, io: std.Io, root: history.Root, state: *const trading.AccountState) !void {
         const cursor = state.reconciliation_cursor orelse return;
@@ -465,6 +469,9 @@ pub const Owner = struct {
         };
         const before = self.shard.authoritativeBarrier();
         const result = self.applyCommittedCandidate(input);
+        if (self.shard.authoritativeBarrier() != before) {
+            if (self.committed_observer) |observer| observer.notify(observer.context, &self.shard, &input);
+        }
         if (self.shard.authoritativeBarrier() != before and self.native_book_pair != null) {
             self.advanceNativeBookPair(input) catch |err| {
                 self.native_book_pair.?.activation = 0;
@@ -478,7 +485,10 @@ pub const Owner = struct {
         const instance = &self.native_book_pair.?;
         const signal = (try instance.advance(&self.shard, input)) orelse return;
         const payload = (try instance.candidate(&self.shard, signal)) orelse return;
-        const times = input.venue.envelope.times;
+        try self.submitNativeCandidate(payload, input.venue.envelope.times);
+    }
+
+    pub fn submitNativeCandidate(self: *Owner, payload: trading.CorePayload, times: canonical.Times) !void {
         if (times.monotonic_ns == null) return;
         _ = try self.apply(.{ .core = .{
             .identity = self.shard.authoritativeBarrier() + 1,

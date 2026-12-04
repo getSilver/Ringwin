@@ -297,7 +297,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
     else
         null;
     defer if (live_engine) |engine| {
-        if (engine.host != null or engine.native != null) production_engine.revokeHosts(engine.owner) catch |err|
+        if (engine.host != null or engine.native != null or engine.dynamic.items.len != 0) production_engine.revokeHosts(engine.owner) catch |err|
             std.log.err("strategy_host_revoke: {s}", .{@errorName(err)});
         engine.close(init);
     };
@@ -351,7 +351,8 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
             &stream,
             init.io,
             drain_deadline,
-            if (host) |active| active.pending() else false,
+            (if (host) |active| active.pending() else false) or
+                (if (live_engine) |*active| active.dynamicPending() else false),
             if (host) |active| active.idleOutput() else null,
         ) catch |err| {
             if (err == error.HostPoll) continue;

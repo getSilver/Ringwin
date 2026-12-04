@@ -1,4 +1,4 @@
-//! A native StrategyInstance rebuilds in its own process. Only observations
+//! A native StrategyInstance runs in its own process. Only observations
 //! and bounded replies cross the pipes. The child has no Writer handle.
 const std = @import("std");
 const abi = @import("native_book_pair_abi.zig");
@@ -6,6 +6,8 @@ const native = @import("native_instance.zig");
 const trading = @import("../trading/trading_shard.zig");
 const durable = @import("../persistence/durable_store.zig");
 const market = @import("../model/canonical_event.zig");
+const gateway = @import("strategy_host_gateway.zig");
+const Session = @import("strategy_host_ipc.zig").Session;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const Observation = extern struct {
@@ -16,6 +18,14 @@ const Observation = extern struct {
 };
 const Reply = extern struct { cursor: u64, candidate_sequence: u64 };
 const Startup = enum(u8) { ready, library_unavailable, library_mismatch, abi_mismatch, initialization_failed };
+
+const Delivery = struct {
+    cursor: u64,
+    prices: [2]?market.InstrumentPrice = @splat(null),
+    times: ?market.Times = null,
+    published_ns: i96 = 0,
+};
+const Completion = struct { delivery: Delivery, sequence: u64 };
 
 pub const Process = struct {
     io: std.Io,
@@ -29,8 +39,16 @@ pub const Process = struct {
     library_digest: [64]u8,
     library_path: []const u8,
     barrier: u64,
+    session: Session,
+    activation: ?gateway.AppliedActivation = null,
+    backlog_full: bool = false,
+    input_storage: [128]Delivery = undefined,
+    output_storage: [1]Completion = undefined,
+    input: std.Io.Queue(Delivery) = undefined,
+    output: std.Io.Queue(Completion) = undefined,
     thread: std.Thread = undefined,
     child: ?std.process.Child = null,
+    pid: ?std.process.Child.Id = null,
     cancelled: std.atomic.Value(bool) = .init(false),
     phase: std.atomic.Value(Phase) = .init(.Recovering),
     failure: anyerror = undefined,
@@ -38,29 +56,55 @@ pub const Process = struct {
     observations: u64 = 0,
     suppressed_candidates: u64 = 0,
 
-    const Phase = enum(u8) { Recovering, Ready, Stopped };
+    pub const Phase = enum(u8) { Recovering, Ready, Stopped };
 
     pub fn start(process: *Process) !void {
-        process.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 * 1024 }, rebuild, .{process});
+        process.input = .init(&process.input_storage);
+        process.output = .init(&process.output_storage);
+        process.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 * 1024 }, run, .{process});
     }
 
     pub fn close(process: *Process) void {
         process.cancelled.store(true, .release);
+        process.output.close(process.io);
         process.thread.join();
-        if (process.child) |*child| child.kill(process.io);
         process.gpa.free(process.library_path);
         process.gpa.destroy(process);
     }
 
-    fn rebuild(process: *Process) void {
-        process.rebuildThrough() catch |err| {
-            if (process.child) |*child| child.kill(process.io);
-            process.child = null;
+    fn run(process: *Process) void {
+        process.runThrough() catch |err| {
             process.failure = err;
-            process.phase.store(.Stopped, .release);
-            return;
         };
+        process.phase.store(.Stopped, .release);
+        if (process.child) |*child| child.kill(process.io);
+    }
+
+    fn runThrough(process: *Process) !void {
+        try process.rebuildThrough();
+        var cursor = process.cursor;
+        var next_sequence = 1 + 2 * process.suppressed_candidates;
+        process.pid = process.child.?.id;
         process.phase.store(.Ready, .release);
+        while (!process.cancelled.load(.acquire)) {
+            var deliveries: [1]Delivery = undefined;
+            if (try process.input.get(process.io, &deliveries, 0) == 0) {
+                var poll = [_]std.posix.pollfd{.{ .fd = process.child.?.stdout.?.handle, .events = std.os.linux.POLL.IN, .revents = 0 }};
+                if (try std.posix.poll(&poll, 5) != 0)
+                    return if (poll[0].revents & std.os.linux.POLL.IN != 0) error.InvalidNativeReply else error.NativeStrategyProcessExited;
+                continue;
+            }
+            const delivery = deliveries[0];
+            const sequence = try process.exchange(cursor, delivery.cursor, delivery.times != null, delivery.prices);
+            if (sequence != 0) {
+                if (delivery.times == null or sequence != next_sequence or delivery.prices[0] == null or delivery.prices[1] == null)
+                    return error.InvalidNativeReply;
+                next_sequence = try std.math.add(u64, next_sequence, 2);
+            }
+            cursor = delivery.cursor;
+            try process.output.putOne(process.io, .{ .delivery = delivery, .sequence = sequence });
+        }
+        return error.NativeStrategyCancelled;
     }
 
     fn rebuildThrough(process: *Process) !void {
@@ -96,16 +140,21 @@ pub const Process = struct {
     fn deliver(context: *anyopaque, shard: *const trading.TradingShard, input: trading.CanonicalEvent) !void {
         const process: *Process = @ptrCast(@alignCast(context));
         if (process.cancelled.load(.acquire)) return error.NativeRebuildCancelled;
-        const config = process.instance.config;
-        const observed = if (native.bookInstrument(input)) |instrument|
-            instrument == config.buy.instrument or instrument == config.sell.instrument
-        else
-            false;
+        const observed = process.observes(input);
         const last = shard.authoritativeBarrier();
         if (!observed and last != process.barrier) return;
-        const prices = if (observed) native.BookPair.bookPrices(config, shard) else [2]?market.InstrumentPrice{ null, null };
+        const prices = if (observed) native.BookPair.bookPrices(process.instance.config, shard) else [2]?market.InstrumentPrice{ null, null };
+        const sequence = try process.exchange(process.cursor, last, observed, prices);
+        if (sequence != 0 and (!observed or sequence != 1 + 2 * process.suppressed_candidates))
+            return error.InvalidNativeReply;
+        process.cursor = last;
+        process.observations += @intFromBool(observed);
+        process.suppressed_candidates += @intFromBool(sequence != 0);
+    }
+
+    fn exchange(process: *Process, previous: u64, last: u64, observed: bool, prices: [2]?market.InstrumentPrice) !u64 {
         try process.send(Observation{
-            .first = process.cursor + 1,
+            .first = previous + 1,
             .last = last,
             .observe = @intFromBool(observed),
             .prices = .{ .encode(prices[0]), .encode(prices[1]) },
@@ -113,9 +162,42 @@ pub const Process = struct {
         var reply: Reply = undefined;
         try process.receive(std.mem.asBytes(&reply));
         if (reply.cursor != last) return error.InvalidNativeReply;
-        process.cursor = last;
-        process.observations += @intFromBool(observed);
-        process.suppressed_candidates += @intFromBool(reply.candidate_sequence != 0);
+        return reply.candidate_sequence;
+    }
+
+    fn observes(process: *const Process, input: trading.CanonicalEvent) bool {
+        const instrument = native.bookInstrument(input) orelse return false;
+        return instrument == process.instance.config.buy.instrument or instrument == process.instance.config.sell.instrument;
+    }
+
+    pub fn observe(process: *Process, shard: *const trading.TradingShard, input: *const trading.CanonicalEvent) void {
+        if (!process.observes(input.*)) return;
+        const times: market.Times = if (input.* == .venue) input.venue.envelope.times else .{};
+        process.enqueue(.{
+            .cursor = shard.authoritativeBarrier(),
+            .prices = native.BookPair.bookPrices(process.instance.config, shard),
+            .times = times,
+            .published_ns = std.Io.Clock.awake.now(process.io).nanoseconds,
+        });
+    }
+
+    pub fn enqueue(process: *Process, delivery: Delivery) void {
+        if (process.backlog_full or process.status() == .Stopped) return;
+        const count = process.input.put(process.io, &.{delivery}, 0) catch unreachable;
+        if (count == 0) {
+            process.backlog_full = true;
+            process.cancelled.store(true, .release);
+            process.output.close(process.io);
+        }
+    }
+
+    pub fn take(process: *Process) ?Completion {
+        var completed: [1]Completion = undefined;
+        if ((process.output.get(process.io, &completed, 0) catch 0) == 0) return null;
+        const result = completed[0];
+        process.cursor = result.delivery.cursor;
+        process.observations += @intFromBool(result.delivery.times != null);
+        return result;
     }
 
     fn send(process: *Process, value: anytype) !void {
@@ -138,31 +220,28 @@ pub const Process = struct {
         }
     }
 
-    pub fn status(process: *Process) !Phase {
-        const phase = process.phase.load(.acquire);
-        if (phase != .Ready) return phase;
-        var poll = [_]std.posix.pollfd{.{ .fd = process.child.?.stdout.?.handle, .events = 0, .revents = 0 }};
-        if (try std.posix.poll(&poll, 0) != 0) {
-            process.child.?.kill(process.io);
-            process.child = null;
-            process.failure = error.NativeStrategyProcessExited;
-            process.phase.store(.Stopped, .release);
-            return .Stopped;
-        }
-        return .Ready;
+    pub fn status(process: *const Process) Phase {
+        return process.phase.load(.acquire);
     }
 
-    pub fn view(process: *Process, gpa: std.mem.Allocator) ![]u8 {
-        const phase = try process.status();
+    pub fn view(process: *const Process, gpa: std.mem.Allocator, shard: *const trading.TradingShard) ![]u8 {
+        const phase = process.status();
+        const activation = process.activation;
+        const authorized = phase == .Ready and !process.backlog_full and activation != null and
+            process.cursor >= activation.?.fact_sequence and shard.operational_state.effectiveTradingAuthority();
         return std.json.Stringify.valueAlloc(gpa, .{
-            .status = @tagName(phase),
-            .reason = if (phase == .Stopped) @errorName(process.failure) else "",
-            .cursor = if (phase != .Recovering and process.cursor == process.barrier) process.cursor else 0,
+            .status = if (process.backlog_full or phase == .Stopped) "Stopped" else if (authorized) "Trading" else if (activation != null) "Activating" else @tagName(phase),
+            .reason = if (process.backlog_full) "NativeObservationBacklogFull" else if (phase == .Stopped) @errorName(process.failure) else "",
+            .cursor = if (phase != .Recovering and process.cursor >= process.barrier) process.cursor else 0,
             .barrier = process.barrier,
+            .activation_barrier = if (activation) |fact| fact.authorization.activation_barrier else null,
+            .activation_fact_sequence = if (activation) |fact| fact.fact_sequence else null,
+            .activation_identity = if (activation) |fact| fact.authorization.activation_identity else null,
+            .operational_version = shard.operational_state.version,
             .observations = if (phase == .Ready) process.observations else 0,
             .suppressed_candidates = if (phase == .Ready) process.suppressed_candidates else 0,
-            .pid = if (phase == .Ready) process.child.?.id else null,
-            .trading_authorized = false,
+            .pid = if (phase == .Ready) process.pid else null,
+            .trading_authorized = authorized,
         }, .{ .emit_nonportable_numbers_as_strings = true });
     }
 };

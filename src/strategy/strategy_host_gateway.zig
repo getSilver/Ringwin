@@ -42,7 +42,7 @@ fn memberExactPrice(payload: []const u8) !?ExactLimitPrice {
 }
 const max_events: usize = 64;
 const max_seen_intents: usize = 64;
-const stale_intent_ns: i64 = 100_000_000;
+pub const stale_intent_ns: i64 = 100_000_000;
 const batch_magic = "QSHB".*;
 const output_magic = "QSHO".*;
 

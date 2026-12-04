@@ -337,7 +337,7 @@ class InstanceManager:
         try:
             if locked:
                 for identity, record in list(self._records.items()):
-                    if record.get("runtime") == "native_dynamic" and record["status"] in ("Recovering", "Ready"):
+                    if record.get("runtime") == "native_dynamic" and record["status"] != "Stopped":
                         try:
                             evidence = self.source.authority.request(dict(operation="native_dynamic_status",
                                                                           strategy_identity=identity))
@@ -347,7 +347,8 @@ class InstanceManager:
                                 self._update_dynamic(record, dict(status="Stopped", reason=str(error),
                                     cursor=0, barrier=record["recovery"]["barrier"], trading_authorized=False))
                             else:
-                                unavailable[identity] = dict(record, status="Stopped", reason=str(error)[:2048])
+                                unavailable[identity] = dict(record, status="Stopped", reason=str(error)[:2048],
+                                                             trading_authorized=False)
                 for identity, host in list(self._hosts.items()):
                     if identity not in self._hosts:
                         continue
@@ -498,6 +499,15 @@ class InstanceManager:
         with self._lock:
             self.view()
             package.require(self.source.authority is not None, "native node authority unavailable")
+            record = self._records.get(identity)
+            if record and record.get("runtime") == "native_dynamic":
+                package.require(command["target_identity"] == int(record["binding"]["decision_domain"], 16), "command target mismatch")
+                package.require(command["kind"] != "enable_trading" or record["status"] == "Ready", "instance is not Ready")
+                command = dict(command, expires_at=command["expires_at"] * 1_000_000_000)
+                package.uint(command["expires_at"])
+                evidence = self.source.authority.request(dict(operation="control", strategy_identity=identity,
+                    envelope=control_plane.sign_command(command, key).hex()))
+                return self._update_dynamic(record, evidence)
             package.require(identity in self._hosts, "instance is not running")
             self._require_idle(identity, allow_transition=command["kind"] == "kill_switch")
             record, host = self._records[identity], self._hosts[identity]
@@ -622,7 +632,7 @@ class InstanceManager:
             strategy_identity=binding["strategy_identity"], definition_identity=binding["definition_identity"],
             config_json=binding["config_json"], config_version=binding["config_version"],
             decision_domain=binding["decision_domain"], portfolio_identity=binding["portfolio_identity"],
-            scopes=binding["scopes"], package_manifest_sha256=binding["package_manifest_sha256"],
+            scopes=binding["scopes"], shard=self.source.shard, package_manifest_sha256=binding["package_manifest_sha256"],
             library_sha256=registration["library_sha256"], library_path=str(library.absolute())))
         return self._update_dynamic(dict(binding=binding, runtime="native_dynamic", trading_authorized=False,
             state_schema_version=registration["state_schema"]["version"]), evidence)
@@ -631,9 +641,12 @@ class InstanceManager:
         recovery = dict(cursor=evidence["cursor"], barrier=evidence["barrier"])
         if evidence["status"] == "Stopped":
             recovery["cursor"] = evidence["cursor"] or record.get("recovery", {}).get("cursor", 0)
-        updated = dict(record, status=evidence["status"], reason=evidence["reason"], recovery=recovery, evidence=evidence)
-        if updated != record:
+        updated = dict(record, status=evidence["status"], reason=evidence["reason"], recovery=recovery, evidence=evidence,
+                       trading_authorized=evidence["trading_authorized"])
+        if (updated["status"], updated["reason"]) != (record.get("status"), record.get("reason")):
             self._save(updated)
+        else:
+            self._records[record["binding"]["strategy_identity"]] = updated
         return updated
 
     def recover(self, identity):

@@ -176,3 +176,11 @@ VirtualPortfolio、DecisionDomain、ConfigVersion、配置摘要和节点已封�
 Engine 固定当前 Writer 提交屏障，在策略进程内按 ShardSequence 重建。盘口与健康状态来自
 每个已提交事实组的投影，缺失健康报价用 ABI 1 的规则版本 0 表示。子进程确认完整覆盖
 屏障后，Web 显示绑定的包、StrategyCursor 和 Ready。重建输出始终丢弃，Ready 阶段的交易授权为关闭。
+
+### 显式启用动态实例
+
+在 Engine 状态目录部署 32 字节的 `native-control.key`，并将 Web 的 `control_key` 指向同一密钥的受限副本。
+动态实例直接使用已封存的部署放置，`engine.json` 可省略静态 `native_strategy` 配置。
+在 Ready 实例上确认 EnableTrading 后，Writer 提交激活事实，Web 在子进程确认同一屏障前显示 Activating。
+随后 Web 显示 Trading 和已应用的激活提交序号。符合条件的双腿候选使用各自已提交盘口，
+按共同风控、预留和 OMS 路径提交，Gateway 从 Writer 读取已提交的派发证据。

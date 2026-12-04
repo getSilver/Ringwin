@@ -5,6 +5,7 @@ const journal = @import("../persistence/journal.zig");
 const codec = @import("../persistence/canonical_event_codec.zig");
 const trading = @import("../trading/trading_shard.zig");
 const strategy_authority = @import("../strategy/strategy_package_authority.zig");
+const strategy_gateway = @import("../strategy/strategy_host_gateway.zig");
 const strategy_host = @import("production_strategy_host.zig");
 const Owner = @import("decision_writer.zig").Owner;
 const native_registry = @import("../strategy/native_registry.zig");
@@ -45,6 +46,7 @@ pub const Engine = struct {
     host: ?*strategy_host.Host = null,
     native: ?*NativeAuthority = null,
     dynamic: std.ArrayList(*dynamic_strategy.Process) = .empty,
+    dynamic_generation: u64 = 0,
 
     const NativeAuthority = struct {
         authority: strategy_authority.Authority,
@@ -155,9 +157,12 @@ pub const Engine = struct {
             .native_dynamic_bind => return self.bindDynamic(gpa, bytes, strategy),
             .native_dynamic_status => {
                 for (self.dynamic.items) |process| {
-                    if (process.instance.strategy == strategy) return process.view(gpa);
+                    if (process.instance.strategy == strategy) return process.view(gpa, try self.owner.source());
                 }
                 return error.NativeStrategyUnavailable;
+            },
+            .control => for (self.dynamic.items) |process| {
+                if (process.instance.strategy == strategy) return self.controlDynamic(gpa, process, bytes);
             },
             else => {},
         }
@@ -191,6 +196,7 @@ pub const Engine = struct {
             config_version: u64,
             config_json: []const u8,
             scopes: []const strategy_authority.Authority.BookPairScope,
+            shard: u32,
             package_manifest_sha256: [64]u8,
             library_sha256: [64]u8,
             library_path: []const u8,
@@ -220,8 +226,8 @@ pub const Engine = struct {
         const instance = try strategy_authority.Authority.bookPairBinding(shard, gpa, strategy, strategy, request.config_json, request.scopes);
         for (self.dynamic.items, 0..) |process, index| {
             if (process.portfolio != portfolio) continue;
-            const phase = try process.status();
-            if (phase == .Stopped and process.cursor != process.barrier) {
+            const phase = process.status();
+            if (phase == .Stopped and process.cursor < process.barrier) {
                 _ = self.dynamic.swapRemove(index);
                 process.close();
                 break;
@@ -233,7 +239,7 @@ pub const Engine = struct {
                 !std.meta.eql(process.instance.config, instance.config) or
                 !std.meta.eql(process.instance.accounts, instance.accounts))
                 return error.NativeWriterOccupied;
-            return process.view(gpa);
+            return process.view(gpa, shard);
         }
         const barrier = shard.authoritativeBarrier();
         const history = try self.file_store.pinCommittedReplay(self.owner.io, self.owner.stream, barrier);
@@ -250,6 +256,7 @@ pub const Engine = struct {
         errdefer gpa.destroy(process);
         const path = try gpa.dupe(u8, request.library_path);
         errdefer gpa.free(path);
+        const session_generation = @max(barrier, self.dynamic_generation + 1);
         process.* = .{
             .io = self.owner.io,
             .gpa = gpa,
@@ -262,10 +269,118 @@ pub const Engine = struct {
             .config_version = request.config_version,
             .library_path = path,
             .barrier = barrier,
+            .session = .{ .fencing = shard.fencing_token, .shard = request.shard, .generation = session_generation },
         };
         try process.start();
         self.dynamic.appendAssumeCapacity(process);
+        self.dynamic_generation = session_generation;
+        self.owner.committed_observer = .{ .context = self, .notify = observeDynamic };
         return response;
+    }
+
+    fn observeDynamic(context: *anyopaque, shard: *const trading.TradingShard, input: *const trading.CanonicalEvent) void {
+        const self: *Engine = @ptrCast(@alignCast(context));
+        for (self.dynamic.items) |process| process.observe(shard, input);
+    }
+
+    fn controlDynamic(self: *Engine, gpa: std.mem.Allocator, process: *dynamic_strategy.Process, bytes: []const u8) ![]u8 {
+        const parsed = try std.json.parseFromSlice(struct { envelope: []const u8 }, gpa, bytes, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        var envelope: [control.envelope_len]u8 = undefined;
+        if (parsed.value.envelope.len != envelope.len * 2) return error.InvalidEnvelope;
+        _ = try std.fmt.hexToBytes(&envelope, parsed.value.envelope);
+        var key_buffer: [control.key_len + 1]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_buffer);
+        const key = try self.file_store.dir.readFile(self.owner.io, "native-control.key", &key_buffer);
+        if (key.len != control.key_len) return error.InvalidNativeControlKey;
+        const command = try control.verify(&envelope, key[0..control.key_len]);
+        const shard = try self.owner.source();
+        if (command.target_identity != shard.decision_domain_identity) return error.WrongDecisionDomain;
+        switch (command.kind) {
+            .enable_trading => {
+                if (process.status() != .Ready or process.backlog_full or process.activation != null)
+                    return error.NativeNotReady;
+                const strategy = process.instance.strategy;
+                const binding = shard.strategyAuthority(strategy);
+                if (!binding.strategy_active or shard.strategyFenced(strategy) or binding.portfolio_identity != process.portfolio or
+                    binding.strategy_config_version != process.config_version or binding.host_activation_identity != 0 or
+                    shard.fencing_token != process.session.fencing) return error.StrategyBindingMismatch;
+                if (!shard.pairTradingScopeBound(strategy))
+                    try commitStrategyFact(self.owner, .{ .pair_trading_scope_bound = strategy });
+                const previous_control = shard.authority_control_barrier;
+                try commitStrategyFact(self.owner, .{ .control_command = command });
+                if (shard.authority_control_barrier == previous_control or !shard.operational_state.effectiveTradingAuthority())
+                    return error.TradingSafetyGateClosed;
+                const identity = if (binding.host_activation_seen)
+                    try shard.nextHostActivationIdentityForStrategy(strategy)
+                else
+                    binding.strategy_activation_identity;
+                try commitStrategyFact(self.owner, .{ .host_activated = .{
+                    .strategy_identity = strategy,
+                    .config_version = process.config_version,
+                    .activation_identity = identity,
+                    .activation_barrier = shard.authoritativeBarrier(),
+                    .session = process.session,
+                    .state_digest = shard.canonicalStateDigest(),
+                } });
+                const activation = try self.owner.appliedHostActivation(strategy);
+                process.activation = activation;
+                process.enqueue(.{ .cursor = activation.fact_sequence });
+            },
+            .trading_pause, .stop_keep_positions, .kill_switch => {
+                try commitStrategyFact(self.owner, .{ .control_command = command });
+                try self.revokeInactiveDynamic(process);
+            },
+            else => return error.UnsupportedNativeControl,
+        }
+        return process.view(gpa, shard);
+    }
+
+    fn revokeInactiveDynamic(self: *Engine, process: *dynamic_strategy.Process) !void {
+        const activation = process.activation orelse return;
+        const strategy = process.instance.strategy;
+        const shard = try self.owner.source();
+        const binding = shard.strategyAuthority(strategy);
+        if (binding.host_activation_identity != activation.authorization.activation_identity or
+            !std.meta.eql(binding.host_activation_session, process.session))
+        {
+            process.activation = null;
+        } else if (process.backlog_full or process.status() == .Stopped or
+            shard.fencing_token != process.session.fencing or !binding.strategy_active or shard.strategyFenced(strategy) or
+            binding.strategy_config_version != process.config_version or !shard.operational_state.effectiveTradingAuthority())
+        {
+            try commitStrategyFact(self.owner, .{ .host_activation_revoked = .{
+                .strategy_identity = strategy,
+                .activation_identity = activation.authorization.activation_identity,
+                .reason = .control,
+            } });
+            process.activation = null;
+        }
+    }
+
+    fn pumpDynamic(self: *Engine, process: *dynamic_strategy.Process) !void {
+        try self.revokeInactiveDynamic(process);
+        if (process.status() != .Ready or process.backlog_full) return;
+        const completed = process.take() orelse return;
+        if (completed.sequence == 0) return;
+        const activation = process.activation orelse {
+            process.suppressed_candidates += 1;
+            return;
+        };
+        if (completed.delivery.cursor <= activation.fact_sequence) {
+            process.suppressed_candidates += 1;
+            return;
+        }
+        const shard = try self.owner.source();
+        if (completed.delivery.cursor > shard.authoritativeBarrier()) return;
+        var instance = process.instance;
+        instance.cursor = completed.delivery.cursor;
+        instance.activation = activation.authorization.activation_identity;
+        const prices = [2]@import("../model/canonical_event.zig").InstrumentPrice{ completed.delivery.prices[0].?, completed.delivery.prices[1].? };
+        var payload = (try instance.candidate(shard, .{ .sequence = completed.sequence, .prices = prices })) orelse return;
+        if (std.Io.Clock.awake.now(self.owner.io).nanoseconds - completed.delivery.published_ns > strategy_gateway.stale_intent_ns)
+            payload.external_intent_group.rejection = .stale;
+        try self.owner.submitNativeCandidate(payload, completed.delivery.times.?);
     }
 
     pub fn sourceIndex(self: *const Engine, source: RecoverySource) ?u5 {
@@ -301,10 +416,19 @@ pub const Engine = struct {
 
     pub fn pumpHost(self: *Engine) !void {
         if (self.host) |host| try host.poll(self.owner);
-        if (self.native != null and !self.owner.ingressRecoveryPending()) {
+        for (self.dynamic.items) |process| self.pumpDynamic(process) catch |err|
+            std.log.err("native strategy at decision barrier {d}: {s}", .{ self.owner.shard.authoritativeBarrier(), @errorName(err) });
+        if ((self.native != null or self.dynamic.items.len != 0) and !self.owner.ingressRecoveryPending()) {
             if ((try self.owner.source()).tradingPauseProgress()) |progress|
                 try commitStrategyFact(self.owner, .{ .lifecycle_progress = progress });
         }
+    }
+
+    pub fn dynamicPending(self: *const Engine) bool {
+        for (self.dynamic.items) |process| {
+            if (process.status() != .Stopped or process.activation != null) return true;
+        }
+        return false;
     }
 
     pub fn readAuthority(self: *const Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
