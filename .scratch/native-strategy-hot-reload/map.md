@@ -31,7 +31,7 @@ Status: open
 
 ## Frontier
 
-- [08 用历史签名内容完成 ForwardRollback](issues/08-forward-rollback.md)
+暂无可执行工单。
 
 ## Decisions so far
 
@@ -59,9 +59,12 @@ Status: open
 [工单 07](issues/07-recover-interrupted-cutover.md#验收) 已验收按 Writer 事实恢复中断切换。
 排空前原实例继续交易，排空后可按原身份恢复旧实例，激活回执丢失时原操作收敛到同一无权后继。
 
+[工单 08](issues/08-forward-rollback.md#验收) 已验收同一 VirtualPortfolio 的历史签名内容回退。
+原 Engine 排空 B 后持久激活新的无权实例，延续原订单和经济历史，显式启用后按 A 的价格边界出单。
+
 ## Not yet specified
 
-后续工单覆盖 ForwardRollback。
+无。
 
 ## Out of scope
 

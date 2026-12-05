@@ -316,7 +316,7 @@ async function loadInstances(){
         ${r.successor_transition.barrier ? ` · CutoverBarrier ${escaped(r.successor_transition.barrier)}` : ""}
         ${escaped(r.successor_transition.reason)}<br>` : ""}
       ${body.read_only || r.read_only || r.superseded_by || r.successor_transition?.status === "unknown" ? "" :
-        `${["Ready", "Trading"].includes(r.status) ? `<button onclick="replaceStrategyInstance('${escaped(r.binding.strategy_identity)}','${escaped(r.binding.definition_identity)}','replace',true)">切换到所选已安装版本</button>` : ""}
+        `${["Ready", "Trading"].includes(r.status) ? renderDynamicSuccessorActions(r, body.instances) : ""}
         ${r.status === "Ready" ? `<button onclick="controlStrategyInstance('enable_trading','${escaped(r.binding.strategy_identity)}','${BigInt('0x'+r.binding.decision_domain)}','${escaped(r.evidence?.operational_version ?? "")}')">EnableTrading</button>` : ""}
         ${r.status === "Trading" ? `<button onclick="controlStrategyInstance('trading_pause','${escaped(r.binding.strategy_identity)}','${BigInt('0x'+r.binding.decision_domain)}','${escaped(r.evidence?.operational_version ?? "")}')">停用交易</button>` : ""}
         ${r.status === "Stopped" ? `<button onclick="recoverStrategyInstance('${escaped(r.binding.strategy_identity)}')">恢复原实例</button>` : ""}`}` : ""}
@@ -340,6 +340,16 @@ async function loadInstances(){
       ${r.status === "Trading" ? `<button onclick="controlStrategyInstance('trading_pause','${escaped(r.binding.strategy_identity)}','${BigInt('0x'+r.binding.decision_domain)}','${escaped(r.evidence?.operational_version ?? "")}')">停用交易</button>` : ""}
       ${r.status === "Stopped" ? `<button onclick="recoverStrategyInstance('${escaped(r.binding.strategy_identity)}')">${r.runtime === "native_dynamic" ? "恢复原实例" : "从 checkpoint 无权恢复"}</button>` : ""}`}</div>`).join("") || "尚无实例。";
   } catch (error) { el.textContent = "实例查询失败，请重试。"; }
+}
+
+function renderDynamicSuccessorActions(record, instances){
+  const {strategy_identity:identity, definition_identity:definition, portfolio_identity:portfolio} = record.binding;
+  const historical = new Map(instances.filter(r => r.runtime === "native_dynamic" && r.superseded_by &&
+    r.binding.portfolio_identity === portfolio && r.binding.definition_identity !== definition)
+    .map(({binding}) => [binding.package_manifest_sha256, binding.release_artifact]));
+  return `<button onclick="replaceStrategyInstance('${escaped(identity)}','${escaped(definition)}','replace',true)">切换到所选已安装版本</button>
+    ${Array.from(historical, ([digest, artifact]) => `<button title="${escaped(digest)}"
+      onclick="replaceStrategyInstance('${escaped(identity)}','${escaped(definition)}','forward_rollback',true,'${escaped(digest)}')">ForwardRollback 到 ${escaped(artifact)}</button>`).join("")}`;
 }
 
 function pairIdentity(value) {
@@ -465,15 +475,16 @@ async function updateStrategyConfig(identity, version){
     await loadInstances();
   } catch (error) { toast("参数请求失败，请查询实例状态。", "bad"); }
 }
-async function replaceStrategyInstance(identity, definition, operation, dynamic = false){
+async function replaceStrategyInstance(identity, definition, operation, dynamic = false, digest = selectedNativePackage){
   try {
     let target;
     if (dynamic) {
-      const selected = strategyPackageChoices.find(p => p.installed && p.package_manifest_sha256 === selectedNativePackage);
+      const selected = strategyPackageChoices.find(p => p.installed && p.package_manifest_sha256 === digest);
       if (!selected || selected.definition_identity === definition) { toast("请在策略包列表选择不同的已安装版本。", "bad"); return; }
       target = {release_artifact:selected.release_artifact, definition_identity:selected.definition_identity,
         package_manifest_sha256:selected.package_manifest_sha256};
-      if (!confirm(`切换到 ${selected.release_artifact}？切换会暂停 DecisionDomain。后继实例需要显式启用。`)) return;
+      const action = operation === "forward_rollback" ? "ForwardRollback 到" : "切换到";
+      if (!confirm(`${action} ${selected.release_artifact}？切换会暂停 DecisionDomain。后继实例需要显式启用。`)) return;
     } else {
       const raw = prompt("先安装目标签名发布，再提交目标 JSON：release_artifact、definition_identity、package_manifest_sha256。");
       if (!raw) return;

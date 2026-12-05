@@ -733,9 +733,7 @@ class InstanceManager:
                 package.require(progress["request_sha256"] == operation, "successor command identity content conflict")
                 if known.get("runtime") == "native_dynamic":
                     current = self._records[known["binding"]["strategy_identity"]]
-                    if current.get("successor_transition", {}).get("operation_identity") == request["operation_identity"]:
-                        return current
-                    return known
+                    return dict(current, successor_transition=progress)
                 if progress["status"] in ("validating", "draining", "committing"):
                     known["successor_transition"].update(status="unknown", reason="interrupted successor command; reconcile native version")
                 return known
@@ -756,6 +754,8 @@ class InstanceManager:
                 package.require(any(r["binding"]["definition_identity"] == request["definition_identity"]
                                     and r["binding"]["package_manifest_sha256"] == request["package_manifest_sha256"]
                                     and r["binding"]["portfolio_identity"] == old["portfolio_identity"]
+                                    and (not dynamic or (r.get("runtime") == "native_dynamic" and r.get("superseded_by")
+                                         and r["binding"]["release_artifact"] == request["release_artifact"]))
                                     for r in self._records.values()), "ForwardRollback requires a previously used definition content")
             successor = secrets.token_hex(16)
             package.identity(successor)
@@ -767,7 +767,6 @@ class InstanceManager:
                             to_definition=binding["definition_identity"], affected_scope="DecisionDomain",
                             affected_instances=self._affected_instances(identity), reason="")
             if dynamic:
-                package.require(request["operation"] == "replace", "dynamic ForwardRollback is unavailable")
                 registration = self._installed_dynamic(binding)
                 package.require(registration is not None, "target strategy package is not installed")
                 progress["affected_instances"] = sorted(
