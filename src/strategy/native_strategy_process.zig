@@ -262,7 +262,7 @@ pub const Process = struct {
     }
 
     pub fn failed(process: *const Process) bool {
-        return process.backlog_full or process.status().failed();
+        return process.cancelled.load(.acquire) or process.status().failed();
     }
 
     fn stateDigest(process: *const Process) [64]u8 {
@@ -278,12 +278,12 @@ pub const Process = struct {
 
     pub fn view(process: *const Process, gpa: std.mem.Allocator, shard: *const trading.TradingShard) ![]u8 {
         const phase = process.status();
-        const failed_process = process.backlog_full or phase.failed();
+        const failed_process = process.failed();
         const activation = if (failed_process) null else process.activation;
         const authorized = phase == .Ready and activation != null and
             process.cursor >= activation.?.fact_sequence and shard.operational_state.effectiveTradingAuthority();
         return std.json.Stringify.valueAlloc(gpa, .{
-            .status = if (failed_process) "Stopped" else if (authorized) "Trading" else if (activation != null) "Activating" else @tagName(phase),
+            .status = if (failed_process) "Stopped" else if (authorized) "Trading" else if (activation != null) "Activating" else if (process.cursor < (process.cutover_barrier orelse 0)) "Recovering" else @tagName(phase),
             .reason = if (process.backlog_full) "NativeObservationBacklogFull" else if (phase.failed()) @errorName(process.failure) else "",
             .cursor = if (phase != .Recovering and process.cursor >= process.barrier) process.cursor else 0,
             .barrier = process.barrier,

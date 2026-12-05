@@ -302,7 +302,7 @@ async function loadInstances(){
   try {
     const [status, body] = await api("GET", "/api/strategy-instances");
     if (status !== 200) { el.textContent = body.error || "实例查询失败"; return; }
-    if (currentPage === 4 && body.instances.some(r => r.runtime === "native_dynamic" && ["Recovering", "Activating", "Trading"].includes(r.status)))
+    if (currentPage === 4 && body.instances.some(r => r.runtime === "native_dynamic" && (["Recovering", "Activating", "Trading"].includes(r.status) || r.successor_transition?.status === "unknown")))
       instanceRefresh = setTimeout(loadInstances, 500);
     el.innerHTML = body.instances.map(r=>`<div>${escaped(r.binding.strategy_identity)}：
       ${escaped(r.status)} ${escaped(r.reason)}；${r.trading_authorized ? "核心已授权交易" : "无交易授权"}<br>
@@ -481,9 +481,12 @@ async function replaceStrategyInstance(identity, definition, operation, dynamic 
     }
     const [status, body] = await api("POST", "/api/strategy-instances", {...target, operation, operation_identity:BigInt(newIdentity()).toString(16).padStart(32,'0'), strategy_identity:identity, expected_definition_identity:definition});
     const progress = body.result?.successor_transition || {};
-    toast(status === 200 && body.ok ? `Successor ${progress.to_instance}：${body.result.status}，无交易授权` : `接替失败：${progress.reason || body.error || "请查询实际身份"}`, status === 200 && body.ok ? "ok" : "bad");
+    toast(status === 200 && body.ok ? `Successor ${progress.to_instance}：${body.result.status}，${body.result.trading_authorized ? "核心已授权交易" : "无交易授权"}` : `接替失败：${progress.reason || body.error || "请查询实际身份"}`, status === 200 && body.ok ? "ok" : "bad");
     await loadInstances();
-  } catch (error) { toast("接替请求失败，请查询实际身份。", "bad"); }
+  } catch (error) {
+    toast("接替回执不可用，正在查询实例状态。", "bad");
+    await loadInstances();
+  }
 }
 async function selectStrategyPackage(index){
   const selected = strategyPackageChoices[index];

@@ -290,6 +290,7 @@ class InstanceManager:
         self._lock = lock if lock is not None else threading.RLock()
         self._candidate = lock is not None
         self._records, self._hosts, self._successor_commands = {}, {}, {}
+        self._dynamic_replacements = set()
         self._monitor_stop = threading.Event()
         self._monitor = None
         if self.path.exists():
@@ -326,7 +327,8 @@ class InstanceManager:
             known = self._successor_commands.get(progress["operation_identity"])
             if known:
                 previous = known["successor_transition"]
-                if previous["status"] in ("rejected", "unknown") or (
+                if previous["status"] == "rejected" or (
+                        previous["status"] == "unknown" and known.get("runtime") != "native_dynamic") or (
                         previous["status"] == "completed" and known["binding"]["strategy_identity"] == previous["to_instance"]):
                     return
             self._successor_commands[progress["operation_identity"]] = json.loads(package.canonical(record))
@@ -337,19 +339,26 @@ class InstanceManager:
         try:
             if locked:
                 for identity, record in list(self._records.items()):
-                    if (record.get("runtime") == "native_dynamic" and not record.get("superseded_by")
-                            and record.get("successor_transition", {}).get("status") not in ("draining", "unknown")):
-                        try:
-                            evidence = self.source.authority.request(dict(operation="native_dynamic_status",
-                                                                          strategy_identity=identity))
-                            self._update_dynamic(record, evidence)
-                        except (OSError, ValueError) as error:
-                            if isinstance(error, ValueError) and str(error) == "NativeStrategyUnavailable":
-                                self._update_dynamic(record, dict(status="Stopped", reason=str(error),
-                                    cursor=0, barrier=record["recovery"]["barrier"], trading_authorized=False))
-                            else:
-                                unavailable[identity] = dict(record, status="Stopped", reason=str(error)[:2048],
-                                                             trading_authorized=False)
+                    if record.get("runtime") != "native_dynamic" or record.get("superseded_by"):
+                        continue
+                    progress = record.get("successor_transition", {})
+                    if progress.get("from_instance") == identity and progress.get("status") in ("validating", "draining", "unknown"):
+                        if progress["operation_identity"] not in self._dynamic_replacements:
+                            self._resolve_dynamic(record, progress, progress["reason"])
+                            continue
+                        if progress["status"] != "validating":
+                            continue
+                    try:
+                        evidence = self.source.authority.request(dict(operation="native_dynamic_status",
+                                                                      strategy_identity=identity))
+                        self._update_dynamic(record, evidence)
+                    except (OSError, ValueError) as error:
+                        if isinstance(error, ValueError) and str(error) == "NativeStrategyUnavailable":
+                            self._update_dynamic(record, dict(status="Stopped", reason=str(error),
+                                cursor=0, barrier=record["recovery"]["barrier"], trading_authorized=False))
+                        else:
+                            unavailable[identity] = dict(record, status="Stopped", reason=str(error)[:2048],
+                                                         trading_authorized=False)
                 for identity, host in list(self._hosts.items()):
                     if identity not in self._hosts:
                         continue
@@ -508,6 +517,13 @@ class InstanceManager:
                 if command["kind"] == "enable_trading":
                     package.require(record.get("successor_transition", {}).get("status") != "unknown",
                                     "successor cutover result unknown")
+                    domain = record["binding"]["decision_domain"]
+                    package.require(not any(r.get("runtime") == "native_dynamic" and r["binding"]["decision_domain"] == domain
+                                            and r.get("successor_transition", {}).get("status") == "unknown"
+                                            for r in self._records.values()), "DecisionDomain cutover result unknown")
+                    if record.get("predecessor"):
+                        package.require(self._records[record["predecessor"]].get("superseded_by") == identity,
+                                        "successor cutover publication incomplete")
                 package.require(command["kind"] != "enable_trading" or record["status"] == "Ready", "instance is not Ready")
                 command = dict(command, expires_at=command["expires_at"] * 1_000_000_000)
                 package.uint(command["expires_at"])
@@ -607,6 +623,7 @@ class InstanceManager:
             previous = self._records.get(identity)
             if previous:
                 if (registration and previous.get("runtime") == "native_dynamic"
+                        and not previous.get("predecessor") and not previous.get("successor_transition")
                         and previous["status"] == "Stopped" and not previous["recovery"]["cursor"]):
                     return self._bind_dynamic(binding, registration)
                 package.require(previous["binding"] == binding, "instance identity or ConfigVersion content conflict")
@@ -654,10 +671,12 @@ class InstanceManager:
             recovery["cursor"] = evidence["cursor"] or record.get("recovery", {}).get("cursor", 0)
         updated = dict(record, status=evidence["status"], reason=evidence["reason"], recovery=recovery, evidence=evidence,
                        trading_authorized=evidence["trading_authorized"])
-        if (updated["status"], updated["reason"]) != (record.get("status"), record.get("reason")):
+        identity = record["binding"]["strategy_identity"]
+        previous = self._records.get(identity, {})
+        if any(updated.get(key) != previous.get(key) for key in ("status", "reason", "successor_transition")):
             self._save(updated)
         else:
-            self._records[record["binding"]["strategy_identity"]] = updated
+            self._records[identity] = updated
         return updated
 
     def recover(self, identity):
@@ -676,7 +695,18 @@ class InstanceManager:
                             "config cutover result unknown; reconcile native version before recovery")
             if previous.get("runtime") == "native_dynamic":
                 package.require(previous["status"] == "Stopped", "dynamic strategy must be stopped before recovery")
-                evidence = self.source.authority.request(dict(operation="native_dynamic_recover", strategy_identity=identity))
+                require_closure = previous.get("successor_transition", {}).get("status") == "interrupted"
+                try:
+                    evidence = self.source.authority.request(dict(operation="native_dynamic_recover",
+                        strategy_identity=identity, require_closure=require_closure))
+                except ValueError as error:
+                    if str(error) != "NativeStrategyUnavailable":
+                        raise
+                    binding = previous["binding"]
+                    registration = self._installed_dynamic(binding)
+                    package.require(registration is not None, "bound strategy package is not installed")
+                    evidence = self._launch_dynamic(binding, registration, "native_dynamic_restore",
+                        predecessor=previous.get("predecessor"), require_closure=require_closure)
                 return self._update_dynamic(previous, evidence)
             package.require(identity not in self._hosts, "stop the existing Host before recovery")
             try:
@@ -701,6 +731,11 @@ class InstanceManager:
             if known:
                 progress = known["successor_transition"]
                 package.require(progress["request_sha256"] == operation, "successor command identity content conflict")
+                if known.get("runtime") == "native_dynamic":
+                    current = self._records[known["binding"]["strategy_identity"]]
+                    if current.get("successor_transition", {}).get("operation_identity") == request["operation_identity"]:
+                        return current
+                    return known
                 if progress["status"] in ("validating", "draining", "committing"):
                     known["successor_transition"].update(status="unknown", reason="interrupted successor command; reconcile native version")
                 return known
@@ -805,51 +840,104 @@ class InstanceManager:
         successor = binding["strategy_identity"]
         operation = progress["operation_identity"]
         authority = self.source.authority
+        progress = dict(progress, candidate_binding=binding, candidate_schema=registration["state_schema"]["version"])
         self._save(dict(previous, successor_transition=progress))
-        staged = draining = False
+        self._dynamic_replacements.add(operation)
         try:
             self._launch_dynamic(binding, registration, "native_dynamic_stage", predecessor=identity,
                                  operation_identity=operation)
-            staged = True
             deadline = time.monotonic() + 30
             polling = threading.Condition(self._lock)
             while True:
                 evidence = authority.request(dict(operation="native_dynamic_cutover", strategy_identity=successor,
                                                   operation_identity=operation))
-                if evidence["cutover_draining"] and not draining:
-                    draining = True
+                if evidence["cutover_draining"] and progress["status"] != "draining":
                     progress = dict(progress, status="draining")
-                    self._save(dict(previous, successor_transition=progress, status="Recovering", trading_authorized=False))
+                    self._save(dict(self._records[identity], successor_transition=progress,
+                                    status="Recovering", trading_authorized=False))
                 barrier = evidence["cutover_barrier"]
                 if barrier is not None and (evidence["status"] == "Stopped" or int(evidence["cursor"]) >= int(barrier)):
-                    break
+                    return self._publish_dynamic_successor(self._records[identity], progress, barrier, evidence)
                 package.require(evidence["status"] != "Stopped", evidence["reason"])
                 package.require(time.monotonic() < deadline, "successor cutover timed out")
-                # Other Web requests can use the live incumbent while the worker rebuilds.
                 with polling:
                     polling.wait(.02)
         except (OSError, ValueError) as error:
-            if staged:
-                try:
-                    evidence = authority.request(dict(operation="native_dynamic_discard", strategy_identity=successor,
-                                                      operation_identity=operation))
-                    draining = evidence["cutover_draining"]
-                except (OSError, ValueError):
-                    draining = True
-            progress = dict(progress, status="unknown" if draining else "rejected", reason=str(error)[:2048])
-            result = dict(self._records[identity], successor_transition=progress)
-            if draining:
-                result.update(status="Stopped", reason=progress["reason"], trading_authorized=False)
-            self._save(result)
+            return self._resolve_dynamic(self._records[identity], progress, str(error))
+        finally:
+            self._dynamic_replacements.remove(operation)
+
+    def _resolve_dynamic(self, previous, progress, reason):
+        identity, successor = progress["from_instance"], progress["to_instance"]
+        authority = self.source.authority
+        try:
+            receipt = authority.request(dict(operation="native_dynamic_resolve", strategy_identity=successor,
+                                             predecessor=identity, operation_identity=progress["operation_identity"]))
+            if receipt["cutover_barrier"] is not None and "candidate_binding" not in progress:
+                # Older Web records retain the request hash but not the selected package.
+                for release in self.releases.records():
+                    if release.get("event") != "strategy_package_installed":
+                        continue
+                    registration, = release["strategy_packages"]
+                    target = dict(release_artifact=release["artifact_id"],
+                                  definition_identity=registration["definition_identity"],
+                                  package_manifest_sha256=registration["package_manifest_sha256"])
+                    request = dict(target, operation=progress["kind"], strategy_identity=identity,
+                                   expected_definition_identity=progress["from_definition"],
+                                   operation_identity=progress["operation_identity"])
+                    if hashlib.sha256(package.canonical(request)).hexdigest() == progress["request_sha256"]:
+                        binding = dict(previous["binding"], strategy_identity=successor, **target)
+                        progress = dict(progress, candidate_binding=binding, candidate_schema=registration["state_schema"]["version"])
+                        break
+                package.require("candidate_binding" in progress, "committed successor package binding unavailable")
+        except (OSError, ValueError) as error:
+            reason = str(error)[:2048]
+            result = dict(previous, status="Stopped", trading_authorized=False, reason=reason,
+                          evidence=self._stopped_dynamic_evidence(previous),
+                          successor_transition=dict(progress, status="unknown", reason=reason))
+            if result != previous:
+                self._save(result)
             return result
-        progress = dict(progress, status="completed", barrier=barrier)
-        retired = dict(previous["evidence"], status="Stopped", trading_authorized=False,
-                       activation_identity=None, activation_barrier=None, activation_fact_sequence=None)
-        self._save(dict(previous, status="Stopped", trading_authorized=False, superseded_by=successor,
-                        reason="replaced by StrategySuccessor", evidence=retired, successor_transition=progress))
-        return self._update_dynamic(dict(binding=binding, runtime="native_dynamic", predecessor=identity,
-            trading_authorized=False, state_schema_version=registration["state_schema"]["version"],
+        barrier = receipt["cutover_barrier"]
+        if barrier is not None:
+            try:
+                evidence = authority.request(dict(operation="native_dynamic_status", strategy_identity=successor))
+            except (OSError, ValueError) as error:
+                evidence = dict(status="Stopped", reason=str(error)[:2048], cursor=0,
+                                barrier=barrier, trading_authorized=False)
+            return self._publish_dynamic_successor(previous, progress, barrier, evidence)
+        if receipt["cutover_draining"]:
+            reason = (reason or "cutover interrupted after draining")[:2048]
+            result = dict(previous, status="Stopped", reason=reason, trading_authorized=False,
+                          evidence=self._stopped_dynamic_evidence(previous),
+                          successor_transition=dict(progress, status="interrupted", reason=reason))
+        else:
+            result = dict(previous, successor_transition=dict(progress, status="rejected",
+                          reason=(reason or "cutover interrupted before draining")[:2048]))
+            try:
+                evidence = authority.request(dict(operation="native_dynamic_status", strategy_identity=identity))
+            except (OSError, ValueError):
+                pass
+            else:
+                return self._update_dynamic(result, evidence)
+        self._save(result)
+        return result
+
+    def _publish_dynamic_successor(self, previous, progress, barrier, evidence):
+        progress = dict(progress, status="completed", barrier=barrier, reason="")
+        identity, successor = progress["from_instance"], progress["to_instance"]
+        result = self._update_dynamic(dict(binding=progress["candidate_binding"], runtime="native_dynamic",
+            predecessor=identity, trading_authorized=False, state_schema_version=progress["candidate_schema"],
             successor_transition=progress), evidence)
+        self._save(dict(previous, status="Stopped", trading_authorized=False, superseded_by=successor,
+                        reason="replaced by StrategySuccessor", evidence=self._stopped_dynamic_evidence(previous),
+                        successor_transition=progress))
+        return result
+
+    @staticmethod
+    def _stopped_dynamic_evidence(record):
+        return dict(record.get("evidence", {}), status="Stopped", trading_authorized=False,
+                    activation_identity=None, activation_barrier=None, activation_fact_sequence=None)
 
     def update_config(self, request):
         package.fields(request, {"operation", "strategy_identity", "expected_config_version", "config_version",

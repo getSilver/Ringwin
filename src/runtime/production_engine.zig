@@ -157,12 +157,14 @@ pub const Engine = struct {
     pub fn nativeRequest(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
         if (self.owner.ingressRecoveryPending()) return error.VenueRecoveryIncomplete;
         const Request = struct {
-            operation: enum { native_prepare, native_catchup, control, status, fault, restart, native_dynamic_bind, native_dynamic_status, native_dynamic_recover, native_dynamic_stage, native_dynamic_cutover, native_dynamic_discard },
+            operation: enum { native_prepare, native_catchup, control, status, fault, restart, native_dynamic_bind, native_dynamic_status, native_dynamic_recover, native_dynamic_stage, native_dynamic_cutover, native_dynamic_resolve, native_dynamic_restore },
             strategy_identity: []const u8,
             definition_identity: []const u8 = "",
             decision_domain: []const u8 = "",
             portfolio_identity: []const u8 = "",
             operation_identity: []const u8 = "",
+            predecessor: ?[]const u8 = null,
+            require_closure: bool = false,
         };
         const parsed = try std.json.parseFromSlice(Request, gpa, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
@@ -170,14 +172,16 @@ pub const Engine = struct {
         const identity = @import("../strategy/native_definition.zig").identity;
         const strategy = try identity(request.strategy_identity);
         switch (request.operation) {
-            .native_dynamic_bind, .native_dynamic_stage => return self.bindDynamic(gpa, bytes, strategy, request.operation == .native_dynamic_stage),
-            .native_dynamic_cutover, .native_dynamic_discard => return self.advanceDynamicCutover(
+            .native_dynamic_bind, .native_dynamic_stage, .native_dynamic_restore => return self.bindDynamic(
                 gpa,
+                bytes,
                 strategy,
-                try identity(request.operation_identity),
-                request.operation == .native_dynamic_discard,
+                request.operation == .native_dynamic_stage,
+                request.operation == .native_dynamic_restore,
             ),
-            .native_dynamic_recover => return self.recoverDynamic(gpa, strategy),
+            .native_dynamic_cutover => return self.advanceDynamicCutover(gpa, strategy, try identity(request.operation_identity)),
+            .native_dynamic_resolve => return self.resolveDynamicCutover(gpa, strategy, try identity(request.predecessor orelse return error.InvalidSuccessorTransition), try identity(request.operation_identity)),
+            .native_dynamic_recover => return self.recoverDynamic(gpa, strategy, request.require_closure),
             .native_dynamic_status => {
                 for (self.dynamic.items) |process| {
                     if (process.instance.strategy == strategy) return process.view(gpa, try self.owner.source());
@@ -210,7 +214,7 @@ pub const Engine = struct {
         return native.authority.request(gpa, bytes, &native.key, self.owner.io);
     }
 
-    fn bindDynamic(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8, strategy: u128, staging: bool) ![]u8 {
+    fn bindDynamic(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8, strategy: u128, staging: bool, restoring: bool) ![]u8 {
         if (comptime @import("builtin").os.tag != .linux) return error.NativeStrategyUnavailable;
         const Request = struct {
             definition_identity: []const u8,
@@ -227,6 +231,7 @@ pub const Engine = struct {
             operation_identity: []const u8 = "",
             release_identity: u64 = 0,
             state_schema_version: u32 = 0,
+            require_closure: bool = false,
         };
         const parsed = try std.json.parseFromSlice(Request, gpa, bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
@@ -235,15 +240,17 @@ pub const Engine = struct {
         const definition = try identity(request.definition_identity);
         const portfolio = try identity(request.portfolio_identity);
         const shard = try self.owner.source();
-        if (staging != (request.predecessor != null)) return error.InvalidSuccessorTransition;
+        if (!restoring and staging != (request.predecessor != null)) return error.InvalidSuccessorTransition;
         const predecessor = if (request.predecessor) |value| try identity(value) else strategy;
-        const binding = shard.strategyAuthority(predecessor);
-        if (!binding.strategy_active or binding.strategy_identity != predecessor or shard.strategyFenced(predecessor) or
+        const bound_strategy = if (staging) predecessor else strategy;
+        const binding = shard.strategyAuthority(bound_strategy);
+        if (!binding.strategy_active or binding.strategy_identity != bound_strategy or shard.strategyFenced(bound_strategy) or
             binding.portfolio_identity != portfolio or
             binding.strategy_config_version != request.config_version or
             shard.decision_domain_identity != try identity(request.decision_domain))
             return error.StrategyBindingMismatch;
         if (!staging and binding.host_activation_identity != 0) return error.StrategyBindingMismatch;
+        if (restoring and request.require_closure) try shard.requireSuccessorClosure(strategy);
         if (self.owner.native_book_pair) |instance| {
             if (shard.strategyAuthority(instance.strategy).portfolio_identity == portfolio)
                 return error.NativeWriterOccupied;
@@ -300,7 +307,8 @@ pub const Engine = struct {
             .config_version = request.config_version,
             .release = request.release_identity,
             .schema = request.state_schema_version,
-            .predecessor = if (staging) predecessor else null,
+            .predecessor = if (request.predecessor != null) predecessor else null,
+            .restoring_binding = restoring,
             .library_path = path,
             .barrier = undefined,
             .session = .{ .fencing = shard.fencing_token, .shard = request.shard, .generation = 0 },
@@ -314,7 +322,7 @@ pub const Engine = struct {
         return response;
     }
 
-    fn advanceDynamicCutover(self: *Engine, gpa: std.mem.Allocator, strategy: u128, operation: u128, discard: bool) ![]u8 {
+    fn advanceDynamicCutover(self: *Engine, gpa: std.mem.Allocator, strategy: u128, operation: u128) ![]u8 {
         const cutover = if (self.dynamic_cutover) |*value| value else return error.InvalidSuccessorTransition;
         const candidate = cutover.candidate;
         const previous = cutover.predecessor;
@@ -327,12 +335,6 @@ pub const Engine = struct {
                 self.dynamic_cutover = null;
                 return response;
             }
-            if (discard) return error.SuccessorAlreadyCommitted;
-        } else if (discard) {
-            const response = try candidate.view(gpa, shard);
-            candidate.cancel();
-            cutover.discarded = true;
-            return response;
         } else if (candidate.status() == .Ready and !candidate.failed()) {
             const predecessor = previous.instance.strategy;
             if (shard.strategyFenced(predecessor) or shard.fencing_token != candidate.session.fencing)
@@ -386,6 +388,42 @@ pub const Engine = struct {
         return candidate.view(gpa, shard);
     }
 
+    fn resolveDynamicCutover(self: *Engine, gpa: std.mem.Allocator, successor: u128, predecessor: u128, operation: u128) ![]u8 {
+        const shard = try self.owner.source();
+        const binding = shard.strategyAuthority(successor);
+        const barrier = if (binding.strategy_active and binding.strategy_identity == successor) blk: {
+            const fact = shard.trace.factAt(binding.strategy_activation_fact_sequence) orelse
+                return error.CutoverEvidenceUnavailable;
+            if (binding.strategy_activation_identity != operation or fact.kind != .version_activated or
+                !shard.strategyFenced(predecessor) or binding.portfolio_identity != shard.strategyAuthority(predecessor).portfolio_identity)
+                return error.CutoverEvidenceUnavailable;
+            break :blk fact.sequence;
+        } else null;
+        if (barrier == null and shard.strategyFenced(predecessor)) return error.CutoverEvidenceUnavailable;
+        const draining = barrier != null or try self.owner.committedCutoverPause(operation);
+        if (self.dynamic_cutover) |*cutover| {
+            if (cutover.operation == operation and cutover.candidate.instance.strategy == successor and
+                cutover.predecessor.instance.strategy == predecessor)
+            {
+                if (draining) cutover.predecessor.cancel();
+                if (barrier) |committed| {
+                    const candidate = cutover.candidate;
+                    candidate.cutover_barrier = committed;
+                    if (!candidate.failed() and candidate.cursor < committed)
+                        candidate.enqueue(.{ .cursor = committed });
+                    self.dynamic_cutover = null;
+                } else {
+                    cutover.candidate.cancel();
+                    cutover.discarded = true;
+                }
+            }
+        }
+        return std.json.Stringify.valueAlloc(gpa, .{
+            .cutover_draining = draining,
+            .cutover_barrier = barrier,
+        }, .{ .emit_nonportable_numbers_as_strings = true });
+    }
+
     fn commitDynamicVersion(self: *Engine, process: *const dynamic_strategy.Process, operation: u128, transition: @FieldType(trading.VersionActivationEvent, "transition")) !void {
         const shard = try self.owner.source();
         const generation = shard.release_generation + 1;
@@ -407,7 +445,7 @@ pub const Engine = struct {
             return error.VersionActivationNotApplied;
     }
 
-    fn recoverDynamic(self: *Engine, gpa: std.mem.Allocator, strategy: u128) ![]u8 {
+    fn recoverDynamic(self: *Engine, gpa: std.mem.Allocator, strategy: u128, require_closure: bool) ![]u8 {
         if (comptime @import("builtin").os.tag != .linux) return error.NativeStrategyUnavailable;
         for (self.dynamic.items, 0..) |previous, index| {
             if (previous.instance.strategy != strategy) continue;
@@ -416,6 +454,7 @@ pub const Engine = struct {
             if (previous.status() != .Stopped) return error.NativeStrategyNotStopped;
             try self.revokeInactiveDynamic(previous);
             const shard = try self.owner.source();
+            if (require_closure) try shard.requireSuccessorClosure(strategy);
             const binding = shard.strategyAuthority(strategy);
             if (!binding.strategy_active or shard.strategyFenced(strategy) or binding.host_activation_identity != 0 or
                 binding.portfolio_identity != previous.portfolio or binding.strategy_config_version != previous.config_version)
@@ -493,7 +532,8 @@ pub const Engine = struct {
                 if (self.dynamic_cutover) |cutover|
                     if (cutover.candidate == process or (cutover.candidate.cutover_draining and !cutover.discarded))
                         return error.CutoverInProgress;
-                if (process.status() != .Ready or process.backlog_full or process.activation != null)
+                if (process.status() != .Ready or process.failed() or process.activation != null or
+                    process.cursor < (process.cutover_barrier orelse 0))
                     return error.NativeNotReady;
                 const strategy = process.instance.strategy;
                 const binding = shard.strategyAuthority(strategy);

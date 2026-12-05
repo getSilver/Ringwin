@@ -31,7 +31,6 @@ Status: open
 
 ## Frontier
 
-- [07 按 Writer 事实恢复中断的切换](issues/07-recover-interrupted-cutover.md)
 - [08 用历史签名内容完成 ForwardRollback](issues/08-forward-rollback.md)
 
 ## Decisions so far
@@ -57,9 +56,12 @@ Status: open
 [工单 06](issues/06-cut-over-successor.md#验收) 已验收同一 Engine 内的无权候选预热、旧责任门槛、
 单次持久换代和 VirtualPortfolio 历史承接。B 显式启用后按新的盘口边界提交双腿模拟成交。
 
+[工单 07](issues/07-recover-interrupted-cutover.md#验收) 已验收按 Writer 事实恢复中断切换。
+排空前原实例继续交易，排空后可按原身份恢复旧实例，激活回执丢失时原操作收敛到同一无权后继。
+
 ## Not yet specified
 
-后续工单覆盖切换中断恢复与回退。
+后续工单覆盖 ForwardRollback。
 
 ## Out of scope
 

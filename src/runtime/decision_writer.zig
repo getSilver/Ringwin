@@ -1092,6 +1092,42 @@ pub const Owner = struct {
         return &self.shard;
     }
 
+    pub fn committedCutoverPause(self: *Owner, operation: u128) !bool {
+        const shard = try self.source();
+        const state = &shard.operational_state;
+        for (state.command_history[0..state.command_count]) |entry| {
+            const command = entry.command;
+            if (command.command_identity == operation)
+                return command.kind == .trading_pause and command.content_hash == operation;
+        }
+        if (shard.pending_history_candidate) |*pending| {
+            const key = pending.request.key.identity;
+            if (key == .operational_command and key.operational_command == operation)
+                return error.CutoverEvidenceUnavailable;
+        }
+        const root = shard.business_history_root orelse return false;
+        errdefer self.closeAdmission();
+        const request: history.LookupRequest = .{
+            .pending_id = operation,
+            .key = .{ .origin = root.origin, .identity = .{ .operational_command = operation } },
+            .candidate_payload_digest = @splat(0),
+            .original_input_digest = @splat(0),
+            .root_digest = root.root_digest,
+            .epoch = root.epoch,
+            .barrier = root.barrier,
+        };
+        const result = try self.store.queryOrderHistory(self.io, request);
+        switch (try history.verifyResult(request, &result.proof, root)) {
+            .proven_first => return false,
+            .same, .conflict => {
+                try history.validateRecord(&result);
+                const command = try snapshot_codec.decodeBare(result.record_bytes[0..result.record_len], trading.operational.ControlCommand);
+                return command.kind == .trading_pause and command.content_hash == operation;
+            },
+            else => return error.CutoverEvidenceUnavailable,
+        }
+    }
+
     /// Whether the Writer still needs to seal its bootstrap.
     pub fn isBootstrapping(self: *const Owner) bool {
         return !self.ready;
