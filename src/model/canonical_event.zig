@@ -56,6 +56,24 @@ pub const StreamSequence = u64;
 pub const VenueSourceStreamIdentity = u128;
 pub const VenueSourceSequence = u64;
 pub const SourceFactIdentity = u128;
+pub const SimulationRunIdentity = u48;
+
+pub const FactOrigin = union(enum) {
+    simulated_venue: SimulationRunIdentity,
+
+    // Keep the canonical wire layout. This namespace is disjoint from the
+    // legacy and real Venue streams, which use untagged identities.
+    const simulated_stream_prefix: u128 = @as(u128, 0x534841444f5753) << 72;
+
+    pub fn simulatedStream(run: SimulationRunIdentity, account_index: u8) StreamIdentity {
+        return simulated_stream_prefix | (@as(u128, account_index) << 64) | @as(u128, run);
+    }
+
+    pub fn fromStream(stream: StreamIdentity) ?FactOrigin {
+        if (stream >> 72 != simulated_stream_prefix >> 72) return null;
+        return .{ .simulated_venue = @truncate(stream) };
+    }
+};
 
 pub const EventIdentity = struct {
     stream: StreamIdentity,

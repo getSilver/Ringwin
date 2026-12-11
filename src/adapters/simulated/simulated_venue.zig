@@ -30,6 +30,7 @@ pub const SimulatedVenue = struct {
     binding: ?Binding = null,
     pending: ?canonical.AdapterOutputBatch = null,
     next_event_identity: u64 = 1,
+    fact_stream: canonical.StreamIdentity = 1,
     unknown_order: ?canonical.OrderIdentity = null,
     ioc_fee_atoms: ?i128 = null,
     reducing_ioc_rebate_atoms: i128 = 0,
@@ -138,7 +139,7 @@ pub const SimulatedVenue = struct {
             .identity = reconciliation.identity,
             .exchange_account = reconciliation.exchange_account,
             .scope = .{ .balances_complete = true, .positions_complete = true, .margins_complete = true },
-            .source_stream = 1,
+            .source_stream = self.fact_stream,
             .source_sequence = 0,
             .balance_count = 1,
             .position_count = 1,
@@ -148,9 +149,9 @@ pub const SimulatedVenue = struct {
         snapshot.positions[0] = .{ .instrument = 1, .side = .long, .quantity = .{ .instrument = 1, .rules_version = 1, .lots = 0 } };
         snapshot.margins[0] = .{ .amount = .{ .asset = 1, .atoms = 0 } };
         try self.append(batch, binding, reconciliation.identity + 1, .{ .account_bootstrap_snapshot = snapshot });
-        try self.append(batch, binding, reconciliation.identity + 2, .{ .account_observed = .{ .identity = reconciliation.identity + 2, .exchange_account = reconciliation.exchange_account, .bootstrap = snapshot.identity, .source_stream = 1, .source_sequence = 1, .value = .{ .balance = .{ .asset = 1, .value = snapshot.balances[0] } } } });
-        try self.append(batch, binding, reconciliation.identity + 3, .{ .account_observed = .{ .identity = reconciliation.identity + 3, .exchange_account = reconciliation.exchange_account, .bootstrap = snapshot.identity, .source_stream = 1, .source_sequence = 2, .value = .{ .position = .{ .instrument = 1, .side = .long, .value = snapshot.positions[0] } } } });
-        try self.append(batch, binding, reconciliation.identity + 4, .{ .account_observed = .{ .identity = reconciliation.identity + 4, .exchange_account = reconciliation.exchange_account, .bootstrap = snapshot.identity, .source_stream = 1, .source_sequence = 3, .value = .{ .margin = .{ .value = snapshot.margins[0] } } } });
+        try self.append(batch, binding, reconciliation.identity + 2, .{ .account_observed = .{ .identity = reconciliation.identity + 2, .exchange_account = reconciliation.exchange_account, .bootstrap = snapshot.identity, .source_stream = self.fact_stream, .source_sequence = 1, .value = .{ .balance = .{ .asset = 1, .value = snapshot.balances[0] } } } });
+        try self.append(batch, binding, reconciliation.identity + 3, .{ .account_observed = .{ .identity = reconciliation.identity + 3, .exchange_account = reconciliation.exchange_account, .bootstrap = snapshot.identity, .source_stream = self.fact_stream, .source_sequence = 2, .value = .{ .position = .{ .instrument = 1, .side = .long, .value = snapshot.positions[0] } } } });
+        try self.append(batch, binding, reconciliation.identity + 4, .{ .account_observed = .{ .identity = reconciliation.identity + 4, .exchange_account = reconciliation.exchange_account, .bootstrap = snapshot.identity, .source_stream = self.fact_stream, .source_sequence = 3, .value = .{ .margin = .{ .value = snapshot.margins[0] } } } });
         try self.append(batch, binding, reconciliation.identity + 5, .{ .account_reconciliation_result = .{ .identity = reconciliation.identity, .complete = true } });
     }
 
@@ -324,7 +325,7 @@ pub const SimulatedVenue = struct {
     fn append(self: *SimulatedVenue, batch: *canonical.AdapterOutputBatch, binding: Binding, source_fact_identity: u128, event: canonical.Payload) !void {
         const identity = self.next_event_identity;
         self.next_event_identity += 1;
-        var event_envelope = envelope(binding, identity, source_fact_identity, self.receipt_times);
+        var event_envelope = self.envelope(binding, identity, source_fact_identity);
         event_envelope.event_type = @intFromEnum(canonical.eventType(event));
         try batch.append(.{ .envelope = event_envelope, .event = event });
     }
@@ -339,20 +340,20 @@ pub const SimulatedVenue = struct {
         return canonical.VenueTradeRef.init(venue_identity, try std.fmt.bufPrint(&buffer, "sim-trade-{d}-{d}", .{ order, leg }));
     }
 
-    fn envelope(binding: Binding, identity: u64, source_fact_identity: u128, times: canonical.Times) canonical.EventEnvelope {
+    fn envelope(self: *const SimulatedVenue, binding: Binding, identity: u64, source_fact_identity: u128) canonical.EventEnvelope {
         return .{
             .event_type = 1,
             .schema_version = canonical.schema_version,
-            .identity = .{ .stream = 1, .sequence = identity },
+            .identity = .{ .stream = self.fact_stream, .sequence = identity },
             .source_fact_identity = source_fact_identity,
             .scope = .account,
             .venue = binding.venue,
             .exchange_account = binding.exchange_account,
-            .source_stream = 1,
+            .source_stream = self.fact_stream,
             .source_sequence = identity,
             .adapter_session = binding.adapter_session,
-            .times = times,
-            .raw_evidence = .{ .stream = 1, .sequence = identity, .digest = @splat(0) },
+            .times = self.receipt_times,
+            .raw_evidence = .{ .stream = self.fact_stream, .sequence = identity, .digest = @splat(0) },
         };
     }
 };

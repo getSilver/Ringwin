@@ -13,6 +13,8 @@ const SimulatedVenue = @import("../adapters/simulated/simulated_venue.zig").Simu
 const okx = @import("../adapters/okx/okx_venue_adapter.zig");
 const okx_order = @import("../adapters/okx/okx_order_entry.zig");
 const okx_auth = @import("../adapters/okx/okx_rest_auth.zig");
+const shadow_stream = @import("../model/shadow_stream.zig");
+const shadow_run = @import("shadow_run.zig");
 
 const WireCapture = struct {
     instrument: u128,
@@ -42,6 +44,7 @@ pub const GatewayRole = struct {
     reducing_ioc_rebate_atoms: i128,
     wire_capture: ?struct { symbol: okx_order.Instrument, rules: okx.InstrumentRules },
     fixture_credentials: ?okx_auth.Credentials,
+    shadow: ?shadow_run.Loaded,
     io: std.Io,
 
     pub fn open(init: std.process.Init, dir: std.Io.Dir, path: []const u8) !?*GatewayRole {
@@ -55,12 +58,22 @@ pub const GatewayRole = struct {
         defer parsed.deinit();
         if (parsed.value.dispatch_stream == 0 or parsed.value.ioc_fee_atoms < 0 or parsed.value.reducing_ioc_rebate_atoms < 0)
             return error.InvalidGatewayConfiguration;
+        const shadow = if (shadow_stream.dispatchRun(parsed.value.dispatch_stream) != null) blk: {
+            if (parsed.value.okx_wire_capture != null or parsed.value.ioc_fee_atoms != 0 or parsed.value.reducing_ioc_rebate_atoms != 0)
+                return error.InvalidGatewayConfiguration;
+            const manifest = try shadow_run.Loaded.read(init, dir);
+            errdefer manifest.parsed.deinit();
+            if (manifest.parsed.value.dispatchStream() != parsed.value.dispatch_stream) return error.RunManifestMismatch;
+            break :blk manifest;
+        } else null;
+        errdefer if (shadow) |manifest| manifest.parsed.deinit();
         const role = try init.gpa.create(GatewayRole);
         errdefer init.gpa.destroy(role);
         role.count = 0;
         role.barrier = 0;
-        role.ioc_fee_atoms = parsed.value.ioc_fee_atoms;
-        role.reducing_ioc_rebate_atoms = parsed.value.reducing_ioc_rebate_atoms;
+        role.shadow = shadow;
+        role.ioc_fee_atoms = if (shadow) |manifest| manifest.parsed.value.ioc_fee_atoms else parsed.value.ioc_fee_atoms;
+        role.reducing_ioc_rebate_atoms = if (shadow) |manifest| manifest.parsed.value.reducing_ioc_rebate_atoms else parsed.value.reducing_ioc_rebate_atoms;
         role.io = init.io;
         role.wire_capture = if (parsed.value.okx_wire_capture) |capture| .{
             .symbol = capture.symbol,
@@ -104,6 +117,7 @@ pub const GatewayRole = struct {
     }
 
     pub fn close(self: *GatewayRole, init: std.process.Init) void {
+        if (self.shadow) |manifest| manifest.parsed.deinit();
         if (self.fixture_credentials) |*credentials| credentials.deinit();
         self.store.close(init.io);
         init.gpa.destroy(self);
@@ -113,6 +127,10 @@ pub const GatewayRole = struct {
         if (group.barrier == 0 or group.barrier < self.barrier or group.domain == 0 or
             group.stream == 0 or !std.mem.eql(u8, &group.deployment_digest, &self.digest))
             return error.InvalidDispatchEvidence;
+        try self.validateDecisionStream(group.stream);
+        if (self.shadow) |manifest| {
+            if (group.deployment != manifest.deployment_identity) return error.RunManifestMismatch;
+        }
         var count: usize = 0;
         for (group.members, 0..) |row, index| {
             const member = row orelse continue;
@@ -142,6 +160,7 @@ pub const GatewayRole = struct {
         if (capability.environment != .simulation or capability.venue != member.venue or
             instrument.venue != member.venue or instrument.strategy_authorization_count > instrument.strategy_authorizations.len)
             return error.InvalidDispatchEvidence;
+        try self.validateShadowRoute(source.origin, source.command.strategy_instance, member.venue, source.command.instrument, instrument.rules.version);
         var assets: assets_registry.Registry = .{};
         for (member.assets) |entry| {
             if (entry) |active| {
@@ -204,12 +223,15 @@ pub const GatewayRole = struct {
     }
 
     pub fn settleCycleQuery(self: *GatewayRole, evidence: *const writer.SimulationOrderConfirmation) !void {
+        try self.validateDecisionStream(evidence.order.origin.decision_stream);
         if (evidence.order.barrier < self.barrier) return error.InvalidOrderQueryEvidence;
         try self.gateway.settleCommittedOrder(&evidence.order, evidence.reconciliation);
         self.barrier = evidence.order.barrier;
     }
 
     fn prepareQueryRoute(self: *GatewayRole, source: *const execution.CommittedCycleOrder, capability: shard_event.CapabilityProfileActivation) !usize {
+        try self.validateDecisionStream(source.origin.decision_stream);
+        try self.validateShadowRoute(source.origin, source.command.strategy_instance, source.venue, source.command.instrument, capability.rules_version);
         if (source.barrier < self.barrier or capability.instrument != source.command.instrument or
             capability.exchange_account != source.origin.account or capability.environment != .simulation or
             capability.venue != source.venue or capability.adapter_session != source.session)
@@ -224,6 +246,20 @@ pub const GatewayRole = struct {
             .request_capacity = 1,
             .output_capacity = 1,
         }, capability, @enumFromInt(@intFromEnum(capability.product)));
+    }
+
+    fn validateDecisionStream(self: *const GatewayRole, stream: u64) !void {
+        if (self.shadow) |manifest| {
+            if (stream != manifest.parsed.value.decisionStream()) return error.RunManifestMismatch;
+        } else if (shadow_stream.decisionRun(stream) != null) return error.RunManifestMismatch;
+    }
+
+    fn validateShadowRoute(self: *const GatewayRole, origin: execution.DispatchOrigin, strategy: u128, venue_id: u64, instrument: u128, rules_version: u64) !void {
+        if (self.shadow) |manifest| {
+            if (manifest.parsed.value.strategy_instance != strategy or
+                !manifest.parsed.value.permitsRoute(origin.portfolio, origin.account, venue_id, instrument, rules_version))
+                return error.RunManifestMismatch;
+        }
     }
 
     fn routeIndex(self: *const GatewayRole, account: u128) ?usize {
@@ -261,6 +297,7 @@ pub const GatewayRole = struct {
         const index = self.count;
         const adapter = &self.adapters[index];
         adapter.* = .{
+            .fact_stream = if (self.shadow) |manifest| try manifest.parsed.value.factStream(config.exchange_account) else 1,
             .ioc_fee_atoms = self.ioc_fee_atoms,
             .reducing_ioc_rebate_atoms = self.reducing_ioc_rebate_atoms,
             .order_observer = if (config.venue == 1 and self.wire_capture != null) .{

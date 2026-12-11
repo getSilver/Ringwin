@@ -32,7 +32,8 @@ SystemOwner 在现有 Web 控制面查看机会统计，从实际观察到的合
 
 ## Frontier
 
-- [02 让正式交易链在隔离虚拟账户提交模拟成交](issues/02-isolated-trading-chain.md)
+- [03 用实时规范盘口撮合已获授权的影子订单](issues/03-live-book-execution.md)
+- [04 从扫描统计确认策略白名单](issues/04-approve-from-scanner-history.md)
 
 ## Decisions so far
 
@@ -40,6 +41,7 @@ SystemOwner 在现有 Web 控制面查看机会统计，从实际观察到的合
 - 由 SystemOwner 在现有 Web 根据统计确认路线。历史机会提供选线证据，新的 OrderIntent 取决于最新行情和正式策略条件。保留独立的交易启用及风控授权。
 - 不预设首个验收 Venue、产品和币种。从部署后观察到的统计选择，并记录为什么选它及实际运行所用的风险、撮合、费用、延迟和必要市场输入版本。
 - 使用独立的 RunMode、SimulationRunIdentity、StreamIdentity、虚拟账户及 VirtualPortfolio。外部生产公共行情可以作为输入，仿真账户事实不进入真实账户账本，运行不使用交易所私有下单或资金接口。
+- 02 的正式 Linux Engine 和 Gateway 已用确定性输入在隔离 Writer 提交双腿成交。订单 `1`、`2` 的回报提交到屏障 `139`，重启后可按原订单身份查询。后续实时撮合和统计选线分别见 03 与 04。
 
 ## Not yet specified
 

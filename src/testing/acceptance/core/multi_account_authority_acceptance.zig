@@ -649,7 +649,11 @@ pub fn initializeSpotLinearOwnerWithSettlement(owner: *decision_writer.Owner, se
 }
 
 pub fn initializeMixedStablecoinOwner(owner: *decision_writer.Owner) !void {
-    try initializeWithSettlement(owner, .joint, null, 1, false, true);
+    try initializeMixedStablecoinOwnerForConfiguration(owner, null);
+}
+
+pub fn initializeMixedStablecoinOwnerForConfiguration(owner: *decision_writer.Owner, manifest: ?*const allocation.Configuration) !void {
+    try initializeWithSettlement(owner, .joint, manifest, 1, false, true);
     try prepareTradingWithSpot(owner, .joint, false, true);
 }
 
@@ -854,7 +858,7 @@ fn initializeWithSettlement(owner: *decision_writer.Owner, scenario: Scenario, m
             identity += 1;
         }
     }
-    _ = try owner.apply(.{ .core = .{ .identity = identity, .payload = .{ .decision_domain_bound = .{ .domain = 1, .stream = 91 } } } });
+    _ = try owner.apply(.{ .core = .{ .identity = identity, .payload = .{ .decision_domain_bound = .{ .domain = 1, .stream = owner.stream.id } } } });
     identity += 1;
     var definitions = @import("../../../trading/asset_registry.zig").testDefinitions(6, 8);
     if (settlement != 1) {
@@ -911,7 +915,7 @@ fn initializeWithSettlement(owner: *decision_writer.Owner, scenario: Scenario, m
         var grant: trading.CoreEvent = .{ .identity = identity, .account_scope = account, .payload = .{ .risk_lease_granted = .{ .amount_atoms = limit } } };
         try std.testing.expectError(error.UnverifiedRiskLeaseAllocation, shard.apply(.{ .core = grant }));
         try std.testing.expectEqualSlices(u8, &before, &shard.canonicalStateDigest());
-        grant.payload.risk_lease_granted.allocation = .{ .configuration_digest = rows[0].begin.expected_digest, .account = account, .asset = if (mixed and account == 30) 3 else settlement, .domain = 1, .stream = 91 };
+        grant.payload.risk_lease_granted.allocation = .{ .configuration_digest = rows[0].begin.expected_digest, .account = account, .asset = if (mixed and account == 30) 3 else settlement, .domain = 1, .stream = owner.stream.id };
         grant.payload.risk_lease_granted.amount_atoms = limit + 1;
         try std.testing.expectError(error.RiskLeaseOversubscribed, shard.apply(.{ .core = grant }));
         grant.payload.risk_lease_granted.amount_atoms = limit;
@@ -919,11 +923,12 @@ fn initializeWithSettlement(owner: *decision_writer.Owner, scenario: Scenario, m
         identity += 1;
     }
     for (accounts[0..account_count], instruments[0..account_count], venues[0..account_count], balances[0..account_count]) |account, instrument, venue, balance| {
+        const fact_stream = shard.deployment.shadowFactStream(owner.stream.id, account) orelse 1;
         var bootstrap: trading.canonical.AccountBootstrapSnapshot = .{
             .identity = account,
             .exchange_account = account,
             .scope = .{ .balances_complete = true, .positions_complete = true, .margins_complete = true },
-            .source_stream = 1,
+            .source_stream = fact_stream,
             .source_sequence = 1,
             .balance_count = 1,
             .position_count = 0,
@@ -939,8 +944,9 @@ fn initializeWithSettlement(owner: *decision_writer.Owner, scenario: Scenario, m
         var event = @import("../../support/trading_shard_fixture.zig").canonicalAt(40, 1, .{ .account_bootstrap_snapshot = bootstrap });
         event.venue.envelope.exchange_account = account;
         event.venue.envelope.venue = venue;
-        event.venue.envelope.identity.stream = 1;
-        event.venue.envelope.source_stream = 1;
+        event.venue.envelope.identity.stream = fact_stream;
+        event.venue.envelope.source_stream = fact_stream;
+        event.venue.envelope.raw_evidence.stream = fact_stream;
         _ = try owner.apply(event);
     }
     try std.testing.expectEqual(@as(?u128, 20), shard.accountState(20).?.canonical_account.exchange_account);

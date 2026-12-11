@@ -1,0 +1,182 @@
+//! RunManifest shared by the formal Engine and simulation Gateway.
+const std = @import("std");
+const canonical = @import("../model/canonical_event.zig");
+const streams = @import("../model/shadow_stream.zig");
+const trading = @import("../trading/trading_shard.zig");
+const Owner = @import("decision_writer.zig").Owner;
+const journal = @import("../persistence/journal.zig");
+
+pub const RunManifest = struct {
+    run_mode: enum { shadow_simulation },
+    simulation_run_identity: canonical.SimulationRunIdentity,
+    portfolio: u128,
+    strategy_instance: u128,
+    strategy_manifest_sha256: []const u8,
+    input_dataset: []const u8,
+    execution_model: enum { deterministic_ioc_at_limit_v1 },
+    accounts: []const Account,
+    ioc_fee_atoms: i128,
+    reducing_ioc_rebate_atoms: i128,
+
+    pub const Account = struct {
+        identity: u128,
+        venue: u64,
+        settlement_asset: u64,
+        opening_balance_atoms: i128,
+        portfolio_opening_atoms: i128,
+        risk_budget_atoms: i128,
+        rules: []const Rule,
+    };
+    pub const Rule = struct { instrument: u128, version: u64 };
+
+    pub fn decisionStream(self: RunManifest) u64 {
+        return streams.decision(self.simulation_run_identity);
+    }
+
+    pub fn dispatchStream(self: RunManifest) u64 {
+        return streams.dispatch(self.simulation_run_identity);
+    }
+
+    pub fn factStream(self: RunManifest, account: u128) !canonical.StreamIdentity {
+        for (self.accounts, 0..) |entry, index| {
+            if (entry.identity == account) return canonical.FactOrigin.simulatedStream(self.simulation_run_identity, @intCast(index));
+        }
+        return error.RunManifestMismatch;
+    }
+
+    pub fn permitsRoute(self: RunManifest, portfolio: u128, account: u128, venue: u64, instrument: u128, version: u64) bool {
+        if (portfolio != self.portfolio) return false;
+        for (self.accounts) |entry| {
+            if (entry.identity != account or entry.venue != venue) continue;
+            for (entry.rules) |rule| if (rule.instrument == instrument and rule.version == version) return true;
+        }
+        return false;
+    }
+};
+
+pub const Loaded = struct {
+    parsed: std.json.Parsed(RunManifest),
+    deployment_identity: u128,
+    strategy_digest: [32]u8,
+
+    pub fn read(init: std.process.Init, dir: std.Io.Dir) !Loaded {
+        const bytes = try dir.readFileAlloc(init.io, "run-manifest.json", init.gpa, .limited(16 * 1024));
+        defer init.gpa.free(bytes);
+        const parsed = try std.json.parseFromSlice(RunManifest, init.gpa, bytes, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        const run = parsed.value;
+        if (run.simulation_run_identity == 0 or run.portfolio == 0 or run.strategy_instance == 0 or
+            run.input_dataset.len == 0 or run.accounts.len == 0 or run.accounts.len > @import("../trading/deployment_allocation.zig").max_accounts or
+            run.ioc_fee_atoms < 0 or run.reducing_ioc_rebate_atoms < 0)
+            return error.InvalidRunManifest;
+        var strategy_digest: [32]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&strategy_digest, run.strategy_manifest_sha256);
+        for (run.accounts, 0..) |account, index| {
+            if (account.identity == 0 or account.venue == 0 or account.settlement_asset == 0 or
+                account.opening_balance_atoms <= 0 or account.portfolio_opening_atoms <= 0 or
+                account.portfolio_opening_atoms > account.opening_balance_atoms or account.risk_budget_atoms <= 0 or account.rules.len == 0)
+                return error.InvalidRunManifest;
+            for (run.accounts[0..index]) |prior| if (prior.identity == account.identity) return error.InvalidRunManifest;
+            for (account.rules, 0..) |rule, rule_index| {
+                if (rule.instrument == 0 or rule.version == 0) return error.InvalidRunManifest;
+                for (account.rules[0..rule_index]) |prior| if (prior.instrument == rule.instrument) return error.InvalidRunManifest;
+            }
+        }
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        return .{
+            .parsed = parsed,
+            .deployment_identity = std.mem.readInt(u128, digest[0..16], .little),
+            .strategy_digest = strategy_digest,
+        };
+    }
+
+    pub fn validateDeployment(self: Loaded, shard: *const trading.TradingShard) !void {
+        const run = self.parsed.value;
+        const deployment = &shard.deployment;
+        const domain = deployment.domain(shard.decision_domain_identity) orelse return error.RunManifestMismatch;
+        if (deployment.header.?.identity != self.deployment_identity or domain.stream != run.decisionStream() or
+            deployment.domain_count != 1 or deployment.portfolio_count != 0 or domain.portfolio != run.portfolio or
+            deployment.account_count != run.accounts.len or shard.strategyAuthority(run.strategy_instance).portfolio_identity != run.portfolio)
+            return error.RunManifestMismatch;
+        var rule_count: usize = 0;
+        for (run.accounts, deployment.accounts[0..deployment.account_count]) |account, deployed| {
+            const state = shard.accountState(account.identity) orelse return error.RunManifestMismatch;
+            if (deployed.identity != account.identity or deployed.environment != .simulation or deployed.venue != account.venue or
+                state.economic_projection.settlement_asset != account.settlement_asset or
+                deployment.portfolioSliceLimit(account.identity, account.settlement_asset, run.portfolio) != account.risk_budget_atoms)
+                return error.RunManifestMismatch;
+            for (account.rules) |rule| {
+                if (deployment.owner(account.identity, rule.instrument) != domain.identity) return error.RunManifestMismatch;
+                const instrument = shard.pairInstrument(account.identity, rule.instrument) orelse return error.RunManifestMismatch;
+                if (instrument.rules.version != rule.version) return error.RunManifestMismatch;
+                rule_count += 1;
+            }
+        }
+        if (rule_count != deployment.ownership_count) return error.RunManifestMismatch;
+    }
+
+    pub fn validateOpening(self: Loaded, shard: *const trading.TradingShard) !void {
+        try self.validateDeployment(shard);
+        const run = self.parsed.value;
+        for (run.accounts) |account| {
+            const state = shard.accountState(account.identity) orelse return error.RunManifestMismatch;
+            const economics = &state.economic_projection;
+            const portfolio = economics.portfolioLayer(run.portfolio) orelse return error.RunManifestMismatch;
+            if (economics.settlement_asset != account.settlement_asset or state.risk_lease_atoms != account.risk_budget_atoms or
+                economics.exchange.settlement_balance_atoms != account.opening_balance_atoms or
+                portfolio.settlement_balance_atoms != account.portfolio_opening_atoms)
+                return error.RunManifestMismatch;
+        }
+    }
+
+    pub fn verifyOpeningFacts(self: Loaded, owner: *const Owner) !void {
+        var evidence: OpeningEvidence = .{ .run = self.parsed.value };
+        owner.replayCommittedSegments(.{ .ptr = &evidence, .consume_fn = OpeningEvidence.consume }) catch |err| switch (err) {
+            error.OpeningEvidenceComplete => return,
+            else => return err,
+        };
+        return error.RunManifestMismatch;
+    }
+};
+
+const OpeningEvidence = struct {
+    run: RunManifest,
+    opened: u8 = 0,
+    funded: u8 = 0,
+
+    fn consume(context: *anyopaque, bytes: []const u8) !void {
+        const evidence: *OpeningEvidence = @ptrCast(@alignCast(context));
+        const expected: u8 = (@as(u8, 1) << @intCast(evidence.run.accounts.len)) - 1;
+        var reader = try journal.Reader.init(bytes);
+        while (true) switch (try reader.next()) {
+            .end => return,
+            .record => |record| {
+                if (record.flags & journal.input_flag == 0) continue;
+                const input = try trading.decodeStableInput(record);
+                if (input != .core) continue;
+                if (input.core.payload == .host_activated) return error.RunManifestMismatch;
+                const scope = input.core.account_scope orelse continue;
+                for (evidence.run.accounts, 0..) |account, index| {
+                    if (scope != account.identity) continue;
+                    const bit = @as(u8, 1) << @intCast(index);
+                    switch (input.core.payload) {
+                        .opening_balance => |balance| {
+                            if (balance.cash_atoms != account.opening_balance_atoms) return error.RunManifestMismatch;
+                            evidence.opened |= bit;
+                        },
+                        .portfolio_transfer => |transfer| {
+                            if (evidence.funded & bit != 0) break;
+                            if (transfer.portfolio_identity != evidence.run.portfolio or transfer.amount_atoms != account.portfolio_opening_atoms)
+                                return error.RunManifestMismatch;
+                            evidence.funded |= bit;
+                        },
+                        else => {},
+                    }
+                    break;
+                }
+                if (evidence.opened == expected and evidence.funded == expected) return error.OpeningEvidenceComplete;
+            },
+        };
+    }
+};

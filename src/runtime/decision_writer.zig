@@ -29,6 +29,7 @@ pub const SimulationDispatchEvidence = struct {
 pub const DispatchGroup = struct {
     stream: u64,
     domain: u128,
+    deployment: u128,
     deployment_digest: [32]u8,
     barrier: u64,
     members: [canonical.max_order_commands_per_batch]?struct {
@@ -399,6 +400,7 @@ pub const Owner = struct {
             if (!std.mem.eql(u8, &anchor, &self.shard.deployment.header.?.expected_digest)) return error.DeploymentDigestMismatch;
         }
         const checkpoint_maintenance = input == .core and input.core.payload == .checkpoint_committed;
+        if (input == .venue) try self.shard.validateFactOrigin(input.venue.envelope);
         const archive_maintenance = input == .core and (input.core.payload == .order_archive_committed or input.core.payload == .fill_archive_committed or input.core.payload == .funding_archive_committed or input.core.payload == .reconciliation_archive_committed or input.core.payload == .control_archive_committed or input.core.payload == .forced_archive_committed);
         const history_maintenance = input == .core and (input.core.payload == .history_candidate_started or input.core.payload == .history_candidate_verified or input.core.payload == .history_safety_candidate_verified or input.core.payload == .version_activation_history_verified);
         if ((checkpoint_maintenance and !self.committing_checkpoint) or
@@ -1158,6 +1160,7 @@ pub const Owner = struct {
         var group: DispatchGroup = .{
             .stream = self.stream.id,
             .domain = shard.decision_domain_identity,
+            .deployment = shard.deployment.header.?.identity,
             .deployment_digest = shard.deployment.header.?.expected_digest,
             .barrier = shard.authoritativeBarrier(),
         };
@@ -1253,9 +1256,10 @@ pub const Owner = struct {
     }
 
     fn simulationIngressSequence(shard: *const trading.TradingShard, venue: canonical.VenueIdentity, account: u128) u64 {
+        const stream = shard.deployment.shadowFactStream(shard.decision_stream_identity, account) orelse 1;
         var sequence: u64 = 0;
         for (shard.canonical_ingress_cursors[0..shard.canonical_ingress_cursor_count]) |cursor| {
-            if (cursor.scope.venue == venue and cursor.scope.account == account and cursor.identity.stream == 1)
+            if (cursor.scope.venue == venue and cursor.scope.account == account and cursor.identity.stream == stream)
                 sequence = @max(sequence, cursor.identity.sequence);
         }
         return sequence;

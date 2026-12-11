@@ -25,6 +25,7 @@ pub const Config = struct {
     checkpoint: []const u8,
     checkpoint_sha256: []const u8,
     manual_fees: ?[]const u8 = null,
+    expected_strategy_manifest: ?[32]u8 = null,
 };
 
 const Request = struct {
@@ -104,6 +105,10 @@ pub const Host = struct {
         const parsed = try std.json.parseFromSlice(Request, init.gpa, request_bytes, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
         const request = parsed.value;
+        const strategy_manifest = try parseDigest(request.strategy_manifest);
+        if (config.expected_strategy_manifest) |expected| {
+            if (!std.mem.eql(u8, &expected, &strategy_manifest)) return error.RunManifestMismatch;
+        }
         if (request.manifest.limits.max_output_frames_per_event > output_limit or
             (config.manual_fees != null and request.manifest.limits.max_output_frames_per_event != 1 and
                 !declares(request.manifest.output_kinds, "maker_intent")))
@@ -144,7 +149,7 @@ pub const Host = struct {
         }
         plan.session.fencing = shard.fencing_token;
         plan.decision_domain = shard.decision_domain_identity;
-        plan.compatibility.strategy_manifest = try parseDigest(request.strategy_manifest);
+        plan.compatibility.strategy_manifest = strategy_manifest;
         plan.compatibility.checkpoint_manifest = try parseDigest(request.checkpoint_manifest);
         plan.input_capacity = input_capacity;
         const activation: bridge.Authorization = .{

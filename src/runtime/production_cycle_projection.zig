@@ -43,6 +43,50 @@ pub fn orderView(shard: *const trading.TradingShard, order: trading.oms.Order) !
     };
 }
 
+pub fn shadowOrder(gpa: std.mem.Allocator, shard: *const trading.TradingShard, id: u64) ![]u8 {
+    const run = @import("../model/shadow_stream.zig").decisionRun(shard.decision_stream_identity) orelse return error.ShadowRunRequired;
+    const order = shard.oms.orderById(id) orelse return error.UnknownOrder;
+    const account = shard.accountState(order.exchange_account) orelse return error.UnknownCycleAccount;
+    const projection = &account.economic_projection;
+    const portfolio = projection.portfolioLayer(order.portfolio) orelse return error.UnknownCyclePortfolio;
+    const economics = @import("../portfolio/economics.zig");
+    var fills: std.ArrayList(trading.canonical.Fill) = .empty;
+    defer fills.deinit(gpa);
+    const LedgerEntry = struct {
+        fill_identity: u64,
+        layer: economics.LedgerLayer,
+        postings: []const economics.LedgerPosting,
+    };
+    var ledger: std.ArrayList(LedgerEntry) = .empty;
+    defer ledger.deinit(gpa);
+    for (projection.applied_fills[0..projection.applied_fill_count]) |fill| {
+        const canonical_fill = fill.source.canonical_fill orelse continue;
+        if (fill.fill.order_id != id) continue;
+        try fills.append(gpa, canonical_fill);
+        for (projection.ledger[0..projection.ledger_count]) |*transaction| {
+            if (transaction.kind != .fill or transaction.source_identity != fill.fill.identity) continue;
+            try ledger.append(gpa, .{
+                .fill_identity = fill.fill.identity,
+                .layer = transaction.layer,
+                .postings = transaction.postings[0..transaction.posting_count],
+            });
+        }
+    }
+    return std.json.Stringify.valueAlloc(gpa, .{
+        .barrier = shard.authoritativeBarrier(),
+        .simulation_run_identity = run,
+        .decision_stream = shard.decision_stream_identity,
+        .fact_origin = "simulated_venue",
+        .portfolio = order.portfolio,
+        .order = try orderView(shard, order),
+        .fills = fills.items,
+        .ledger = ledger.items,
+        .position_lots = portfolio.positionForInstrument(order.instrument).quantity,
+        .settlement_asset = projection.settlement_asset,
+        .settlement_balance_atoms = portfolio.settlement_balance_atoms,
+    }, .{ .emit_nonportable_numbers_as_strings = true });
+}
+
 const Leg = struct {
     account: u128,
     instrument: u128,

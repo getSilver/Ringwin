@@ -3,6 +3,8 @@ const std = @import("std");
 const durable = @import("../../../persistence/durable_store.zig");
 const Owner = @import("../../../runtime/decision_writer.zig").Owner;
 const fixture = @import("../core/multi_account_authority_acceptance.zig");
+const allocation = @import("../../../trading/deployment_allocation.zig");
+const shadow_run = @import("../../../runtime/shadow_run.zig");
 
 pub fn main(init: std.process.Init) !void {
     const Fixture = struct {
@@ -32,7 +34,8 @@ fn provision(init: std.process.Init) !void {
     const with_recovery = std.mem.eql(u8, option orelse "", "--with-recovery");
     const web_empty = std.mem.eql(u8, option orelse "", "--web-empty");
     const web_approved = std.mem.eql(u8, option orelse "", "--web-approved");
-    if (option != null and (capture_only or !(with_recovery or web_empty or web_approved))) return error.InvalidArgument;
+    const shadow = std.mem.eql(u8, option orelse "", "--shadow-simulation");
+    if (option != null and (capture_only or !(with_recovery or web_empty or web_approved or shadow))) return error.InvalidArgument;
     if (args.next() != null or !std.fs.path.isAbsolute(path)) return error.InvalidStateDirectory;
     const store = try init.gpa.create(durable.LinuxFileAdapter);
     defer init.gpa.destroy(store);
@@ -42,8 +45,40 @@ fn provision(init: std.process.Init) !void {
     if (capture_only) return provisionCapture(init.io, store, append_only);
     const owner = try init.gpa.create(Owner);
     defer init.gpa.destroy(owner);
-    try Owner.bootstrapInto(owner, store.interface(), init.io, .{ .domain = .decision_log, .id = 91 });
-    try fixture.initializePythonOwner(owner);
+    const manifest = if (shadow) try shadow_run.Loaded.read(init, store.dir) else null;
+    defer if (manifest) |run| run.parsed.deinit();
+    const decision_stream = if (manifest) |run| run.parsed.value.decisionStream() else 91;
+    try Owner.bootstrapInto(owner, store.interface(), init.io, .{ .domain = .decision_log, .id = decision_stream });
+    if (manifest) |run| {
+        const inputs = @import("../../integration/production_dual_ioc_integration.zig");
+        const codec = @import("../../../persistence/canonical_event_codec.zig");
+        var rows = try fixture.configurationRows();
+        rows[0].begin.identity = run.deployment_identity;
+        rows[0].begin.asset_count = 2;
+        rows[1].domain.stream = decision_stream;
+        rows[6].account_limit.asset = 3;
+        rows[10].slice.asset = 3;
+        var configured: allocation.Configuration = .{};
+        for (rows[0 .. rows.len - 1]) |row| try configured.apply(row);
+        try configured.apply(.{ .asset_limit = .{ .asset = 3, .atoms = 100 } });
+        configured.header.?.expected_digest = configured.contentDigest();
+        try configured.apply(.seal);
+        try fixture.initializeMixedStablecoinOwnerForConfiguration(owner, &configured);
+        try inputs.prepareBooks(owner, true, null);
+        try run.validateOpening(try owner.source());
+        for (1..7) |sequence| {
+            var record = inputs.tradeInput(sequence).venue;
+            record.envelope.adapter_session = 9000;
+            record.envelope.raw_evidence.stream = 77;
+            std.crypto.hash.sha2.Sha256.hash(&.{@intCast(sequence)}, &record.envelope.raw_evidence.digest, .{});
+            var name: [24]u8 = undefined;
+            var encoded: [codec.max_encoded_len]u8 = undefined;
+            try store.dir.writeFile(init.io, .{
+                .sub_path = try std.fmt.bufPrint(&name, "trade-{d}.canonical", .{sequence}),
+                .data = try codec.encode(&encoded, record),
+            });
+        }
+    } else try fixture.initializePythonOwner(owner);
     if (web_approved) {
         try @import("../core/scanner_authorization_acceptance.zig").configurePairAssets(owner);
         _ = try owner.apply(@import("../../support/trading_shard_fixture.zig").atGroup(45, .{
@@ -66,9 +101,9 @@ fn provision(init: std.process.Init) !void {
         }));
     }
 
-    const source_config = if (with_recovery) ",\"recovery_sources\":[{\"venue\":1,\"raw_stream\":77,\"session\":9000}]" else "";
+    const source_config = if (with_recovery or shadow) ",\"recovery_sources\":[{\"venue\":1,\"raw_stream\":77,\"session\":9000}]" else "";
     var text: [256]u8 = undefined;
-    const config = try std.fmt.bufPrint(&text, "{{\"decision_stream\":91,\"deployment_digest\":\"{s}\"{s}}}\n", .{ std.fmt.bytesToHex(owner.deployment_anchor.?, .lower), source_config });
+    const config = try std.fmt.bufPrint(&text, "{{\"decision_stream\":{d},\"deployment_digest\":\"{s}\"{s}}}\n", .{ decision_stream, std.fmt.bytesToHex(owner.deployment_anchor.?, .lower), source_config });
     const file = try store.dir.createFile(init.io, "engine.json", .{ .exclusive = true });
     defer file.close(init.io);
     try file.writeStreamingAll(init.io, config);

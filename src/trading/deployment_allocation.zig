@@ -118,6 +118,15 @@ pub const Configuration = struct {
         for (self.accounts[0..self.account_count]) |entry| if (entry.identity == identity) return entry;
         return null;
     }
+    pub fn shadowFactStream(self: *const Configuration, stream: u64, account_id: ?u128) ?u128 {
+        const run = @import("../model/shadow_stream.zig").decisionRun(stream) orelse return null;
+        const identity = account_id orelse return null;
+        for (self.accounts[0..self.account_count], 0..) |entry, index| {
+            if (entry.identity == identity and entry.environment == .simulation)
+                return @import("../model/canonical_event.zig").FactOrigin.simulatedStream(run, @intCast(index));
+        }
+        return null;
+    }
     pub fn bindingRecord(self: *const Configuration, domain_id: u128, stream: u64) !BindingRecord {
         if (!self.sealed) return error.IncompleteDeploymentConfiguration;
         const entry = self.domain(domain_id) orelse return error.InvalidDecisionDomain;

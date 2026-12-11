@@ -81,7 +81,7 @@ class EngineStrategyAuthority:
         mutations = ("approve_pair", "revoke_pair")
         receipts = ("pair_approval_status", "pair_revocation_status")
         native = self.native and operation in self.native_operations
-        strategy_package.require(native or operation in ("pair_trading_list", "strategy_instances", "pair_authorization_version")
+        strategy_package.require(native or operation in ("pair_trading_list", "strategy_instances", "pair_authorization_version", "shadow_order")
                                  or operation in mutations + receipts,
                                  "engine strategy operation unavailable")
         data = strategy_package.canonical(value)

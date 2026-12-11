@@ -12,6 +12,8 @@ const native_registry = @import("../strategy/native_registry.zig");
 const dynamic_strategy = @import("../strategy/native_strategy_process.zig");
 const control = @import("control_channel.zig");
 const pair = @import("../trading/pair_trading_authorization.zig");
+const shadow_stream = @import("../model/shadow_stream.zig");
+const shadow_run = @import("shadow_run.zig");
 const HostRevocationReason = @import("../trading/trading_shard_event.zig").HostRevocationReason;
 
 pub const max_input_bytes = codec.max_encoded_len - 1;
@@ -44,6 +46,7 @@ pub const Engine = struct {
     source_count: usize = 0,
     recovered_sources: u32 = 0,
     config: std.json.Parsed(Config),
+    shadow_strategy_manifest: ?[32]u8 = null,
     host: ?*strategy_host.Host = null,
     native: ?*NativeAuthority = null,
     dynamic: std.ArrayList(*dynamic_strategy.Process) = .empty,
@@ -85,8 +88,26 @@ pub const Engine = struct {
         const owner = try init.gpa.create(Owner);
         errdefer init.gpa.destroy(owner);
         try recover(owner, file_store.interface(), init.io, config.decision_stream, digest);
+        var shadow_strategy_manifest: ?[32]u8 = null;
+        if (shadow_stream.decisionRun(config.decision_stream) != null) {
+            const manifest = try shadow_run.Loaded.read(init, dir);
+            defer manifest.parsed.deinit();
+            const shard = try owner.source();
+            try manifest.validateDeployment(shard);
+            try manifest.verifyOpeningFacts(owner);
+            if (config.native_strategy != null) return error.InvalidEngineConfiguration;
+            shadow_strategy_manifest = manifest.strategy_digest;
+            const strategy = manifest.parsed.value.strategy_instance;
+            if (!shard.pairTradingScopeBound(strategy))
+                try commitStrategyFact(owner, .{ .pair_trading_scope_bound = strategy });
+        }
         try revokeHosts(owner);
-        var engine: Engine = .{ .owner = owner, .file_store = file_store, .config = parsed };
+        var engine: Engine = .{
+            .owner = owner,
+            .file_store = file_store,
+            .config = parsed,
+            .shadow_strategy_manifest = shadow_strategy_manifest,
+        };
         for (config.recovery_sources) |source| {
             if (!source.valid() or engine.source_count == engine.sources.len) return error.InvalidEngineConfiguration;
             for (engine.sources[0..engine.source_count]) |previous|
@@ -155,6 +176,7 @@ pub const Engine = struct {
     }
 
     pub fn nativeRequest(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+        if (self.shadow_strategy_manifest != null) return error.InvalidEngineConfiguration;
         if (self.owner.ingressRecoveryPending()) return error.VenueRecoveryIncomplete;
         const Request = struct {
             operation: enum { native_prepare, native_catchup, control, status, fault, restart, native_dynamic_bind, native_dynamic_status, native_dynamic_recover, native_dynamic_stage, native_dynamic_cutover, native_dynamic_resolve, native_dynamic_restore },
@@ -665,11 +687,14 @@ pub const Engine = struct {
     }
 
     pub fn startHost(self: *Engine, init: std.process.Init, generation: u64) void {
-        if (self.config.value.strategy_host) |config|
+        if (self.config.value.strategy_host) |configured| {
+            var config = configured;
+            config.expected_strategy_manifest = self.shadow_strategy_manifest;
             self.host = strategy_host.Host.startAsync(init, self.owner, generation, config) catch |err| {
                 std.log.warn("strategy_host_start: generation={d} error={s}", .{ generation, @errorName(err) });
                 return;
             };
+        }
     }
 
     pub fn pumpHost(self: *Engine) !void {
@@ -979,7 +1004,7 @@ pub fn approvePair(owner: *Owner, gpa: std.mem.Allocator, bytes: []const u8) ![]
 
 pub fn readStrategyAuthority(owner: *const Owner, gpa: std.mem.Allocator, bytes: []const u8, ready_strategy: ?u128) ![]u8 {
     const Request = struct {
-        operation: enum { pair_trading_list, strategy_instances, pair_authorization_version, pair_approval_status, pair_revocation_status },
+        operation: enum { pair_trading_list, strategy_instances, pair_authorization_version, pair_approval_status, pair_revocation_status, shadow_order },
         strategy_identity: ?[]const u8 = null,
         scope_accounts: ?[]const []const u8 = null,
         identity: ?u128 = null,
@@ -989,6 +1014,11 @@ pub fn readStrategyAuthority(owner: *const Owner, gpa: std.mem.Allocator, bytes:
     const parsed = try std.json.parseFromSlice(Request, gpa, bytes, .{});
     defer parsed.deinit();
     const request = parsed.value;
+    if (request.operation == .shadow_order) {
+        if (request.strategy_identity != null or request.scope_accounts != null or request.portfolio != null) return error.InvalidAuthorityFrame;
+        const order = std.math.cast(u64, request.identity orelse return error.InvalidAuthorityFrame) orelse return error.InvalidAuthorityFrame;
+        return @import("production_cycle_projection.zig").shadowOrder(gpa, shard, order);
+    }
     if (request.operation == .strategy_instances) {
         if (request.strategy_identity != null or request.scope_accounts != null or request.identity != null or request.portfolio != null)
             return error.InvalidAuthorityFrame;

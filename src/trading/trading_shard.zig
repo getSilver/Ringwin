@@ -1218,6 +1218,7 @@ pub const TradingShard = struct {
     }
 
     fn applyUnfinalized(self: *TradingShard, input: CanonicalEvent, allow_cold_staging: bool, rollback: ?*const TradingShard, coverage: ?VerifiedAccountCoverage) anyerror!ApplyResult {
+        if (input == .venue) try self.validateFactOrigin(input.venue.envelope);
         if ((self.deferred_history_admission_count != 0 or (allow_cold_staging and (self.pending_history_candidate != null or self.pending_safety_history_candidate != null))) and !historySafetyInput(input))
             return error.HistoryLookupPending;
         if (allow_cold_staging) if (try self.stageHistoryInput(input, rollback)) |result| return result;
@@ -1254,6 +1255,11 @@ pub const TradingShard = struct {
         };
         copyTradingState(self, &candidate);
         return .{ .facts = try self.trace.factsAfter(before), .order_command = result.order_command, .oms_commands = self.oms.emitted() };
+    }
+
+    pub fn validateFactOrigin(self: *const TradingShard, envelope: canonical.EventEnvelope) !void {
+        const expected = self.deployment.shadowFactStream(self.decision_stream_identity, envelope.exchange_account);
+        try @import("../model/shadow_stream.zig").validateFact(self.decision_stream_identity, expected, envelope);
     }
 
     fn applyVenueOnOwnedCandidate(self: *TradingShard, previous: *const TradingShard, event: canonical.EventRecord, verified_original: bool, coverage: ?VerifiedAccountCoverage) !ApplyResult {

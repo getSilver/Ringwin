@@ -58,36 +58,7 @@ fn exercise(init: std.process.Init, python: []const u8, executable_gateway: ?[]c
     defer gpa.destroy(owner);
     try Owner.bootstrapInto(owner, store.interface(), io, .{ .domain = .decision_log, .id = 91 });
     try accounts.initializeMixedStablecoinOwner(owner);
-    try @import("../acceptance/core/scanner_authorization_acceptance.zig").configurePairAssetsForScenario(owner, false);
-    for ([_]u128{ 101, 102 }, [_]u64{ 1, 21 }) |instrument, venue| {
-        var book = fixture.canonicalAt(45, 2, .{ .l2_book_snapshot = .{
-            .instrument = instrument,
-            .sequence = 2,
-            .best_bid = .{ .instrument = instrument, .rules_version = 2, .ticks = if (maker == null and instrument == 102) 100 else 99 },
-            .best_ask = .{ .instrument = instrument, .rules_version = 2, .ticks = if (maker == null and instrument == 101) 100 else 101 },
-            .best_bid_quantity = .{ .instrument = instrument, .rules_version = 2, .lots = if (maker == null) 10000 else 100000 },
-            .best_ask_quantity = .{ .instrument = instrument, .rules_version = 2, .lots = if (maker == null) 10000 else 100000 },
-        } });
-        scopeInstrument(&book, instrument, venue, @intCast(1000 + instrument));
-        _ = try owner.apply(book);
-        _ = try owner.apply(fixture.atGroup(45, .{
-            .identity = @intCast(15000 + instrument),
-            .account_scope = if (instrument == 101) 20 else 30,
-            .payload = .{ .mark_price = .{ .instrument = instrument, .price_atoms = 100 } },
-        }));
-        if (executable_gateway != null or maker != null) {
-            const account: u128 = if (instrument == 101) 20 else 30;
-            var capability = owner.shard.pairInstrument(account, instrument).?.capability.?;
-            capability.version += 1;
-            capability.max_dispatch_age_ns = 15 * std.time.ns_per_s;
-            if (maker != null) capability.supports_post_only = true;
-            _ = try owner.apply(fixture.atGroup(45, .{
-                .identity = @intCast(16000 + instrument),
-                .account_scope = account,
-                .payload = .{ .capability_profile_activation = capability },
-            }));
-        }
-    }
+    try prepareBooks(owner, executable_gateway != null, maker);
     try std.testing.expect(owner.shard.pairTradingListEmpty(9));
     if (maker) |index| {
         const request: pair.Request = .{ .identity = 98765, .strategy = 9, .portfolio = 10, .activation = 1, .config_version = 1, .expected_version = 0, .legs = .{
@@ -667,6 +638,39 @@ fn approveFromWeb(init: std.process.Init, owner: *Owner, python: []const u8, pat
     if (terminated != .exited or terminated.exited != 0) return error.WebApprovalFixtureFailed;
 }
 
+pub fn prepareBooks(owner: *Owner, remote: bool, maker: ?usize) !void {
+    try @import("../acceptance/core/scanner_authorization_acceptance.zig").configurePairAssetsForScenario(owner, false);
+    for ([_]u128{ 101, 102 }, [_]u64{ 1, 21 }) |instrument, venue| {
+        var book = fixture.canonicalAt(45, 2, .{ .l2_book_snapshot = .{
+            .instrument = instrument,
+            .sequence = 2,
+            .best_bid = .{ .instrument = instrument, .rules_version = 2, .ticks = if (maker == null and instrument == 102) 100 else 99 },
+            .best_ask = .{ .instrument = instrument, .rules_version = 2, .ticks = if (maker == null and instrument == 101) 100 else 101 },
+            .best_bid_quantity = .{ .instrument = instrument, .rules_version = 2, .lots = if (maker == null) 10000 else 100000 },
+            .best_ask_quantity = .{ .instrument = instrument, .rules_version = 2, .lots = if (maker == null) 10000 else 100000 },
+        } });
+        scopeInstrument(&book, instrument, venue, @intCast(1000 + instrument));
+        _ = try owner.apply(book);
+        _ = try owner.apply(fixture.atGroup(45, .{
+            .identity = @intCast(15000 + instrument),
+            .account_scope = if (instrument == 101) 20 else 30,
+            .payload = .{ .mark_price = .{ .instrument = instrument, .price_atoms = 100 } },
+        }));
+        if (remote or maker != null) {
+            const account: u128 = if (instrument == 101) 20 else 30;
+            var capability = owner.shard.pairInstrument(account, instrument).?.capability.?;
+            capability.version += 1;
+            capability.max_dispatch_age_ns = 15 * std.time.ns_per_s;
+            if (maker != null) capability.supports_post_only = true;
+            _ = try owner.apply(fixture.atGroup(45, .{
+                .identity = @intCast(16000 + instrument),
+                .account_scope = account,
+                .payload = .{ .capability_profile_activation = capability },
+            }));
+        }
+    }
+}
+
 fn scopeInstrument(input: *trading.CanonicalEvent, instrument: u128, venue: u64, stream: u64) void {
     input.venue.envelope.scope = .instrument;
     input.venue.envelope.exchange_account = null;
@@ -676,7 +680,7 @@ fn scopeInstrument(input: *trading.CanonicalEvent, instrument: u128, venue: u64,
     input.venue.envelope.source_stream = stream;
 }
 
-fn publishTrade(owner: *Owner, host: *formal.Host, step: u64) !void {
+pub fn tradeInput(step: u64) trading.CanonicalEvent {
     const at = fixture.atGroup(45 + step, .{ .identity = 0, .payload = .recovery_completed }).core.source_time;
     var trade = fixture.canonicalAt(45 + step, step, .{ .market_trade = .{
         .instrument = 101,
@@ -687,8 +691,12 @@ fn publishTrade(owner: *Owner, host: *formal.Host, step: u64) !void {
         .source_time_utc_ns = at,
     } });
     scopeInstrument(&trade, 101, 1, 9000);
+    return trade;
+}
+
+fn publishTrade(owner: *Owner, host: *formal.Host, step: u64) !void {
     const decision_start = trace.stamp(owner.io);
-    _ = try owner.apply(trade);
+    _ = try owner.apply(tradeInput(step));
     trace.record(owner.io, "canonical_trade_commit", decision_start, step);
     try host.pump(owner);
     trace.record(owner.io, "trade_to_writer_and_host_complete", decision_start, step);
