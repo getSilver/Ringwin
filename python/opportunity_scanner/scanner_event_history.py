@@ -36,12 +36,14 @@ class EventHistory:
             CREATE INDEX IF NOT EXISTS event_retention ON events(last);
             CREATE INDEX IF NOT EXISTS event_open ON events(is_open) WHERE is_open = 1;
             CREATE TABLE IF NOT EXISTS coverage (
-                id INTEGER PRIMARY KEY, started INTEGER NOT NULL, last INTEGER NOT NULL
+                id INTEGER PRIMARY KEY, started INTEGER NOT NULL, last INTEGER NOT NULL, state TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS coverage_retention ON coverage(last);
             CREATE TABLE IF NOT EXISTS gaps (wall_ms INTEGER NOT NULL, body TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS gap_retention ON gaps(wall_ms);
         """)
+        if "state" not in {column[1] for column in self.db.execute("PRAGMA table_info(coverage)")}:
+            self.db.execute("ALTER TABLE coverage ADD COLUMN state TEXT NOT NULL DEFAULT 'partial'")
         self.pages = {}
         self.coverage_head = None
         self.last_pruned = None
@@ -67,14 +69,14 @@ class EventHistory:
         """, (row["identity"], row["wall_ms"], row["last_wall_ms"], row["ended_ns"] is None,
               json.dumps(row, separators=(",", ":"))))
 
-    def observe(self, wall_ms):
-        if self.coverage_head is None:
-            head = self.db.execute("INSERT INTO coverage(started, last) VALUES (?, ?)",
-                                   (wall_ms, wall_ms)).lastrowid
+    def observe(self, wall_ms, state):
+        if self.coverage_head is None or self.coverage_head[1] != state:
+            head = self.db.execute("INSERT INTO coverage(started, last, state) VALUES (?, ?, ?)",
+                                   (wall_ms, wall_ms, state)).lastrowid
         else:
-            head = self.coverage_head
+            head, _ = self.coverage_head
             self.db.execute("UPDATE coverage SET last = ? WHERE id = ?", (wall_ms, head))
-        return head
+        return head, state
 
     def gap(self, row):
         with self.write():
@@ -91,7 +93,7 @@ class EventHistory:
             self.db.execute("DELETE FROM gaps WHERE wall_ms < ?", (cutoff,))
             self.db.execute("DELETE FROM coverage WHERE last < ?", (cutoff,))
         if self.coverage_head is not None and self.db.execute(
-                "SELECT 1 FROM coverage WHERE id = ?", (self.coverage_head,)).fetchone() is None:
+                "SELECT 1 FROM coverage WHERE id = ?", (self.coverage_head[0],)).fetchone() is None:
             self.coverage_head = None
         self.count -= dropped
         self.last_pruned = now
@@ -109,22 +111,34 @@ class EventHistory:
     def coverage(self, db, start, end):
         covered_until = start
         gaps = []
-        observed = 0
+        durations = dict(evaluated=0, partial=0, unevaluable=0)
+        states = set()
         first = end
-        for left, right in db.execute("""
-            SELECT started, last FROM coverage WHERE last >= ? AND started <= ? ORDER BY started
+        for left, right, state in db.execute("""
+            SELECT started, last, state FROM coverage WHERE last >= ? AND started <= ? ORDER BY started, id
         """, (start, end)):
             left, right = max(start, left), min(end, right)
             first = min(first, left)
             if left > covered_until:
                 gaps.append(dict(from_wall_ms=covered_until, to_wall_ms=left, reason="not_observed"))
-            observed += max(0, right - max(covered_until, left))
+            durations[state] += max(0, right - max(covered_until, left))
+            states.add(state)
+            if state != "evaluated":
+                gaps.append(dict(from_wall_ms=left, to_wall_ms=right, reason=state))
             covered_until = max(covered_until, right)
         if covered_until < end:
             gaps.append(dict(from_wall_ms=covered_until, to_wall_ms=end, reason="not_observed"))
         gaps.extend(json.loads(body) for (body,) in db.execute(
             "SELECT body FROM gaps WHERE wall_ms BETWEEN ? AND ? ORDER BY wall_ms", (start, end)))
-        return dict(coverage_complete=not gaps, gaps=gaps, coverage_from_wall_ms=first, observed_wall_ms=observed)
+        qualified = db.execute("SELECT 1 FROM events WHERE last >= ? AND started <= ? LIMIT 1",
+                               (start, end)).fetchone()
+        evaluable = bool(states & {"evaluated", "partial"})
+        return dict(coverage_complete=not gaps, gaps=gaps, coverage_from_wall_ms=first,
+                    observed_wall_ms=sum(durations.values()),
+                    evaluated_wall_ms=durations["evaluated"]+durations["partial"],
+                    unevaluable_wall_ms=durations["unevaluable"],
+                    opportunity_state=("qualified" if qualified else "below_threshold" if evaluable else
+                                       "unevaluable" if states else "not_observed"))
 
     def expire_pages(self):
         now = time.monotonic()

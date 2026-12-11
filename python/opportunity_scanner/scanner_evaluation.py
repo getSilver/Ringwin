@@ -248,11 +248,15 @@ class EvaluationInputs:
             raise b.Rejected("stale_data")
         if abs(books[0]["visible_at_ns"]-books[1]["visible_at_ns"]) > max_skew:
             raise b.Rejected("data_skew")
-        for o in legs:
+        for i, o in enumerate(legs):
             row = bindings.get(o.identity)
-            if (row is not None and o.rules.settlement is None
-                    and str(row.get("settlement_asset", row["quote_asset"])) != str(row["quote_asset"])):
-                raise b.Rejected("settlement_conversion_required")
+            if row is None:
+                continue
+            missing_assets = [role for role, binding in row.get("asset_associations", {}).items() if binding is None]
+            if missing_assets:
+                raise LegUnavailable(i, "asset_binding_missing:" + ",".join(sorted(missing_assets)))
+            if o.rules.settlement is None and row.get("settlement_asset", row["quote_asset"]) != row["quote_asset"]:
+                raise LegUnavailable(i, "settlement_conversion_required")
         if any(o.rules.settlement is not None for o in legs):
             units = tuple(o.rules.settlement or (o.rules.quote_asset, *o.rules.quote_unit) for o in legs)
             if case.get("settlement_units") != units:

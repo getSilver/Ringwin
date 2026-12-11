@@ -861,9 +861,17 @@ class ScannerRuntime:
         return codes
 
     def _asset_basis(self, row):
-        return dict(symbol=row["symbol"], bindings=row.get("asset_associations", {}),
-                    codes=self._asset_codes(row, self.adapters[row["venue"]]), base_units_per_lot=row["lot_base"],
-                    base_units_per_wire_unit=row.get("contract_value") or "1")
+        associations = row.get("asset_associations", {})
+        codes = self._asset_codes(row, self.adapters[row["venue"]])
+        specification = row["specification"]
+        order_limits = {name: str(Fraction(value["coefficient"], 10**value["scale"]))
+                        for name in ("maximum_limit_size", "maximum_market_size", "maximum_limit_notional", "maximum_market_notional")
+                        if (value := specification.get(name)) is not None}
+        return dict(symbol=row["symbol"], bindings=dict(associations, settlement=associations.get("settlement", associations.get("quote"))),
+                    codes=dict(codes, settlement=codes.get("settlement", codes["quote"])),
+                    rules_version=str(row["rules_version"]), tick=row["tick"], lot_wire=row["lot_wire"],
+                    minimum_size=row.get("minimum_size", row["lot_wire"]), base_units_per_lot=row["lot_base"],
+                    base_units_per_wire_unit=row.get("contract_value") or "1", order_limits=order_limits)
 
     def _asset(self, setting, code, assets):
         binding = self.asset_bindings.resolve(setting["venue"], setting["environment"], code)
@@ -1089,6 +1097,8 @@ class ScannerRuntime:
         if result["failure"]:
             self._invalidate_metadata(key, request)
             raise ValueError(result["failure"])
+        worker[2]["metadata"] = dict(capture_segment=Path(worker[3]).name,
+                                     raw_sequence=result["raw_sequence"], raw_sha256=result["raw_sha256"])
         worker[2]["next_metadata_ns"] = fetched_at + METADATA_REFRESH_NS
         return request
 
@@ -1222,6 +1232,7 @@ class ScannerRuntime:
             raw_path=worker[3], requested_environment=captured_environment,
             actual_environment=self.adapters[row["venue"]].routes[captured_environment][1],
             depth_source="stream" if endpoint is not None else "polling",
+            metadata=worker[2]["metadata"],
             input_kind=getattr(self.transport, "input_kind", "venue_public"), asset_basis=self._asset_basis(row))
         if source_expires_ns is not None:
             self.evidence[identity]["source_expires_ns"] = source_expires_ns
@@ -1708,6 +1719,8 @@ class ScannerRuntime:
                     signals, reasons, focus = self._quote_priorities(at_ns)
                     self._sync_depth_streams(focus)
                     _, recent = self._coverage(at_ns, signals, focus, advance=True)
+                    route_count = len(self.coverage_routes)
+                    unpaired_markets = bool(self.coverage_key[2] - self.paired_markets)
                     routes = [(pair, state) for pair, _, state, _, _ in recent]
                     approved = sorted(pair for pair in self.console.approved_observation_pairs()
                                       if set(pair) <= selected_ids and self._book_issue(pair, at_ns) is None)
@@ -1742,11 +1755,15 @@ class ScannerRuntime:
                     tuple(o for o in selected_observations if o.book is not None), at_ns=at_ns,
                     max_age_ns=self.console.max_age_ns, max_skew_ns=self.console.max_skew_ns,
                     bindings=self.bindings, pairs=pairs)
+                plans = tuple(replace(plan, valid_until_ns=min(plan.valid_until_ns, *(
+                    evidence[str(identity)].get("source_expires_ns", plan.valid_until_ns)
+                    for identity in plan.pair))) for plan in plans)
                 evidence["evaluation"] = dict(self.evaluation.state, input_versions=versions)
                 self.cursor += 1
                 self.console.publish(session, self.cursor, selected_observations, plans, at_ns=at_ns,
                     evidence=evidence, plan_failures=failures, input_versions=versions, fx_rate=self._fx_rate(at_ns),
-                    pairs=pairs, fresh_ids=fresh_ids, quote_candidates=tuple(quote_candidates), return_view=False)
+                    pairs=pairs, fresh_ids=fresh_ids, quote_candidates=tuple(quote_candidates),
+                    route_count=route_count, unpaired_markets=unpaired_markets, return_view=False)
                 self._record_quote_focus(signals, reasons, focus)
             else:
                 with self.source.lock, self.lock:

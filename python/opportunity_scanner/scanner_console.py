@@ -6,6 +6,7 @@ and optional core authority bridge. HTTP cannot inject market data or receipts.
 from dataclasses import dataclass
 import hashlib
 import json
+from pathlib import Path
 import secrets
 import sqlite3
 from threading import RLock
@@ -484,7 +485,7 @@ class ScannerConsole:
 
     def publish(self, session, cursor, observations, plans=(), *, at_ns, evidence=None,
                 plan_failures=None, input_versions=None, fx_rate=None, pairs=None, fresh_ids=None, quote_candidates=(),
-                return_view=True):
+                route_count=None, unpaired_markets=False, return_view=True):
         """Node-only full canonical input; no HTTP route accepts observations/plans."""
         with self.lock:
             if self.desired != "running" or session != self.session:
@@ -492,7 +493,8 @@ class ScannerConsole:
             if type(cursor) is not int or not 1 <= cursor < 1 << 63:
                 raise ValueError("scanner cursor")
             digest = checkpoint.content((observations, plans, at_ns, self.config, plan_failures or {}, input_versions, fx_rate, pairs,
-                                         tuple(sorted(fresh_ids)) if fresh_ids is not None else None, quote_candidates))
+                                         tuple(sorted(fresh_ids)) if fresh_ids is not None else None, quote_candidates,
+                                         route_count, unpaired_markets))
             if cursor == self.cursor:
                 if self.last_publication != digest:
                     raise ValueError("scanner input identity conflict")
@@ -550,6 +552,25 @@ class ScannerConsole:
             evidence_digest = hashlib.sha256(material.encode()).hexdigest()
             envelope["evidence"] = [evidence_digest]
             self.last_evidence = {evidence_digest: material}
+            evaluated_pairs = {tuple(map(tuple, row["pair"])) for row in snapshot["candidates"]
+                               if row["status"] in ("evaluated", "rejected")}
+            if evaluated_pairs:
+                expected = route_count if route_count is not None else len({tuple(map(tuple, row["pair"]))
+                                                                           for row in snapshot["candidates"]})
+                coverage = "partial" if len(evaluated_pairs) < expected or unpaired_markets else "evaluated"
+            elif unpaired_markets or any(o.book is not None or o.market_error for o in observations):
+                coverage = "unevaluable"
+            else:
+                coverage = None
+            leg_evidence = {}
+            for observation in observations:
+                identity = observation.identity
+                fact = (evidence or {}).get(str(identity), {})
+                if "raw_path" in fact:
+                    leg_evidence[tuple(map(str, identity))] = dict(
+                        capture_segment=Path(fact["raw_path"]).name, raw_sequence=fact["raw_sequence"],
+                        raw_sha256=fact["raw_sha256"], depth_source=fact["depth_source"],
+                        asset_basis=fact["asset_basis"], metadata=fact["metadata"])
             try:
                 if self.pending_gap is not None:
                     self.history.interrupt(self.session, "input_gap")
@@ -557,8 +578,7 @@ class ScannerConsole:
                                         session=self.session, wall_ms=self.wall_clock())
                     self.pending_gap = None
                 self.history.batch(envelope, wall_ms=self.wall_clock(), threshold=self.config["statistics"],
-                                   evidence={evidence_digest: material},
-                                   coverage=any(row["status"] in ("evaluated", "rejected") for row in snapshot["candidates"]))
+                                   evidence={evidence_digest: material}, coverage=coverage, leg_evidence=leg_evidence)
                 self.committed = self.sequence
             except (OSError, ValueError, sqlite3.Error) as error:
                 self._gap(str(error))

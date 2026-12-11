@@ -179,7 +179,7 @@ class History:
             self._now()
             return detached(self.config)
 
-    def batch(self, envelope, *, wall_ms, threshold, evidence, observed=True, coverage=True):
+    def batch(self, envelope, *, wall_ms, threshold, evidence, observed=True, coverage="evaluated", leg_evidence=None):
         envelope, threshold, evidence = detached(envelope), detached(threshold), detached(evidence)
         for digest, content in evidence.items():
             if hashlib.sha256(content.encode()).hexdigest() != digest:
@@ -222,7 +222,15 @@ class History:
                     active.pop(key)
                 else:
                     candidate = next((r for r in rows if r["id"] == event["payload"]["candidate"]["id"]), None)
-                    reason = (candidate["reason"] or ("context_changed" if candidate["recommended"] else "below_threshold")) if candidate else "removed"
+                    if candidate is None:
+                        reason = "removed"
+                    elif candidate["status"] == "evaluated":
+                        below_threshold = (not candidate["recommended"]
+                            or int(candidate["plan_atoms"]) < int(threshold["min_profit_atoms"])
+                            or candidate["probability_lower_ppm"] < threshold["min_probability_ppm"])
+                        reason = "below_threshold" if below_threshold else "context_changed"
+                    else:
+                        reason = candidate["reason"]
                     natural = reason == "below_threshold"
                     event.update(ended_ns=envelope["snapshot"]["at_ns"] if natural else event["last_ns"],
                         last_wall_ms=wall_ms if natural else event["last_wall_ms"], end_reason=reason)
@@ -234,9 +242,12 @@ class History:
                     ended_ns=None, wall_ms=wall_ms, last_wall_ms=wall_ms, end_reason=None,
                     payload=dict(candidate=row, sources=envelope.get("sources", {}), threshold=threshold, representative="first_evaluation",
                                  config_version=envelope["config_version"], evidence=list(evidence)))
+                if leg_evidence:
+                    event["payload"]["leg_evidence"] = [leg_evidence.get(tuple(leg)) for leg in row["pair"]]
+                event["payload"]["evaluated_at_ns"] = envelope["snapshot"]["at_ns"]
                 changed[event_id] = event
             self._commit_events(changed, observed_at=wall_ms if observed and coverage else None,
-                                interrupt=observed and not coverage)
+                                coverage=coverage, interrupt=observed and not coverage)
             self._put(self.batches, "batches", identity, dict(kind="batches", identity=identity, session=session,
                 sequence=sequence, wall_ms=wall_ms, payload=envelope, threshold=threshold))
             self.batch_heads[session] = sequence, fingerprint, wall_ms
@@ -247,13 +258,13 @@ class History:
                 self.evidence_bytes += len(content.encode())
             self._trim(now)
 
-    def _commit_events(self, changed, *, observed_at=None, interrupt=True):
+    def _commit_events(self, changed, *, observed_at=None, coverage=None, interrupt=True):
         if self.event_store is not None:
             store = self.event_store
             with store.write():
                 for event in changed.values():
                     store.save_event(event)
-                head = store.observe(observed_at) if observed_at is not None else store.coverage_head
+                head = store.observe(observed_at, coverage) if observed_at is not None else store.coverage_head
             store.coverage_head = None if interrupt else head
             store.count += sum(identity not in self.events for identity in changed)
         for identity, event in changed.items():

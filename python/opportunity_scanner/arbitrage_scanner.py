@@ -337,10 +337,18 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                          if x.identity in selected_identities and x.book is not None}
     for pair, legs in active_pairs.items():
         a, z = legs
+        registered_base = (a.registered_assets[0][0] if a.registered_assets and z.registered_assets
+                           and a.registered_assets[0] == z.registered_assets[0] else None)
         books = tuple(books_by_identity.get(x.identity) for x in legs)
         times = tuple(book["visible_at_ns"] for book in books if book is not None)
         if any(t > at_ns for t in times):
             raise b.Rejected("future_observation")
+        depths = tuple(
+            {side: dict(best_ticks=str(levels[0][0]), last_ticks=str(levels[-1][0]), levels=len(levels),
+                        visible_lots=str(sum(lots for _, lots in levels)) if all(lots is not None for _, lots in levels) else None,
+                        truncated=book[side+"_truncated"])
+             for side, levels in (("bids", book["bids"]), ("asks", book["asks"]))} if book else None
+            for book in books) if evaluation_details else ()
         book_issues = tuple(("book_missing" if book is None else
                             "data_gap" if not leg.continuous else
                             "stale_data" if at_ns-book["visible_at_ns"] >= max_age_ns else
@@ -439,6 +447,7 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
             probability = result.entry_probability if result else None
             route_legs = []
             for i, leg in enumerate(legs):
+                book = books[i]
                 issues = [book_issues[i]] if book_issues[i] else []
                 if book_issues[i] and leg.market_error:
                     issues.append(leg.market_error)
@@ -456,7 +465,9 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                     base_asset=str(leg.rules.base_asset),
                     settlement_asset=str(leg.rules.settlement[0] if leg.rules.settlement else leg.rules.quote_asset),
                     market_endpoint=endpoint, market_input_kind=input_kind, issues=issues,
-                    **({"market_age_ns": str(at_ns-books[i]["visible_at_ns"]) if books[i] is not None else None}
+                    **(dict(quote_asset=str(leg.rules.quote_asset), rules_version=str(leg.rules.version),
+                            market_age_ns=str(at_ns-book["visible_at_ns"]) if book else None,
+                            depth=depths[i])
                        if evaluation_details else {})))
             estimated_fx = {}
             if not legacy and any(x.rules.settlement_unit and x.rules.settlement_unit[0] == "USDC" for x in legs):
@@ -471,7 +482,7 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                                        for x in legs])
             rows.append({"id": candidate, "pair": [[str(n) for n in x] for x in pair],
                 "base_asset": str(a.rules.base_asset),
-                **({"asset_identity": str(plan.policy.base_asset)} if plan and not legacy else {}),
+                **({"asset_identity": str(registered_base or plan.policy.base_asset)} if plan and not legacy else {}),
                 "quote_asset": str(plan.policy.quote_asset if plan else a.rules.quote_asset),
                 "direction": direction, "mode": mode, "maker_leg": maker,
                 "products": [x.kind for x in legs],
