@@ -112,7 +112,16 @@ pub const GatewayRole = struct {
                 return role;
             }
         }
-        try role.gateway.attachRecoveredDurableDispatch(role.store.interface(), init.io, stream);
+        if (shadow) |manifest| {
+            const run = manifest.parsed.value;
+            var accounts: [execution.max_routes]u128 = undefined;
+            for (run.accounts, accounts[0..run.accounts.len]) |entry, *account| account.* = entry.identity;
+            try role.gateway.attachRecoveredShadowDispatch(role.store.interface(), init.io, stream, .{
+                .decision_stream = run.decisionStream(),
+                .portfolio = run.portfolio,
+                .accounts = accounts[0..run.accounts.len],
+            });
+        } else try role.gateway.attachRecoveredDurableDispatch(role.store.interface(), init.io, stream);
         return role;
     }
 

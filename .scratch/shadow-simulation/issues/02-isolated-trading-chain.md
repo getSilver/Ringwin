@@ -65,8 +65,11 @@ Writer 路由资金投影，由确定性策略回调发出有费用版本的双�
   账户 `20` 的 VirtualPortfolio 持仓 `+10000` lots，余额由 `400` 变为 `395` atoms。
   账户 `30` 的持仓 `-10000` lots，余额由 `600` 变为 `595` atoms。
   Engine 关闭时提交屏障 `141`，第三代进程恢复后的两笔业务查询内容一致。
+- Gateway 在第三代进程从同一派发存储恢复已受理记录。恢复及退出前后，派发日志段的
+  SHA-256 一致。
 - 独立普通 Writer 拒绝带仿真来源的 ExecutionReport，进程重启后提交屏障仍为 `68`。
   同一个影子存储用普通决策流身份启动时，恢复返回 `DecisionLogUnavailable`。
-- 在未激活 Host、白名单撤销及 100 万 lots 超预算三种独立进程中，Writer 均未提交新订单或派发。
+- 在未激活 Host、白名单撤销、品种授权关闭及 100 万 lots 超预算四种独立进程中，
+  Writer 均未提交新订单或派发。
   超预算在 Host 正式准入记录为 `route_funds_insufficient`。现有品种授权、RiskLease 拒绝及
   白名单恢复定向检查通过。

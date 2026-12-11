@@ -82,6 +82,17 @@ pub const DispatchOrigin = struct {
     test_shard: u32 = 0,
 };
 
+pub const ShadowDispatchScope = struct {
+    decision_stream: u64,
+    portfolio: u128,
+    accounts: []const canonical.ExchangeAccountIdentity,
+
+    fn contains(self: ShadowDispatchScope, origin: DispatchOrigin) bool {
+        return origin.decision_stream == self.decision_stream and origin.portfolio == self.portfolio and
+            std.mem.indexOfScalar(canonical.ExchangeAccountIdentity, self.accounts, origin.account) != null;
+    }
+};
+
 pub const CommittedCycleOrder = struct {
     origin: DispatchOrigin,
     barrier: u64,
@@ -532,6 +543,16 @@ pub const Gateway = struct {
     /// Recovery preserves durable outcomes; an attempt without an outcome
     /// remains Unknown. It never replays an adapter send.
     pub fn attachRecoveredDurableDispatch(self: *Gateway, store: durable.Store, io: std.Io, stream: durable.StreamIdentity) !void {
+        return self.recoverDurableDispatch(store, io, stream, null);
+    }
+
+    // The formal simulation role creates adapter routes from the next
+    // committed command. Its manifest already identifies the receipt owners.
+    pub fn attachRecoveredShadowDispatch(self: *Gateway, store: durable.Store, io: std.Io, stream: durable.StreamIdentity, scope: ShadowDispatchScope) !void {
+        return self.recoverDurableDispatch(store, io, stream, scope);
+    }
+
+    fn recoverDurableDispatch(self: *Gateway, store: durable.Store, io: std.Io, stream: durable.StreamIdentity, shadow: ?ShadowDispatchScope) !void {
         if (self.durable_dispatch != null or stream.domain != .control or stream.id == 0 or store.safetyGate() != .open)
             return error.DurableDispatchUnavailable;
         const recovered = store.recover(io, stream) catch return error.DurableDispatchUnavailable;
@@ -574,11 +595,13 @@ pub const Gateway = struct {
         for (0..snapshot.accepted_count) |_| {
             const proof = try rows.read(DispatchProof);
             if (!validPersistedProof(proof) or candidate.acceptedDispatchIndex(proof.origin, proof.context.account, proof.command.command_id) != null) return error.DurableDispatchUnavailable;
+            if (!candidate.acceptsRecoveredOrigin(proof.origin, shadow)) return error.DurableDispatchUnavailable;
             try candidate.restoreAcceptedDispatch(proof);
         }
         for (0..snapshot.uncertain_count) |_| {
             const uncertain = try rows.read(SnapshotUnknown);
             const proof = uncertain.proof;
+            if (shadow) |scope| if (!scope.contains(proof.origin)) return error.DurableDispatchUnavailable;
             if (!validPersistedProof(proof) or
                 candidate.acceptedDispatchIndex(proof.origin, proof.context.account, proof.command.command_id) != null or candidate.uncertainIndex(proof.origin, proof.context.account, proof.command.command_id) != null or
                 (uncertain.reconciliation_id == 0) != (uncertain.reconciliation_status == null) or uncertain.reconciliation_status == .unresolved)
@@ -610,6 +633,7 @@ pub const Gateway = struct {
                     switch (record.type_id) {
                         dispatch_record_type => {
                             const proof = snapshot_codec.decodeBare(record.payload, DispatchProof) catch return error.DurableDispatchUnavailable;
+                            if (shadow) |scope| if (!scope.contains(proof.origin)) return error.DurableDispatchUnavailable;
                             if (!validPersistedProof(proof) or candidate.uncertainIndex(proof.origin, proof.context.account, proof.command.command_id) != null or candidate.acceptedDispatchIndex(proof.origin, proof.context.account, proof.command.command_id) != null)
                                 return error.DurableDispatchUnavailable;
                             candidate.markUncertain(proof) catch return error.DurableDispatchUnavailable;
@@ -626,6 +650,7 @@ pub const Gateway = struct {
                         },
                         accepted_record_type => {
                             const proof = snapshot_codec.decodeBare(record.payload, DispatchProof) catch return error.DurableDispatchUnavailable;
+                            if (!candidate.acceptsRecoveredOrigin(proof.origin, shadow)) return error.DurableDispatchUnavailable;
                             const index = candidate.uncertainIndex(proof.origin, proof.context.account, proof.command.command_id) orelse return error.DurableDispatchUnavailable;
                             const attempt = candidate.uncertain_dispatches[index];
                             if (attempt.reconciliation_id != 0 or attempt.recovered_proof == null or
@@ -893,7 +918,6 @@ pub const Gateway = struct {
     fn restoreAcceptedDispatch(self: *Gateway, proof: DispatchProof) !void {
         const account = proof.context.account;
         const command_id = proof.command.command_id;
-        if (self.routeIndex(account) == null) return error.UnknownAccount;
         if (command_id == 0) return error.InvalidDispatchIdentity;
         if (self.acceptedDispatchIndex(proof.origin, account, command_id)) |index| {
             if (!std.meta.eql(self.accepted_dispatches[index].proof, proof)) return error.DispatchIdentityConflict;
@@ -902,6 +926,10 @@ pub const Gateway = struct {
         if (dispatchBudgetFull(self.accepted_dispatch_count, self.uncertain_dispatch_count)) return error.DispatchCapacity;
         self.accepted_dispatches[self.accepted_dispatch_count] = .{ .origin = proof.origin, .account = account, .command_id = command_id, .proof = proof };
         self.accepted_dispatch_count += 1;
+    }
+
+    fn acceptsRecoveredOrigin(self: *const Gateway, origin: DispatchOrigin, shadow: ?ShadowDispatchScope) bool {
+        return if (shadow) |scope| scope.contains(origin) else self.routeIndex(origin.account) != null;
     }
 
     /// The public order path takes an actual shard outbox identity. The caller
