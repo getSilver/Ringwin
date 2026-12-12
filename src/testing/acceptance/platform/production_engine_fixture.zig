@@ -49,7 +49,10 @@ fn provision(init: std.process.Init) !void {
     defer if (manifest) |run| run.parsed.deinit();
     const decision_stream = if (manifest) |run| run.parsed.value.decisionStream() else 91;
     try Owner.bootstrapInto(owner, store.interface(), init.io, .{ .domain = .decision_log, .id = decision_stream });
-    if (manifest) |run| {
+    const live = if (manifest) |run| run.parsed.value.execution_model == .live_book_ioc_v1 else false;
+    if (live) {
+        try @import("shadow_market_provision.zig").provision(init, store.dir, owner, manifest.?);
+    } else if (manifest) |run| {
         const inputs = @import("../../integration/production_dual_ioc_integration.zig");
         const codec = @import("../../../persistence/canonical_event_codec.zig");
         var rows = try fixture.configurationRows();
@@ -101,7 +104,7 @@ fn provision(init: std.process.Init) !void {
         }));
     }
 
-    const source_config = if (with_recovery or shadow) ",\"recovery_sources\":[{\"venue\":1,\"raw_stream\":77,\"session\":9000}]" else "";
+    const source_config = if (with_recovery or shadow and !live) ",\"recovery_sources\":[{\"venue\":1,\"raw_stream\":77,\"session\":9000}]" else "";
     var text: [256]u8 = undefined;
     const config = try std.fmt.bufPrint(&text, "{{\"decision_stream\":{d},\"deployment_digest\":\"{s}\"{s}}}\n", .{ decision_stream, std.fmt.bytesToHex(owner.deployment_anchor.?, .lower), source_config });
     const file = try store.dir.createFile(init.io, "engine.json", .{ .exclusive = true });

@@ -197,7 +197,7 @@ pub const Engine = struct {
     pub fn ingestFrame(self: *Engine, frame: []const u8) !u64 {
         var record = try codec.decode(frame);
         const market_event = switch (record.event) {
-            .instrument_definition_observed, .market_data_health_changed, .l2_book_snapshot, .l2_book_delta => true,
+            .instrument_definition_observed, .market_data_health_changed, .l2_book_snapshot, .l2_book_delta, .reference_price => true,
             else => false,
         };
         if (self.public_book_age_ns == 0 or !market_event and record.envelope.scope == .account) {
@@ -219,6 +219,7 @@ pub const Engine = struct {
                 .market_data_health_changed => |health| health.instrument,
                 .l2_book_snapshot => |book| book.instrument,
                 .l2_book_delta => |book| book.instrument,
+                .reference_price => |price| price.instrument,
                 else => return error.InvalidPublicBookFrame,
             };
             if (instrument != scope.instrument) return error.InvalidPublicBookFrame;
@@ -234,6 +235,7 @@ pub const Engine = struct {
                 .instrument_definition_observed => |definition| definition.rules_version,
                 .l2_book_snapshot => |book| book.best_bid.rules_version,
                 .l2_book_delta => |book| book.best_bid.rules_version,
+                .reference_price => |price| price.price.rules_version,
                 else => null,
             };
             self.latest_public[index] = envelope.*;
@@ -249,7 +251,25 @@ pub const Engine = struct {
             if (record.event == .l2_book_delta and self.latest_depth[index] == null) return shard.authoritativeBarrier();
             try commitCanonical(self.owner, record);
             switch (record.event) {
-                .l2_book_snapshot, .l2_book_delta => self.latest_depth[index] = envelope.*,
+                .l2_book_snapshot, .l2_book_delta => {
+                    self.latest_depth[index] = envelope.*;
+                    if (scope.venue == 1) {
+                        const projection = (try self.owner.source()).canonical_market.get(instrument).?;
+                        if (projection.depthAvailable()) {
+                            const book = projection.last_book.?;
+                            var price = book.best_bid;
+                            price.ticks += @divTrunc(book.best_ask.ticks - price.ticks, 2);
+                            var mark = envelope.*;
+                            mark.event_type = @intFromEnum(canonical.EventType.reference_price);
+                            mark.identity.sequence = (try self.owner.source()).authoritativeBarrier() + 1;
+                            try commitCanonical(self.owner, .{ .envelope = mark, .event = .{ .reference_price = .{
+                                .instrument = instrument,
+                                .kind = .mark,
+                                .price = price,
+                            } } });
+                        }
+                    }
+                },
                 .market_data_health_changed => |health| if (health.health != .healthy) {
                     self.latest_depth[index] = null;
                 },
@@ -313,8 +333,8 @@ pub const Engine = struct {
     }
 
     pub fn nativeRequest(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
-        if (self.shadow_strategy_manifest != null) return error.InvalidEngineConfiguration;
         if (self.owner.ingressRecoveryPending()) return error.VenueRecoveryIncomplete;
+        if (self.shadow_strategy_manifest != null) return self.shadowControl(gpa, bytes);
         const Request = struct {
             operation: enum { native_prepare, native_catchup, control, status, fault, restart, native_dynamic_bind, native_dynamic_status, native_dynamic_recover, native_dynamic_stage, native_dynamic_cutover, native_dynamic_resolve, native_dynamic_restore },
             strategy_identity: []const u8,
@@ -371,6 +391,44 @@ pub const Engine = struct {
             else => {},
         }
         return native.authority.request(gpa, bytes, &native.key, self.owner.io);
+    }
+
+    fn shadowControl(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+        const run = if (self.public_manifest) |manifest| manifest.parsed.value else return error.InvalidEngineConfiguration;
+        const Request = struct { operation: enum { control }, strategy_identity: []const u8, envelope: []const u8 };
+        const parsed = try std.json.parseFromSlice(Request, gpa, bytes, .{});
+        defer parsed.deinit();
+        if (try @import("../strategy/native_definition.zig").identity(parsed.value.strategy_identity) != run.strategy_instance)
+            return error.StrategyIdentityMismatch;
+        var envelope: [control.envelope_len]u8 = undefined;
+        if (parsed.value.envelope.len != envelope.len * 2) return error.InvalidEnvelope;
+        _ = try std.fmt.hexToBytes(&envelope, parsed.value.envelope);
+        var key_buffer: [control.key_len + 1]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key_buffer);
+        const key = try self.file_store.dir.readFile(self.owner.io, "native-control.key", &key_buffer);
+        if (key.len != control.key_len) return error.InvalidNativeControlKey;
+        const command = try control.verify(&envelope, key_buffer[0..control.key_len]);
+        const shard = try self.owner.source();
+        if (command.target_identity != shard.decision_domain_identity) return error.WrongDecisionDomain;
+        switch (command.kind) {
+            .enable_trading => {
+                const host = self.host orelse return error.StrategyNotReady;
+                if (try host.readyStrategy(self.owner) != run.strategy_instance) return error.StrategyNotReady;
+                const books = try self.currentBooks();
+                if (books[0] == null or books[1] == null) return error.TradingSafetyGateClosed;
+                for (run.public_books) |book| {
+                    const market = shard.canonical_market.get(book.instrument) orelse return error.TradingSafetyGateClosed;
+                    if (market.mark == null) return error.TradingSafetyGateClosed;
+                }
+            },
+            .trading_pause => {},
+            else => return error.InvalidShadowControl,
+        }
+        const previous = shard.authority_control_barrier;
+        try commitStrategyFact(self.owner, .{ .control_command = command });
+        const committed = try self.owner.source();
+        if (committed.authority_control_barrier == previous) return error.TradingSafetyGateClosed;
+        return std.json.Stringify.valueAlloc(gpa, .{ .barrier = committed.authoritativeBarrier() }, .{});
     }
 
     fn bindDynamic(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8, strategy: u128, staging: bool, restoring: bool) ![]u8 {

@@ -109,15 +109,20 @@ class Source:
             if message["channel"] == "error":
                 raise MarketUnavailable(str(message["data"]))
             if message["channel"] == "subscriptionResponse" and message["data"]["method"] == "subscribe":
-                return "subscribe"
+                if message["data"]["subscription"]["type"] == "l2Book":
+                    return "subscribe"
             if message["channel"] == "l2Book" and message["data"]["coin"] == self.symbol:
                 return "book"
+            if message["channel"] == "activeAssetCtx" and message["data"]["coin"] == self.symbol:
+                return "context"
         return None
 
     def read(self, publish, stopped):
         try:
             with self.transport.open_depth_stream(self.adapter.depth_streams["production"]) as stream:
                 stream.send(json.dumps(self.subscription))
+                if self.config["venue"] == 21:
+                    stream.send(json.dumps(dict(method="subscribe", subscription=dict(type="activeAssetCtx", coin=self.symbol))))
                 while not stopped.is_set():
                     try:
                         payload = stream.recv(timeout=5)
@@ -156,6 +161,8 @@ def serve_public_session(connection, sources):
 
     for index, source in enumerate(sources):
         endpoint, _ = source.adapter.routes["production"]
+        if source.config["venue"] == 1:
+            endpoint = "https://openapi.okx.com"
         try:
             metadata = source.adapter.request_public(source.transport, endpoint, "metadata", source.product, source.symbol)
         except (OSError, ValueError) as error:
@@ -222,6 +229,8 @@ def relay_session(engine, gateway, sources, feeds, public_path, engine_lock):
                     source = sources[index]
                     if operation == "receive":
                         operation = source.decode(payload)
+                    if operation == "context" and not source.epoch:
+                        continue
                     if operation is not None:
                         with engine_lock:
                             source.submit(engine, operation, payload, received)
@@ -286,7 +295,7 @@ def main():
         if args.web_relay_fd is not None:
             web = context.enter_context(socket.socket(fileno=os.dup(args.web_relay_fd)))
             Thread(target=relay_engine_strategy, args=(web, engine),
-                   kwargs=dict(pair_approval=args.allow_pair_approval, engine_lock=engine_lock), daemon=True).start()
+                   kwargs=dict(pair_approval=args.allow_pair_approval, native=True, engine_lock=engine_lock), daemon=True).start()
         configured = {(cfg["venue"], int(cfg["instrument"]), int(cfg["rules_version"]), source.symbol,
                        Decimal(cfg["tick"]), Decimal(cfg["lot"])) for cfg, source in zip(configs, sources)}
         deployed = {(scope["venue"], int(scope["instrument"]), int(scope["version"]), scope["symbol"],

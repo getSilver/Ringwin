@@ -23,12 +23,23 @@ Parent: [模块地图](../map.md)
 
 ## 运行入口
 
+本地验收候选为 BTC、ETH、SOL、DOGE、XRP、TRX。预算按 5,000 USDT 总额、1:1
+虚拟折算配置，首轮将 2,500 USDT 分给 OKX 现货账户、2,500 USDC 分给 Hyperliquid
+永续账户。单个运行清单绑定一个配对。
+
 在已配置的隔离 Engine 和 Gateway 状态目录放置相同的 `run-manifest.json`，选用
 `execution_model="live_book_ioc_v1"`。设置 `max_book_age_ns`，并在 `public_books` 配置两条生产公共行情，
 每条包含 `venue`、`symbol`、`instrument`、`version`、`stream`、`tick`、`lot`、`minimum_lots`
 及适用的 `minimum_notional_atoms`。Engine 启动时核对正式账本使用的价格和数量单位。
 现有策略 Host 和白名单继续生效。此模式从提交日志恢复，`engine.json` 无需配置历史单源
 `recovery_sources`。重启后的可撮合盘口来自新会话。
+
+本地隔离状态使用已有入口 `production_engine_fixture <绝对状态目录> --shadow-simulation`
+初始化。实时模式额外读取 `shadow-opening.json` 的 `base_asset`、三个
+`asset_definitions`（基础资产、USDT、USDC）及 `strategy_config_version`，按清单提交品种单位、
+账户余额、组合拨款及风险额度。先准备策略包绑定，使清单里的 Host manifest 摘要与实际绑定一致。
+运行期间 OKX 以提交盘口中点作为现货风险参考价，Hyperliquid 使用实际 `activeAssetCtx` Mark。
+白名单获批且 Host 就绪后，用现有签名控制信封提交 `enable_trading`。
 
 公共进程使用 `python/shadow_market_relay.py --serve-public --public-socket … --public-books …`。
 可信 supervisor 使用同一入口，传入 `--engine`、`--gateway`、两次 `--market-feed`、
@@ -47,6 +58,12 @@ IOC，不另加模拟网络延迟。按交易方向和价格累计的已提交�
 返回 OrderCommand、策略游标、撮合盘口原始引用、逐档成交、费用、账本与提交屏障。
 
 ## 验收进度
+
+- 5,000 总预算的 BTC 隔离 Writer 已初始化，两账户初始各为 25 亿 atoms，首次提交屏障
+  `44`。正式 Engine 提交 OKX 和 Hyperliquid 实时盘口至屏障 `61`，两腿原始捕获序号
+  分别为 `15` 和 `11`，观察 Host 已进入 Ready。
+- 六个候选的即时盘口样本中，买 OKX 现货、卖 Hyperliquid 永续的毛价差均为负，
+  介于 `-6.68` 和 `-3.27` bps。该样本未达到零费用下的正向开仓条件。
 
 - 在 WSL 上通过现有 `verify_scanner_shadow_depth.py --recover` 对接 OKX、Hyperliquid 生产公共端点，
   核对 BTC 和 ETH 的双腿真实行情、两源重连及 RawIngress 重放。OKX 增量核对捕获到被跳过更新
