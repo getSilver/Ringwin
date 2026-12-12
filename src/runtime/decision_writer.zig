@@ -1157,7 +1157,7 @@ pub const Owner = struct {
 
     /// Export the selected outbox rows and their current source facts from one
     /// durable cutoff. The transaction scratch is idle during this Writer turn.
-    pub fn committedSimulationDispatch(self: *Owner, ids: []const u64, books: []const ?LiveBook, destination: []u8) ![]const u8 {
+    pub fn committedSimulationDispatch(self: *Owner, ids: []const u64, books: [2]?LiveBook, destination: []u8) ![]const u8 {
         const shard = try self.simulationHandoffSource();
         var group: DispatchGroup = .{
             .stream = self.stream.id,
@@ -1167,11 +1167,19 @@ pub const Owner = struct {
             .barrier = shard.authoritativeBarrier(),
         };
         if (ids.len == 0 or ids.len > group.members.len) return error.InvalidDispatchBatch;
+        var liquidity: CommittedLiquidity = .{};
+        if (books[0] != null and books[1] != null) {
+            for (&liquidity.books, books) |*slot, book| {
+                slot.* = book;
+                if (slot.*) |*value| value.available = value.snapshot.depth;
+            }
+            try self.replayCommittedSegments(.{ .ptr = &liquidity, .consume_fn = CommittedLiquidity.consume });
+        }
         for (ids, 0..) |id, index| {
             if (id == 0 or std.mem.indexOfScalar(u64, ids[0..index], id) != null) return error.InvalidDispatchBatch;
             group.members[index] = .{ .command_id = id, .evidence = self.simulatedCommandEvidence(shard, id) };
             if (group.members[index].?.evidence) |*evidence| {
-                for (books) |entry| {
+                for (liquidity.books) |entry| {
                     const book = entry orelse continue;
                     if (book.snapshot.instrument == evidence.source.command.instrument and book.envelope.venue == evidence.venue)
                         evidence.book = book;
@@ -1466,6 +1474,39 @@ pub const Owner = struct {
             else => return err,
         };
         return error.CommittedSequenceGap;
+    }
+};
+
+const CommittedLiquidity = struct {
+    books: [2]?LiveBook = @splat(null),
+
+    fn consume(context: *anyopaque, bytes: []const u8) !void {
+        const self: *CommittedLiquidity = @ptrCast(@alignCast(context));
+        var reader = try journal.Reader.init(bytes);
+        while (true) {
+            const record = switch (try reader.next()) {
+                .end => return,
+                .record => |record| record,
+            };
+            if (record.flags != journal.input_flag) continue;
+            var input = try trading.decodeStableInput(record);
+            if (input == .core and input.core.payload == .history_candidate_started)
+                input = try trading.decodeStableInput(input.core.payload.history_candidate_started.originalRecord());
+            if (input != .venue or input.venue.event != .fill or input.venue.envelope.source_cross_sequence == null) continue;
+            const fill = input.venue.event.fill;
+            for (&self.books) |*slot| {
+                const book = if (slot.*) |*value| value else continue;
+                if (book.envelope.venue != input.venue.envelope.venue or book.snapshot.instrument != fill.instrument or
+                    book.snapshot.best_bid.rules_version != fill.price.rules_version) continue;
+                const depth = &book.available.?;
+                const levels = if (fill.side == .buy) depth.asks[0..depth.ask_count] else depth.bids[0..depth.bid_count];
+                for (levels) |*level| {
+                    if (level.ticks != fill.price.ticks or level.lots == null) continue;
+                    level.lots = @max(0, level.lots.? - fill.quantity.lots);
+                    break;
+                }
+            }
+        }
     }
 };
 

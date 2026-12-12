@@ -110,6 +110,26 @@ pub const Engine = struct {
                 if (config.recovery_sources.len != 0 or config.strategy_host == null) return error.InvalidEngineConfiguration;
                 public_manifest = manifest;
                 public_book_age_ns = manifest.parsed.value.max_book_age_ns;
+                // End the prior capture generations at the recovered Writer cutoff.
+                // Unacknowledged public frames cannot authorize a new order.
+                for (manifest.parsed.value.public_books) |scope| {
+                    if (shard.canonical_market.get(scope.instrument) == null) continue;
+                    const sequence = (try owner.source()).authoritativeBarrier() + 1;
+                    const event: canonical.Payload = .{ .market_data_health_changed = .{ .instrument = scope.instrument, .health = .gap } };
+                    try commitCanonical(owner, .{ .envelope = .{
+                        .event_type = @intFromEnum(canonical.eventType(event)),
+                        .schema_version = canonical.schema_version,
+                        .identity = .{ .stream = scope.stream, .sequence = sequence },
+                        .source_fact_identity = sequence,
+                        .scope = .instrument,
+                        .venue = scope.venue,
+                        .instrument = scope.instrument,
+                        .source_stream = scope.stream,
+                        .source_sequence = sequence,
+                        .times = .{},
+                        .raw_evidence = .{ .stream = 0, .sequence = 0, .digest = @splat(0) },
+                    }, .event = event });
+                }
                 try owner.completeIngressRecovery();
             }
             const strategy = manifest.parsed.value.strategy_instance;
@@ -176,15 +196,22 @@ pub const Engine = struct {
 
     pub fn ingestFrame(self: *Engine, frame: []const u8) !u64 {
         var record = try codec.decode(frame);
-        if (self.public_book_age_ns == 0 or record.envelope.scope != .instrument) {
+        const market_event = switch (record.event) {
+            .instrument_definition_observed, .market_data_health_changed, .l2_book_snapshot, .l2_book_delta => true,
+            else => false,
+        };
+        if (self.public_book_age_ns == 0 or !market_event and record.envelope.scope == .account) {
             try commitCanonical(self.owner, record);
             return (try self.owner.source()).authoritativeBarrier();
         }
         const envelope = &record.envelope;
+        if (envelope.scope != .instrument or envelope.exchange_account != null) return error.InvalidPublicBookFrame;
         const raw = envelope.raw_evidence;
         const received = envelope.times.monotonic_ns orelse return error.InvalidPublicBookFrame;
-        if (received < self.newest_receive or envelope.identity.stream != envelope.adapter_session or
-            raw.sequence == 0 or raw.stream != envelope.adapter_session or std.mem.allEqual(u8, &raw.digest, 0)) return error.InvalidPublicBookFrame;
+        const local_gap = record.event == .market_data_health_changed and record.event.market_data_health_changed.health != .healthy and
+            raw.sequence == 0 and raw.stream == 0 and std.mem.allEqual(u8, &raw.digest, 0);
+        if (received < self.newest_receive or envelope.identity.stream != envelope.adapter_session or (!local_gap and
+            (raw.sequence == 0 or raw.stream != envelope.adapter_session or std.mem.allEqual(u8, &raw.digest, 0)))) return error.InvalidPublicBookFrame;
         for (self.public_manifest.?.parsed.value.public_books, 0..) |scope, index| {
             if (envelope.venue != scope.venue or envelope.instrument != scope.instrument) continue;
             const instrument = switch (record.event) {
@@ -197,7 +224,7 @@ pub const Engine = struct {
             if (instrument != scope.instrument) return error.InvalidPublicBookFrame;
             if (self.latest_public[index]) |previous| {
                 if (envelope.adapter_session == previous.adapter_session) {
-                    if (envelope.identity.sequence != previous.identity.sequence + 1 or raw.sequence < previous.raw_evidence.sequence)
+                    if (envelope.identity.sequence != previous.identity.sequence + 1 or !local_gap and raw.sequence < previous.raw_evidence.sequence)
                         return error.InvalidPublicBookFrame;
                 } else self.latest_depth[index] = null;
             }
@@ -219,6 +246,7 @@ pub const Engine = struct {
                 envelope.event_type = @intFromEnum(canonical.eventType(record.event));
             }
             if (record.event == .market_data_health_changed and market == null) return shard.authoritativeBarrier();
+            if (record.event == .l2_book_delta and self.latest_depth[index] == null) return shard.authoritativeBarrier();
             try commitCanonical(self.owner, record);
             switch (record.event) {
                 .l2_book_snapshot, .l2_book_delta => self.latest_depth[index] = envelope.*,
@@ -239,21 +267,29 @@ pub const Engine = struct {
         const now: u64 = @intCast(std.Io.Clock.awake.now(self.owner.io).nanoseconds);
         const utc: u64 = @intCast(std.Io.Clock.real.now(self.owner.io).nanoseconds);
         for (self.public_manifest.?.parsed.value.public_books, 0..) |scope, index| {
-            const entry = shard.canonical_market.get(scope.instrument) orelse continue;
-            if (!entry.depthAvailable() or entry.active_rules_version != scope.version) continue;
-            const envelope = self.latest_depth[index] orelse continue;
-            const received = envelope.times.monotonic_ns orelse continue;
-            const source_time = envelope.times.source_utc_ns orelse continue;
-            if (received > now or now - received > self.public_book_age_ns or source_time > utc or utc - source_time > self.public_book_age_ns)
-                continue;
-            books[index] = .{ .snapshot = entry.last_book.?, .envelope = envelope };
+            for (shard.oms.orders[0..shard.oms.order_count]) |order| {
+                if (order.instrument == scope.instrument and order.state == .unknown) break;
+            } else {
+                books[index] = self.currentBook(shard, scope, self.latest_depth[index], now, utc);
+            }
         }
         return books;
     }
 
+    fn currentBook(self: *const Engine, shard: *const trading.TradingShard, scope: shadow_run.RunManifest.PublicBook, latest: ?canonical.EventEnvelope, now: u64, utc: u64) ?LiveBook {
+        const entry = shard.canonical_market.get(scope.instrument) orelse return null;
+        if (!entry.depthAvailable() or entry.active_rules_version != scope.version) return null;
+        const envelope = latest orelse return null;
+        const received = envelope.times.monotonic_ns orelse return null;
+        const source_time = envelope.times.source_utc_ns orelse return null;
+        if (received > now or now - received > self.public_book_age_ns or source_time > utc or utc - source_time > self.public_book_age_ns)
+            return null;
+        return .{ .snapshot = entry.last_book.?, .envelope = envelope };
+    }
+
     pub fn dispatchEvidence(self: *Engine, ids: []const u64, storage: []u8) ![]const u8 {
         const books = try self.currentBooks();
-        return self.owner.committedSimulationDispatch(ids, if (books[0] != null and books[1] != null) &books else &.{}, storage);
+        return self.owner.committedSimulationDispatch(ids, books, storage);
     }
 
     fn commitStrategyFact(context: *anyopaque, payload: trading.CorePayload) !void {
@@ -840,7 +876,11 @@ pub const Engine = struct {
         if (std.mem.eql(u8, request.value.operation, "shadow_dispatch")) {
             if (self.public_book_age_ns == 0) return error.LiveBookRunRequired;
             const shard = try self.owner.source();
+            const books = try self.currentBooks();
+            if (books[0] == null or books[1] == null)
+                return std.json.Stringify.valueAlloc(gpa, .{ .command_ids = [_]u64{}, .status = "awaiting_fresh_depth" }, .{});
             var ids: [canonical.max_order_commands_per_batch]u64 = undefined;
+            var instruments: [canonical.max_order_commands_per_batch]u128 = undefined;
             var count: usize = 0;
             for (shard.oms.command_history[0..shard.oms.command_history_count]) |command| {
                 const order = shard.oms.orderById(command.order_id) orelse continue;
@@ -850,7 +890,9 @@ pub const Engine = struct {
                     .amend => trading.oms.OrderState.pending_amend,
                     .cancel => trading.oms.OrderState.pending_cancel,
                 }) continue;
+                if (std.mem.indexOfScalar(u128, instruments[0..count], command.instrument) != null) continue;
                 ids[count] = command.command_id;
+                instruments[count] = command.instrument;
                 count += 1;
                 if (count == ids.len) break;
             }

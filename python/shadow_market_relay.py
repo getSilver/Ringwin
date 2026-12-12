@@ -4,19 +4,20 @@ import argparse
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 import json
+import os
 from pathlib import Path
 from queue import Empty, Full, Queue
 import secrets
+import select
 import socket
 import struct
-import subprocess
 from threading import Event, Lock, Thread
 import time
 
 from opportunity_scanner.scanner_runtime import DEFAULT_SCANNER_ADAPTERS, PublicTransport
-from strategy_instance import NativeAuthority
 from venue_dispatch import MAX_CANONICAL_BYTES, _commit_receipts, relay_committed_commands, relay_order_queries
 from venue_recovery import _receive
+from control_plane_node import relay_engine_strategy
 
 
 def read_projection(engine, operation, **fields):
@@ -46,37 +47,39 @@ class Source:
         )
         self.sequence = 0
         self.epoch = 0
-        self.channel = None
 
     @contextmanager
-    def capture(self, executable, directory):
-        session = secrets.randbits(52) + 1
-        path = directory / str(session)
-        path.mkdir()
+    def capture(self, connection):
+        self.session = secrets.randbits(52) + 1
         self.sequence = self.epoch = 0
-        config = dict(self.config, schema=1, session=session, environment="production", export_canonical=True)
-        self.session = session
-        with subprocess.Popen([executable, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE) as child:
-            self.channel = NativeAuthority(child, timeout=5, max_frame_bytes=5 * 1024 * 1024)
+        config = dict(self.config, schema=1, session=self.session, environment="production", export_canonical=True)
+        self.connection = connection
+        connection.sendall(b"M")
+        with connection.makefile("rb") as response:
+            self.response = response
+            if self.exchange(config) != {"ready": True, "schema": 1}:
+                raise ValueError("formal market feed did not start capture")
             try:
-                self.channel.request(config)
                 yield
             finally:
-                child.stdin.close()
-                try:
-                    child.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    child.kill()
-                    child.wait()
-                self.channel.pipes.close()
+                connection.sendall(bytes(4))
+                if response.read(1) != b"R":
+                    raise OSError("formal market feed did not stop capture")
+
+    def exchange(self, request):
+        data = json.dumps(request, separators=(",", ":")).encode()
+        self.connection.sendall(struct.pack("<I", len(data)) + data)
+        payload = self.response.readline(5 * 1024 * 1024)
+        if not payload.endswith(b"\n"):
+            raise OSError("incomplete formal market response")
+        return json.loads(payload)
 
     def submit(self, engine, operation, payload, received):
         self.sequence += 1
         monotonic, utc = received
         if operation == "subscribe":
             self.epoch = utc
-        result = self.channel.request(dict(schema=1, session=self.session, sequence=self.sequence,
+        result = self.exchange(dict(schema=1, session=self.session, sequence=self.sequence,
                                            operation=operation, epoch=self.epoch, monotonic_ns=monotonic,
                                            utc_ns=utc, payload=payload))
         if (result["session"], result["sequence"]) != (self.session, self.sequence):
@@ -85,7 +88,8 @@ class Source:
         if any(not 0 < len(frame) < MAX_CANONICAL_BYTES for frame in frames):
             raise ValueError("canonical market frame size")
         _commit_receipts(engine, frames)
-        if result["capture_full"] or result["capture_failed"] or result["failure"]:
+        if (result["capture_full"] or result["capture_failed"] or
+                result["failure"] not in (None, "AwaitingFreshSnapshot")):
             raise MarketUnavailable(result["failure"] or "RawIngress unavailable")
 
     def decode(self, payload):
@@ -132,7 +136,12 @@ def now():
     return time.monotonic_ns(), time.time_ns()
 
 
-def relay_session(engine, gateway, sources, worker, raw_directory):
+def write_public(connection, item):
+    payload = json.dumps(item, separators=(",", ":")).encode()
+    connection.sendall(struct.pack("<I", len(payload)) + payload)
+
+
+def serve_public_session(connection, sources):
     pending = Queue(maxsize=64)
     ordered = Lock()
     stopped = Event()
@@ -141,50 +150,97 @@ def relay_session(engine, gateway, sources, worker, raw_directory):
     def publish(source, operation, payload):
         with ordered:
             try:
-                pending.put_nowait((source, operation, payload, now()))
+                pending.put_nowait((sources.index(source), operation, payload, now()))
             except Full:
                 overflow.set()
 
-    with ExitStack() as context:
-        for source in sources:
-            context.enter_context(source.capture(worker, raw_directory))
-            endpoint, _ = source.adapter.routes["production"]
-            try:
-                metadata = source.adapter.request_public(source.transport, endpoint, "metadata", source.product, source.symbol)
-            except (OSError, ValueError) as error:
-                raise MarketUnavailable(str(error)) from error
-            source.submit(engine, "metadata", metadata, now())
-        threads = [Thread(target=source.read, args=(publish, stopped), daemon=True) for source in sources]
-        for thread in threads:
-            thread.start()
+    for index, source in enumerate(sources):
+        endpoint, _ = source.adapter.routes["production"]
         try:
-            # Retire each capture before its rules observation and storage budget expire.
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline and not overflow.is_set():
-                try:
-                    source, operation, payload, received = pending.get(timeout=0.02)
-                except Empty:
-                    pass
-                else:
+            metadata = source.adapter.request_public(source.transport, endpoint, "metadata", source.product, source.symbol)
+        except (OSError, ValueError) as error:
+            write_public(connection, (index, "disconnected", str(error), now()))
+            return
+        write_public(connection, (index, "metadata", metadata, now()))
+    threads = [Thread(target=source.read, args=(publish, stopped), daemon=True) for source in sources]
+    for thread in threads:
+        thread.start()
+    try:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not overflow.is_set():
+            try:
+                item = pending.get(timeout=0.02)
+            except Empty:
+                continue
+            write_public(connection, item)
+            if item[1] == "disconnected":
+                return
+    finally:
+        stopped.set()
+        for thread in threads:
+            thread.join()
+
+
+def serve_public(path, sources):
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(path)
+        try:
+            server.listen(1)
+            while True:
+                connection, _ = server.accept()
+                with connection:
+                    connection.settimeout(10)
+                    try:
+                        serve_public_session(connection, sources)
+                    except OSError:
+                        pass
+        finally:
+            Path(path).unlink()
+
+
+def relay_session(engine, gateway, sources, feeds, public_path, engine_lock):
+    with ExitStack() as context:
+        for source, feed in zip(sources, feeds):
+            context.enter_context(source.capture(feed))
+        public = context.enter_context(socket.socket(socket.AF_UNIX))
+        public.settimeout(10)
+        try:
+            public.connect(public_path)
+        except OSError as error:
+            raise MarketUnavailable(str(error)) from error
+        try:
+            while True:
+                ready = select.select([public], [], [], 0.02)[0]
+                if ready:
+                    try:
+                        size, = struct.unpack("<I", _receive(public, 4))
+                    except EOFError:
+                        return
+                    if not 0 < size <= 5 * 1024 * 1024:
+                        raise ValueError("public market relay frame size")
+                    index, operation, payload, received = json.loads(_receive(public, size))
+                    source = sources[index]
                     if operation == "receive":
                         operation = source.decode(payload)
-                    if operation is None:
-                        continue
-                    source.submit(engine, operation, payload, received)
+                    if operation is not None:
+                        with engine_lock:
+                            source.submit(engine, operation, payload, received)
                     if operation == "disconnected":
                         raise MarketUnavailable(payload)
-                ids = read_projection(engine, "shadow_dispatch")["command_ids"]
-                if ids:
-                    relay_committed_commands(engine, gateway, ids)
-                else:
-                    relay_order_queries(engine, gateway)
+                    continue
+                with engine_lock:
+                    ids = read_projection(engine, "shadow_dispatch")["command_ids"]
+                    if ids:
+                        relay_committed_commands(engine, gateway, ids)
+                    else:
+                        relay_order_queries(engine, gateway)
         finally:
-            stopped.set()
-            for thread in threads:
-                thread.join()
             for source in sources:
+                if source.epoch == 0:
+                    continue
                 try:
-                    source.submit(engine, "expired", '{"event":"capture_ended"}', now())
+                    with engine_lock:
+                        source.submit(engine, "expired", '{"event":"capture_ended"}', now())
                 except MarketUnavailable:
                     pass
 
@@ -204,17 +260,33 @@ def connect(path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--engine", required=True)
-    parser.add_argument("--gateway", required=True)
-    parser.add_argument("--worker", required=True)
-    parser.add_argument("--raw-directory", required=True, type=Path)
+    parser.add_argument("--engine")
+    parser.add_argument("--gateway")
+    parser.add_argument("--market-feed", action="append", default=[])
+    parser.add_argument("--public-socket", required=True)
+    parser.add_argument("--serve-public", action="store_true")
+    parser.add_argument("--web-relay-fd", type=int)
+    parser.add_argument("--allow-pair-approval", action="store_true")
     parser.add_argument("--public-books", required=True, type=Path)
     args = parser.parse_args()
     transport = PublicTransport(DEFAULT_SCANNER_ADAPTERS)
     configs = json.loads(args.public_books.read_text())
-    with connect(args.engine) as engine, connect(args.gateway) as gateway:
+    sources = [Source(config, transport) for config in configs]
+    if args.serve_public:
+        serve_public(args.public_socket, sources)
+        return
+    if not args.engine or not args.gateway or len(args.market_feed) != 2:
+        parser.error("the supervisor requires Engine, Gateway and two market-feed sockets")
+    with ExitStack() as context:
+        engine = context.enter_context(connect(args.engine))
+        gateway = context.enter_context(connect(args.gateway))
+        feeds = [context.enter_context(connect(path)) for path in args.market_feed]
         projection = read_projection(engine, "shadow_market")
-        sources = [Source(config, transport) for config in configs]
+        engine_lock = Lock()
+        if args.web_relay_fd is not None:
+            web = context.enter_context(socket.socket(fileno=os.dup(args.web_relay_fd)))
+            Thread(target=relay_engine_strategy, args=(web, engine),
+                   kwargs=dict(pair_approval=args.allow_pair_approval, engine_lock=engine_lock), daemon=True).start()
         configured = {(cfg["venue"], int(cfg["instrument"]), int(cfg["rules_version"]), source.symbol,
                        Decimal(cfg["tick"]), Decimal(cfg["lot"])) for cfg, source in zip(configs, sources)}
         deployed = {(scope["venue"], int(scope["instrument"]), int(scope["version"]), scope["symbol"],
@@ -224,11 +296,12 @@ def main():
         for scope in projection["scope"]:
             if scope["venue"] == 1:
                 config = next(cfg for cfg in configs if int(cfg["instrument"]) == int(scope["instrument"]))
-                if Decimal(config["minimum_size"]) != Decimal(scope["lot"]) * int(scope["minimum_lots"]):
+                if (config["okx_binding"]["product"] != "spot" or
+                        Decimal(config["minimum_size"]) != Decimal(scope["lot"]) * int(scope["minimum_lots"])):
                     raise ValueError("OKX minimum size does not match the committed shadow scope")
         while True:
             try:
-                relay_session(engine, gateway, sources, args.worker, args.raw_directory)
+                relay_session(engine, gateway, sources, feeds, args.public_socket, engine_lock)
             except MarketUnavailable as error:
                 print(f"shadow market waiting: {error}", flush=True)
                 time.sleep(1)

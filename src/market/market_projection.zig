@@ -151,6 +151,7 @@ pub const Projection = struct {
             },
             .market_data_health_changed => |change| {
                 if (change.health == .healthy and entry.health != .healthy) return error.FreshSnapshotRequired;
+                if (change.health == .awaiting_snapshot) return self.beginBookSubscription(instrument);
                 entry.health = change.health;
             },
             else => unreachable,

@@ -211,6 +211,20 @@ pub const GatewayRole = struct {
         adapter.liquidity = self.liveLiquidity(member, adapter, monotonic, adapter.receipt_times.receive_utc_ns.?);
         defer adapter.liquidity = null;
         const first_sequence = adapter.next_event_identity;
+        if (adapter.live_ioc and source.command.operation == .place and self.gateway.committedCommandNeverAttempted(source)) {
+            const cause: ?canonical.CanonicalRejectReason = if (monotonic >= source.command.authority.dispatch_deadline_monotonic_ns)
+                .deadline_expired
+            else if (adapter.liquidity == null or !source.market_healthy)
+                .venue_unavailable
+            else
+                null;
+            if (cause) |reason| return adapter.dispatchDisposition(first_sequence, .{
+                .command = source.command.command_id,
+                .client_order_id = source.command.client_order_id,
+                .state = .not_sent,
+                .reason = reason,
+            });
+        }
         const result = self.gateway.sendCommittedSimulation(source, monotonic) catch |err|
             return self.dispatchUnknown(adapter, source, first_sequence, err);
         if (result != .accepted) return self.dispatchUnknown(adapter, source, first_sequence, error.DispatchNotAccepted);

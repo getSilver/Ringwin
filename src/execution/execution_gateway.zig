@@ -1570,6 +1570,15 @@ pub const Gateway = struct {
         return if (std.meta.eql(expected, proof.command)) proof.command.client_order_id else null;
     }
 
+    pub fn committedCommandNeverAttempted(self: *const Gateway, source: *const CommittedCommand) bool {
+        const committed = self.durable_dispatch orelse return false;
+        const account = source.origin.account;
+        const command_id = source.command.command_id;
+        return committed.store.safetyGate() == .open and source.matchesPendingOrder() and
+            self.acceptedDispatchIndex(source.origin, account, command_id) == null and
+            self.uncertainIndex(source.origin, account, command_id) == null;
+    }
+
     pub fn acceptedClientOrderId(self: *const Gateway, account: canonical.ExchangeAccountIdentity, command_id: u64) ?canonical.ClientOrderId {
         var found: ?canonical.ClientOrderId = null;
         for (self.accepted_dispatches[0..self.accepted_dispatch_count]) |entry| if (entry.account == account and entry.command_id == command_id) {

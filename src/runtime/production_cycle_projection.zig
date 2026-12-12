@@ -76,7 +76,7 @@ pub fn shadowOrder(gpa: std.mem.Allocator, owner: *const Writer, id: u64) ![]u8 
             });
         }
     }
-    var evidence: OrderEvidence = .{ .gpa = gpa, .order = order };
+    var evidence: OrderEvidence = .{ .gpa = gpa, .order = order, .receipt_barrier = shard.authoritativeBarrier() };
     defer evidence.receipts.deinit(gpa);
     for (shard.oms.command_history[0..shard.oms.command_history_count]) |command| {
         if (command.order_id == id and command.operation == .place) {
@@ -94,6 +94,8 @@ pub fn shadowOrder(gpa: std.mem.Allocator, owner: *const Writer, id: u64) ![]u8 
         .fact_origin = "simulated_venue",
         .portfolio = order.portfolio,
         .order = try orderView(shard, order),
+        .side = order.side,
+        .limit_price = order.limit_price,
         .order_command = evidence.command,
         .strategy_cursor = evidence.strategy_cursor,
         .strategy_book = evidence.strategy_book,
@@ -114,9 +116,11 @@ const OrderEvidence = struct {
     };
 
     const Receipt = struct {
+        input_sequence: u64,
         barrier: u64,
         fill: ?u128 = null,
         report: ?canonical.ExecutionReportStatus = null,
+        dispatch: ?canonical.DispatchState = null,
         reject_reason: ?canonical.CanonicalRejectReason = null,
         book_sequence: ?u64 = null,
         market_book: ?BookEvidence = null,
@@ -125,6 +129,8 @@ const OrderEvidence = struct {
 
     gpa: std.mem.Allocator,
     order: trading.oms.Order,
+    receipt_barrier: u64,
+    open_receipt: ?usize = null,
     command: ?u64 = null,
     strategy_cursor: ?u64 = null,
     strategy_book: ?BookEvidence = null,
@@ -139,6 +145,11 @@ const OrderEvidence = struct {
                 .record => |record| record,
             };
             if (record.flags & journal.input_flag == 0) continue;
+            if (self.open_receipt) |index| {
+                self.receipts.items[index].barrier = record.sequence - 1;
+                self.open_receipt = null;
+            }
+            if (record.flags != journal.input_flag) continue;
             var input = try trading.decodeStableInput(record);
             if (input == .core and input.core.payload == .history_candidate_started)
                 input = try trading.decodeStableInput(input.core.payload.history_candidate_started.originalRecord());
@@ -155,8 +166,13 @@ const OrderEvidence = struct {
             }
             if (input != .venue or input.venue.envelope.exchange_account != self.order.exchange_account) continue;
             const envelope = input.venue.envelope;
-            var receipt: Receipt = .{ .barrier = record.sequence, .arrival = envelope.times };
+            var receipt: Receipt = .{ .input_sequence = record.sequence, .barrier = self.receipt_barrier, .arrival = envelope.times };
             switch (input.venue.event) {
+                .order_dispatch_result => |result| {
+                    if (result.command != (self.command orelse continue)) continue;
+                    receipt.dispatch = result.state;
+                    receipt.reject_reason = result.reason;
+                },
                 .fill => |fill| {
                     if (fill.order != self.order.id) continue;
                     receipt.fill = fill.identity;
@@ -170,6 +186,7 @@ const OrderEvidence = struct {
             }
             receipt.book_sequence = envelope.source_cross_sequence;
             try self.receipts.append(self.gpa, receipt);
+            self.open_receipt = self.receipts.items.len - 1;
         }
     }
 

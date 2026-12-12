@@ -19,6 +19,7 @@ const Binding = struct {
 pub const LiveBook = struct {
     snapshot: canonical.L2BookSnapshot,
     envelope: canonical.EventEnvelope,
+    available: ?canonical.BookDepth = null,
 };
 
 pub const Liquidity = struct {
@@ -26,24 +27,25 @@ pub const Liquidity = struct {
     depth: canonical.BookDepth,
 
     pub fn init(book: LiveBook) Liquidity {
-        return .{ .book = book, .depth = book.snapshot.depth.? };
+        return .{ .book = book, .depth = book.available orelse book.snapshot.depth.? };
     }
 
     pub fn update(self: *Liquidity, book: LiveBook) void {
         var next = init(book);
         const previous = self.book.snapshot.depth.?;
-        carryConsumption(&next.depth.bids, &self.depth.bids, &previous.bids);
-        carryConsumption(&next.depth.asks, &self.depth.asks, &previous.asks);
+        const observed = book.snapshot.depth.?;
+        carryConsumption(&next.depth.bids, &observed.bids, &self.depth.bids, &previous.bids);
+        carryConsumption(&next.depth.asks, &observed.asks, &self.depth.asks, &previous.asks);
         self.* = next;
     }
 
-    fn carryConsumption(next: []canonical.DepthLevel, remaining: []const canonical.DepthLevel, previous: []const canonical.DepthLevel) void {
-        for (next) |*level| {
+    fn carryConsumption(next: []canonical.DepthLevel, observed: []const canonical.DepthLevel, remaining: []const canonical.DepthLevel, previous: []const canonical.DepthLevel) void {
+        for (next, observed) |*level, current| {
             const lots = level.lots orelse continue;
             for (remaining, previous) |unspent, original| {
                 if (level.ticks != original.ticks) continue;
                 const consumed = (original.lots orelse 0) - (unspent.lots orelse 0);
-                level.lots = @max(0, lots - consumed);
+                level.lots = @min(lots, @max(0, current.lots.? - consumed));
                 break;
             }
         }
@@ -213,15 +215,19 @@ pub const SimulatedVenue = struct {
 
     /// Replace unforwarded simulated output after an uncertain dispatch.
     pub fn unknownDispatch(self: *SimulatedVenue, first_sequence: u64, command_id: u64, client_order_id: canonical.ClientOrderId) !canonical.AdapterOutputBatch {
+        return self.dispatchDisposition(first_sequence, .{
+            .command = command_id,
+            .client_order_id = client_order_id,
+            .state = .unknown,
+        });
+    }
+
+    pub fn dispatchDisposition(self: *SimulatedVenue, first_sequence: u64, result: canonical.OrderDispatchResult) !canonical.AdapterOutputBatch {
         const binding = self.binding orelse return error.NotStarted;
         self.pending = null;
         self.next_event_identity = first_sequence;
         var batch: canonical.AdapterOutputBatch = .{};
-        try self.append(&batch, binding, first_sequence, .{ .order_dispatch_result = .{
-            .command = command_id,
-            .client_order_id = client_order_id,
-            .state = .unknown,
-        } });
+        try self.append(&batch, binding, first_sequence, .{ .order_dispatch_result = result });
         return batch;
     }
 

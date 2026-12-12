@@ -116,9 +116,13 @@ pub fn main(init: std.process.Init) !void {
     var input = std.Io.File.stdin().reader(init.io, storage);
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &buffer);
-    const config_len = try input.interface.takeInt(u32, .little);
+    return serveCapture(init, raw_path, &input.interface, &output.interface, false);
+}
+
+pub fn serveCapture(init: std.process.Init, raw_root: []const u8, input: *std.Io.Reader, output: *std.Io.Writer, formal: bool) !void {
+    const config_len = try input.takeInt(u32, .little);
     if (config_len == 0 or config_len > 65536) return error.ConfigurationCapacity;
-    const parsed = try std.json.parseFromSlice(Configuration, init.gpa, try input.interface.take(config_len), .{ .allocate = .alloc_always });
+    const parsed = try std.json.parseFromSlice(Configuration, init.gpa, try input.take(config_len), .{ .allocate = .alloc_always });
     defer parsed.deinit();
     const cfg = parsed.value;
     if (cfg.schema != 1 or cfg.session == 0 or cfg.instrument == 0 or cfg.rules_version == 0 or
@@ -126,6 +130,14 @@ pub fn main(init: std.process.Init) !void {
         (cfg.venue == 1 and cfg.environment != .production and cfg.environment != .demo) or
         (cfg.venue == 21 and cfg.environment != .production and cfg.environment != .testnet)) return error.InvalidConfiguration;
     if (cfg.raw_budget_bytes < 2048 or cfg.raw_budget_bytes > 4 * 1024 * 1024) return error.InvalidRawBudget;
+    var path_storage: [std.fs.max_path_bytes]u8 = undefined;
+    const raw_path = if (formal) path: {
+        if (cfg.discovery or cfg.environment != .production or cfg.requested_environment != null and cfg.requested_environment != .production)
+            return error.InvalidConfiguration;
+        const path = try std.fmt.bufPrint(&path_storage, "{s}/{d}", .{ raw_root, cfg.session });
+        try std.Io.Dir.cwd().createDir(init.io, path, .default_dir);
+        break :path path;
+    } else raw_root;
     const store = try init.gpa.create(durable.LinuxFileAdapter);
     defer init.gpa.destroy(store);
     store.* = .{ .dir = undefined };
@@ -154,15 +166,16 @@ pub fn main(init: std.process.Init) !void {
     var sequence: u64 = 0;
     var last_time: u64 = 0;
     var book_time: u64 = 0;
-    try output.interface.writeAll("{\"ready\":true,\"schema\":1}\n");
-    try output.interface.flush();
+    try output.writeAll("{\"ready\":true,\"schema\":1}\n");
+    try output.flush();
     while (true) {
-        const len = input.interface.takeInt(u32, .little) catch |err| switch (err) {
+        const len = input.takeInt(u32, .little) catch |err| switch (err) {
             error.EndOfStream => return,
             else => return err,
         };
+        if (len == 0 and formal) return;
         if (len == 0 or len > 5 * 1024 * 1024) return error.RequestCapacity;
-        const request = try std.json.parseFromSlice(Request, init.gpa, try input.interface.take(len), .{});
+        const request = try std.json.parseFromSlice(Request, init.gpa, try input.take(len), .{});
         defer request.deinit();
         const r = request.value;
         if (r.schema != 1 or r.session != cfg.session or r.sequence != sequence + 1 or r.monotonic_ns < last_time) return error.InvalidInputIdentity;
@@ -180,9 +193,9 @@ pub fn main(init: std.process.Init) !void {
                 .byte_len = @intCast(r.payload.len),
                 .sha256 = digest,
             }, r.payload) catch |err| {
-                try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .failure = @errorName(err), .capture_full = raw.sink.full, .capture_failed = raw.sink.failed and !raw.sink.full }, .{}, &output.interface);
-                try output.interface.writeByte('\n');
-                try output.interface.flush();
+                try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .failure = @errorName(err), .capture_full = raw.sink.full, .capture_failed = raw.sink.failed and !raw.sink.full }, .{}, output);
+                try output.writeByte('\n');
+                try output.flush();
                 continue;
             };
             const document = try std.json.parseFromSlice(std.json.Value, init.gpa, r.payload, .{});
@@ -209,9 +222,9 @@ pub fn main(init: std.process.Init) !void {
                     }
                     try items.append(init.gpa, .{ .item = item, .symbol = item.coin, .failure = null });
                 }
-                try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .items = items.items, .raw_sequence = raw.sink.durable_sink.next_sequence - 1, .raw_sha256 = std.fmt.bytesToHex(digest, .lower) }, .{}, &output.interface);
-                try output.interface.writeByte('\n');
-                try output.interface.flush();
+                try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .items = items.items, .raw_sequence = raw.sink.durable_sink.next_sequence - 1, .raw_sha256 = std.fmt.bytesToHex(digest, .lower) }, .{}, output);
+                try output.writeByte('\n');
+                try output.flush();
                 continue;
             }
             const code = root.object.get("code") orelse return error.InvalidCatalogue;
@@ -232,17 +245,17 @@ pub fn main(init: std.process.Init) !void {
                 }
                 try items.append(init.gpa, .{ .item = item, .symbol = item.symbol, .failure = null });
             }
-            try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .items = items.items, .raw_sequence = raw.sink.durable_sink.next_sequence - 1, .raw_sha256 = std.fmt.bytesToHex(digest, .lower) }, .{}, &output.interface);
-            try output.interface.writeByte('\n');
-            try output.interface.flush();
+            try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .items = items.items, .raw_sequence = raw.sink.durable_sink.next_sequence - 1, .raw_sha256 = std.fmt.bytesToHex(digest, .lower) }, .{}, output);
+            try output.writeByte('\n');
+            try output.flush();
             continue;
         }
         if (r.operation == .audit) {
             var audit: capture.Audit = .{ .allocator = init.gpa };
             try audit.run(store.interface(), init.io, raw.sink.durable_sink.stream);
-            try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .captures = audit.captures, .records = audit.records, .digest = std.fmt.bytesToHex(audit.last_digest, .lower) }, .{}, &output.interface);
-            try output.interface.writeByte('\n');
-            try output.interface.flush();
+            try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .captures = audit.captures, .records = audit.records, .digest = std.fmt.bytesToHex(audit.last_digest, .lower) }, .{}, output);
+            try output.writeByte('\n');
+            try output.flush();
             continue;
         }
         if (cfg.discovery or r.payload.len > (if (cfg.venue == 21 and r.operation == .metadata) hl.max_frame_bytes else @as(usize, 120 * 1024))) return error.RequestCapacity;
@@ -346,9 +359,9 @@ pub fn main(init: std.process.Init) !void {
                 try frames.append(frame_arena.allocator(), hex_frame);
             };
         }
-        try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .healthy = healthy, .depth = payload, .failure = failure, .raw_sequence = raw.sink.durable_sink.next_sequence - 1, .raw_sha256 = std.fmt.bytesToHex(raw.sink.digest, .lower), .capture_bytes = raw.sink.written, .capture_full = raw.sink.full, .capture_failed = raw.sink.failed and !raw.sink.full, .canonical_frames = frames.items }, .{}, &output.interface);
-        try output.interface.writeByte('\n');
-        try output.interface.flush();
+        try std.json.Stringify.value(.{ .schema = 1, .session = cfg.session, .sequence = sequence, .healthy = healthy, .depth = payload, .failure = failure, .raw_sequence = raw.sink.durable_sink.next_sequence - 1, .raw_sha256 = std.fmt.bytesToHex(raw.sink.digest, .lower), .capture_bytes = raw.sink.written, .capture_full = raw.sink.full, .capture_failed = raw.sink.failed and !raw.sink.full, .canonical_frames = frames.items }, .{}, output);
+        try output.writeByte('\n');
+        try output.flush();
     }
 }
 

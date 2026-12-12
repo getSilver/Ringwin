@@ -30,14 +30,19 @@ Parent: [模块地图](../map.md)
 现有策略 Host 和白名单继续生效。此模式从提交日志恢复，`engine.json` 无需配置历史单源
 `recovery_sources`。重启后的可撮合盘口来自新会话。
 
-正式 Linux role 的可信 supervisor 使用 `python/shadow_market_relay.py`，传入 `--engine`、
-`--gateway`、`--worker`（`ringwin-scanner-market`）、`--raw-directory` 和 `--public-books`。
-公开行情配置是两个 scanner worker 配置的 JSON 数组，分别绑定 OKX 和 Hyperliquid 的实际
-品种、元数据和规则。relay 将两条连接的包放入同一接收队列，原始帧按捕获会话存档，
-规范事件经正式 Engine 提交。启动 supervisor 前创建原始捕获目录。
+公共进程使用 `python/shadow_market_relay.py --serve-public --public-socket … --public-books …`。
+可信 supervisor 使用同一入口，传入 `--engine`、`--gateway`、两次 `--market-feed`、
+`--public-socket` 和 `--public-books`。需要现有 Web 转发时，由 supervisor 传入
+`--web-relay-fd`，允许已认证配对变更时加 `--allow-pair-approval`。
+公开行情配置是两个现有公共 worker 配置的 JSON 数组，顺序与 `--market-feed` 一致，
+支持 OKX 现货与 Hyperliquid 永续。公网进程以一条有界队列建立接收顺序，正式
+market-feed role 在各自状态目录按会话持久捕获，规范事件经 Engine 提交。
+重启时 Writer 记录旧会话行情失效。已提交的有序前缀从 Writer 恢复，前次未获 Writer
+确认的原始捕获保留供审计，交易准入等待新会话的合格快照。
 
 撮合模型使用 Gateway 处理订单时的最新已提交盘口和实际进程时钟。当前模型支持主动限价
-IOC，不另加模拟网络延迟。每个盘口的可用深度由该仿真范围内的命令共享。逐档结果通过
+IOC，不另加模拟网络延迟。按交易方向和价格累计的已提交成交从当前可见深度中扣除，
+即使价格暂时移出覆盖范围或 Gateway 重启也保留扣减。逐档结果通过
 原 Gateway 回写 Writer。Engine 的只读 `shadow_market` 返回盘口准入状态，`shadow_order`
 返回 OrderCommand、策略游标、撮合盘口原始引用、逐档成交、费用、账本与提交屏障。
 

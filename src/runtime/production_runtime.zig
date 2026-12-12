@@ -22,7 +22,7 @@ pub const Role = enum { engine, market_feed, execution_gateway, telemetry, contr
 pub const Phase = enum { stopped, starting, ready, recovering, trading, draining, forced_stop, failed };
 pub const RolePhase = enum { stopped, starting, ready, recovering, draining, forced_stop, failed };
 pub const Venue = enum { simulated };
-pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', native_strategy_request = 'T', recover_venue = 'U', query_snapshot = 'X', dispatch_evidence = 'V', dispatch_committed = 'W', take_order_query = 'J', order_query_evidence = 'H', order_confirmation_evidence = 'N', query_committed_order = 'Z', settle_order_query = 'K' };
+pub const Command = enum(u8) { enable_risk = 'A', drain = 'D', stop = 'S', business = 'B', settle = 'L', ingest_canonical = 'I', read_committed = 'C', read_strategy_authority = 'P', mutate_pair_approval = 'Q', native_strategy_request = 'T', recover_venue = 'U', query_snapshot = 'X', dispatch_evidence = 'V', dispatch_committed = 'W', take_order_query = 'J', order_query_evidence = 'H', order_confirmation_evidence = 'N', query_committed_order = 'Z', settle_order_query = 'K', capture_public_market = 'M' };
 pub const Status = enum(u8) { hello = 'H', ready = 'R', risk_enabled = 'A', draining = 'G', stopped = 'T', forced_stop = 'F', failed = 'X', recovery_only = 'V' };
 
 pub const BoundedQueue = struct {
@@ -497,6 +497,17 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                     .market_feed => try @import("production_market_recovery.zig").replay(init, state_dir.?, startup.state_dir, stream),
                     else => return error.InvalidRoleTransition,
                 }
+            },
+            .capture_public_market => {
+                if (role != .market_feed or fixture or draining) return error.InvalidRoleTransition;
+                const storage = try init.gpa.alloc(u8, 5 * 1024 * 1024 + 4);
+                defer init.gpa.free(storage);
+                var input = stream.reader(init.io, storage);
+                var buffer: [4096]u8 = undefined;
+                var output = stream.writer(init.io, &buffer);
+                try @import("scanner_market_node.zig").serveCapture(init, startup.state_dir, &input.interface, &output.interface, true);
+                try output.interface.writeByte('R');
+                try output.interface.flush();
             },
             .read_strategy_authority, .mutate_pair_approval, .native_strategy_request => {
                 const active_engine = if (live_engine) |*current| current else return error.EngineUnavailable;

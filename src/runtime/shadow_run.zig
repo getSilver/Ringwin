@@ -143,6 +143,8 @@ pub const Loaded = struct {
                 if (instrument.rules.version != rule.version) return error.RunManifestMismatch;
                 for (run.public_books) |book| {
                     if (book.instrument != rule.instrument) continue;
+                    if ((book.venue == 1 and instrument.product != .spot) or (book.venue == 21 and instrument.product != .isolated_linear))
+                        return error.RunManifestMismatch;
                     try state.instrument_registry.validateVenueUnits(&assets, book.instrument, book.version, try canonical.Decimal.parse(book.lot), try canonical.Decimal.parse(book.tick));
                 }
                 rule_count += 1;
