@@ -428,7 +428,10 @@ pub const Engine = struct {
         try commitStrategyFact(self.owner, .{ .control_command = command });
         const committed = try self.owner.source();
         if (committed.authority_control_barrier == previous) return error.TradingSafetyGateClosed;
-        return std.json.Stringify.valueAlloc(gpa, .{ .barrier = committed.authoritativeBarrier() }, .{});
+        return std.json.Stringify.valueAlloc(gpa, .{
+            .barrier = committed.authoritativeBarrier(),
+            .trading_authorized = committed.operational_state.effectiveTradingAuthority(),
+        }, .{});
     }
 
     fn bindDynamic(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8, strategy: u128, staging: bool, restoring: bool) ![]u8 {
@@ -957,6 +960,8 @@ pub const Engine = struct {
             return std.json.Stringify.valueAlloc(gpa, .{ .command_ids = ids[0..count] }, .{});
         }
         const ready_strategy = if (self.host) |host| try host.readyStrategy(self.owner) else null;
+        if (self.public_manifest != null and std.mem.eql(u8, request.value.operation, "strategy_instances"))
+            return readStrategyInstances(gpa, try self.owner.source(), ready_strategy, true);
         return readStrategyAuthority(self.owner, gpa, bytes, ready_strategy);
     }
 
@@ -1256,7 +1261,7 @@ pub fn readStrategyAuthority(owner: *const Owner, gpa: std.mem.Allocator, bytes:
     if (request.operation == .strategy_instances) {
         if (request.strategy_identity != null or request.scope_accounts != null or request.identity != null or request.portfolio != null)
             return error.InvalidAuthorityFrame;
-        return readStrategyInstances(gpa, shard, ready_strategy);
+        return readStrategyInstances(gpa, shard, ready_strategy, false);
     }
     const id = request.strategy_identity orelse return error.StrategyIdentityMismatch;
     if (id.len != 32) return error.StrategyIdentityMismatch;
@@ -1286,7 +1291,7 @@ pub fn readStrategyAuthority(owner: *const Owner, gpa: std.mem.Allocator, bytes:
     return strategy_authority.pairTradingList(gpa, shard, identity, request.scope_accounts orelse return error.InvalidAuthorityFrame);
 }
 
-fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingShard, ready_strategy: ?u128) ![]u8 {
+fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingShard, ready_strategy: ?u128, live_shadow: bool) ![]u8 {
     const Instance = struct {
         binding: struct {
             strategy_identity: [32]u8,
@@ -1315,6 +1320,8 @@ fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingSh
                 try inactive.append(arena.allocator(), strategy_authority.pairListEntry(record.request));
             };
         }
+        const authorized = live_shadow and identity == ready_strategy and authority.host_activation_identity != 0 and
+            shard.operational_state.effectiveTradingAuthority();
         var instance: Instance = .{
             .binding = .{
                 .strategy_identity = undefined,
@@ -1322,7 +1329,8 @@ fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingSh
                 .portfolio_identity = undefined,
                 .config_version = authority.strategy_config_version,
             },
-            .status = if (identity == ready_strategy) "Ready" else "Stopped",
+            .status = if (authorized) "Trading" else if (identity == ready_strategy) "Ready" else "Stopped",
+            .trading_authorized = authorized,
             .pair_trading_list = pairs,
             .pair_trading_list_empty = pairs.len == 0,
             .inactive_pair_approvals = inactive.items,
