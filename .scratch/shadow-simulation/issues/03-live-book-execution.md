@@ -41,6 +41,15 @@ Parent: [模块地图](../map.md)
 运行期间 OKX 以提交盘口中点作为现货风险参考价，Hyperliquid 使用实际 `activeAssetCtx` Mark。
 白名单获批且 Host 就绪后，用现有签名控制信封提交 `enable_trading`。
 
+入门档在清单的两个账户分别配置 `fee_schedule`。OKX 普通现货档为 Maker 800 ppm、
+Taker 1,000 ppm，Hyperliquid 永续第 0 档为 Maker 150 ppm、Taker 450 ppm。
+此配置将两项旧固定费金额设为零。初始化生成版本 1 的 `manual-fees.json`，用作
+`engine.json` 的 `strategy_host.manual_fees`。OKX 现货做多买入时扣基础币，退出卖出时
+扣报价币，Hyperliquid 永续扣保证金资产 USDC。模拟 Gateway 按每档成交计费并向上取整到
+原生资产原子单位。费率来源为 [OKX 普通档费表](https://www.okx.com/zh-hans/fees)、
+[OKX 扣费规则](https://www.okx.com/help/trading-fee-rules-faq) 和
+[Hyperliquid 费表](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees)。
+
 公共进程使用 `python/shadow_market_relay.py --serve-public --public-socket … --public-books …`。
 可信 supervisor 使用同一入口，传入 `--engine`、`--gateway`、两次 `--market-feed`、
 `--public-socket` 和 `--public-books`。需要现有 Web 转发时，由 supervisor 传入
@@ -66,6 +75,10 @@ IOC，不另加模拟网络延迟。按交易方向和价格累计的已提交�
   派发列表为空。该次运行装入观察 Host，未生成交易命令。
 - 六个候选的即时盘口样本中，买 OKX 现货、卖 Hyperliquid 永续的毛价差均为负，
   介于 `-6.68` 和 `-3.27` bps。该样本未达到零费用下的正向开仓条件。
+- 入门档 BTC 隔离运行已在 WSL 初始化到 Writer 屏障 `48`，生成的版本 1 费率表与清单一致。
+  项目经济模型对新的六候选公开报价样本计算了开仓手续费，样本的即期价差扣开仓费后均为负。
+  以实际捕获的 BTC 双腿规范盘口和版本 1 费率复跑项目评估器，6 个候选方向／模式都返回
+  `evaluation_inputs_missing`，生成 0 个计划。当前本地缺少与该运行时钟和配对匹配的历史校准案例。
 
 - 在 WSL 上通过现有 `verify_scanner_shadow_depth.py --recover` 对接 OKX、Hyperliquid 生产公共端点，
   核对 BTC 和 ETH 的双腿真实行情、两源重连及 RawIngress 重放。OKX 增量核对捕获到被跳过更新
@@ -80,5 +93,5 @@ IOC，不另加模拟网络延迟。按交易方向和价格累计的已提交�
 - 复跑 02 的确定性隔离链路，派发屏障 `97`，12 条回报提交到 `139`，两笔订单重启查询一致。
   该探针之后的普通 Writer 负向检查在基线与本次构建均停在 `InstrumentRulesInactive`，
   未产生新的普通 Writer 拒收证据。
-- 待接入可发单的真实策略包和对应费率、触发配置，再用自然触发的两腿订单核对策略盘口、
+- 待接入项目跨所策略的可执行 Host 入口和该配对有效的历史校准案例，再用自然触发的两腿订单核对策略盘口、
   撮合盘口、部分成交和撤余量、隔离账本以及重启查询。

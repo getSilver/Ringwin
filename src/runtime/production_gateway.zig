@@ -376,7 +376,13 @@ pub const GatewayRole = struct {
         };
         if (adapter.live_ioc) {
             adapter.live_clock = self.io;
-            adapter.max_book_age_ns = self.shadow.?.parsed.value.max_book_age_ns;
+            const run = self.shadow.?.parsed.value;
+            adapter.max_book_age_ns = run.max_book_age_ns;
+            for (run.accounts) |account| {
+                if (account.identity != config.exchange_account) continue;
+                if (account.fee_schedule) |fees| adapter.live_taker_ppm = fees.taker_ppm;
+                break;
+            }
         }
         const interface = adapter.adapter();
         try interface.start(config);

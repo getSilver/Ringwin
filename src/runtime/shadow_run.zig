@@ -28,6 +28,11 @@ pub const RunManifest = struct {
         portfolio_opening_atoms: i128,
         risk_budget_atoms: i128,
         rules: []const Rule,
+        fee_schedule: ?FeeSchedule = null,
+    };
+    pub const FeeSchedule = struct {
+        maker_ppm: u32,
+        taker_ppm: u32,
     };
     pub const Rule = struct { instrument: u128, version: u64 };
     pub const PublicBook = struct {
@@ -89,6 +94,11 @@ pub const Loaded = struct {
                 account.opening_balance_atoms <= 0 or account.portfolio_opening_atoms <= 0 or
                 account.portfolio_opening_atoms > account.opening_balance_atoms or account.risk_budget_atoms <= 0 or account.rules.len == 0)
                 return error.InvalidRunManifest;
+            if ((account.fee_schedule == null) != (run.accounts[0].fee_schedule == null)) return error.InvalidRunManifest;
+            if (account.fee_schedule) |fees| {
+                if (run.execution_model != .live_book_ioc_v1 or fees.maker_ppm > 1_000_000 or fees.taker_ppm > 1_000_000 or
+                    run.ioc_fee_atoms != 0 or run.reducing_ioc_rebate_atoms != 0) return error.InvalidRunManifest;
+            }
             for (run.accounts[0..index]) |prior| if (prior.identity == account.identity) return error.InvalidRunManifest;
             for (account.rules, 0..) |rule, rule_index| {
                 if (rule.instrument == 0 or rule.version == 0) return error.InvalidRunManifest;
@@ -141,6 +151,8 @@ pub const Loaded = struct {
                 if (deployment.owner(account.identity, rule.instrument) != domain.identity) return error.RunManifestMismatch;
                 const instrument = shard.pairInstrument(account.identity, rule.instrument) orelse return error.RunManifestMismatch;
                 if (instrument.rules.version != rule.version) return error.RunManifestMismatch;
+                if (account.fee_schedule) |fees|
+                    if (instrument.margin.fee_ppm != fees.taker_ppm) return error.RunManifestMismatch;
                 for (run.public_books) |book| {
                     if (book.instrument != rule.instrument) continue;
                     if ((book.venue == 1 and instrument.product != .spot) or (book.venue == 21 and instrument.product != .isolated_linear))

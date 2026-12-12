@@ -87,6 +87,7 @@ pub fn provision(init: std.process.Init, dir: std.Io.Dir, owner: *writer.Owner, 
             .instrument = rule.instrument,
             .native_settlement_atoms = true,
             .price_tick_atoms = tick,
+            .fee_ppm = if (account.fee_schedule) |fees| fees.taker_ppm else 750,
         } });
         try commit(owner, account.identity, .{ .account_configuration = .{ .exchange_account_identity = account.identity, .settlement_asset = account.settlement_asset } });
         try commit(owner, account.identity, .{ .exchange_balance = .{ .cash_atoms = account.opening_balance_atoms } });
@@ -159,4 +160,37 @@ pub fn provision(init: std.process.Init, dir: std.Io.Dir, owner: *writer.Owner, 
         .kind = .start_recovery,
     } });
     try commit(owner, null, .recovery_completed);
+    if (run.accounts[0].fee_schedule != null and run.accounts[1].fee_schedule != null)
+        try writeOpeningFees(init.io, dir, run, opening.base_asset);
+}
+
+fn writeOpeningFees(io: std.Io, dir: std.Io.Dir, run: shadow.RunManifest, base_asset: u64) !void {
+    const Row = struct {
+        venue: []const u8,
+        account: []const u8,
+        product: []const u8,
+        fee_asset: []const u8,
+        maker_percent: []const u8,
+        taker_percent: []const u8,
+    };
+    var rows: [2]Row = undefined;
+    var strings: [2][5][40]u8 = undefined;
+    for (run.accounts, &rows, &strings) |account, *row, *storage| {
+        const fees = account.fee_schedule.?;
+        const spot = account.venue == 1;
+        row.* = .{
+            .venue = try std.fmt.bufPrint(&storage[0], "{d}", .{account.venue}),
+            .account = try std.fmt.bufPrint(&storage[1], "{d}", .{account.identity}),
+            .product = if (spot) "spot" else "linear",
+            .fee_asset = try std.fmt.bufPrint(&storage[2], "{d}", .{if (spot) base_asset else account.settlement_asset}),
+            .maker_percent = try std.fmt.bufPrint(&storage[3], "{d}.{d:0>4}", .{ fees.maker_ppm / 10_000, fees.maker_ppm % 10_000 }),
+            .taker_percent = try std.fmt.bufPrint(&storage[4], "{d}.{d:0>4}", .{ fees.taker_ppm / 10_000, fees.taker_ppm % 10_000 }),
+        };
+    }
+    const file = try dir.createFile(io, "manual-fees.json", .{ .exclusive = true });
+    defer file.close(io);
+    var buffer: [1024]u8 = undefined;
+    var output = file.writer(io, &buffer);
+    try std.json.Stringify.value(.{ .schema = "manual_fee_schedules_v1", .version = "1", .revisions = .{rows} }, .{}, &output.interface);
+    try output.interface.flush();
 }

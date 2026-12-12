@@ -272,14 +272,24 @@ class EvaluationInputs:
             raise b.Rejected("fees_scope")
         if current_fees is not None:
             asset_ids = tuple(fee.fee_asset for fee in current_fees)
-            if (tuple(fee.fee_asset for fee in case["entry_fees"]) != asset_ids
-                    or any(tuple(leg.exit_fee.fee_asset for leg in scenario.entry.legs) != asset_ids
-                           for scenario in case["scenarios"] if scenario.entry.legs)):
+            if tuple(fee.fee_asset for fee in case["entry_fees"]) != asset_ids:
                 raise b.Rejected("fees_asset_evidence_missing")
-            case = dict(case, entry_fees=current_fees, scenarios=tuple(
-                replace(scenario, entry=replace(scenario.entry, legs=tuple(
-                    replace(leg, exit_fee=current_fees[i]) for i, leg in enumerate(scenario.entry.legs))))
-                for scenario in case["scenarios"]))
+            scenarios = []
+            for scenario in case["scenarios"]:
+                exit_legs = []
+                for i, leg in enumerate(scenario.entry.legs):
+                    opening_fee = current_fees[i]
+                    exit_asset = leg.exit_fee.fee_asset
+                    observation = legs[i]
+                    spot_buy = (i == 0) == (direction == 1)
+                    okx_spot_exit = (observation.venue == 1 and observation.kind == "spot" and spot_buy
+                                     and opening_fee.fee_asset == observation.rules.base_asset
+                                     and exit_asset == observation.rules.quote_asset)
+                    if exit_asset != opening_fee.fee_asset and not okx_spot_exit:
+                        raise b.Rejected("fees_asset_evidence_missing")
+                    exit_legs.append(replace(leg, exit_fee=replace(opening_fee, fee_asset=exit_asset)))
+                scenarios.append(replace(scenario, entry=replace(scenario.entry, legs=tuple(exit_legs))))
+            case = dict(case, entry_fees=current_fees, scenarios=tuple(scenarios))
         occupied, end = 0, min(package_end, case["funds_valid_until_ns"], case["risk_valid_until_ns"],
                                case["calibration"].valid_until_ns)
         target = e.strategy_units(tuple(o.rules for o in legs), policy.base_asset, policy.quote_asset)

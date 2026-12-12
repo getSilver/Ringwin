@@ -69,6 +69,7 @@ pub const SimulatedVenue = struct {
     fact_stream: canonical.StreamIdentity = 1,
     unknown_order: ?canonical.OrderIdentity = null,
     ioc_fee_atoms: ?i128 = null,
+    live_taker_ppm: ?u32 = null,
     reducing_ioc_rebate_atoms: i128 = 0,
     order_observer: ?OrderObserver = null,
     live_ioc: bool = false,
@@ -419,7 +420,27 @@ pub const SimulatedVenue = struct {
             const before = quantity.lots - remaining;
             remaining -= lots;
             const cumulative = quantity.lots - remaining;
-            const fee = prorate(command.fee_atoms, cumulative, quantity.lots) - prorate(command.fee_atoms, before, quantity.lots);
+            const fee = if (self.live_taker_ppm) |ppm| accountFillFee: {
+                const rules = instrument.rules;
+                const pays_base = binding.venue == 1 and instrument.product == .spot and command.side == .buy;
+                const asset = if (pays_base) rules.base_asset else rules.settlement_asset;
+                const unit_atoms: i128 = if (pays_base)
+                    try (canonical.Decimal{ .coefficient = 1, .scale = 0 }).exactAtoms(self.asset_definitions.get(asset).?.definition.atomic_scale)
+                else
+                    level.ticks * instrument.margin.price_tick_atoms;
+                const numerator = @as(i512, lots) * rules.quantity_numerator * unit_atoms * ppm;
+                const denominator = @as(i512, rules.quantity_denominator) * 1_000_000;
+                break :accountFillFee canonical.AssetAmount{
+                    .asset = asset,
+                    .atoms = std.math.cast(i128, @divTrunc(numerator + denominator - 1, denominator)) orelse return error.FeeOverflow,
+                };
+            } else if (command.fee_asset) |asset|
+                canonical.AssetAmount{
+                    .asset = asset,
+                    .atoms = prorate(command.fee_atoms, cumulative, quantity.lots) - prorate(command.fee_atoms, before, quantity.lots),
+                }
+            else
+                null;
             const rebate = prorate(command.rebate_atoms, cumulative, quantity.lots) - prorate(command.rebate_atoms, before, quantity.lots);
             try self.appendMarketReceipt(batch, binding, book_sequence, .{ .fill = .{
                 .identity = self.next_event_identity,
@@ -432,7 +453,7 @@ pub const SimulatedVenue = struct {
                 .side = command.side,
                 .quantity = .{ .instrument = quantity.instrument, .rules_version = quantity.rules_version, .lots = lots },
                 .price = .{ .instrument = limit.instrument, .rules_version = limit.rules_version, .ticks = level.ticks },
-                .fee = if (command.fee_asset) |asset| .{ .asset = asset, .atoms = fee } else null,
+                .fee = fee,
                 .rebate = if (command.rebate_asset) |asset| .{ .asset = asset, .atoms = rebate } else null,
                 .liquidity = .taker,
             } });
