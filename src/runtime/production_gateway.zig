@@ -9,7 +9,8 @@ const durable = @import("../persistence/durable_store.zig");
 const execution = @import("../execution/execution_gateway.zig");
 const venue = @import("../execution/venue_adapter.zig");
 const shard_event = @import("../trading/trading_shard_event.zig");
-const SimulatedVenue = @import("../adapters/simulated/simulated_venue.zig").SimulatedVenue;
+const simulated = @import("../adapters/simulated/simulated_venue.zig");
+const SimulatedVenue = simulated.SimulatedVenue;
 const okx = @import("../adapters/okx/okx_venue_adapter.zig");
 const okx_order = @import("../adapters/okx/okx_order_entry.zig");
 const okx_auth = @import("../adapters/okx/okx_rest_auth.zig");
@@ -46,6 +47,9 @@ pub const GatewayRole = struct {
     fixture_credentials: ?okx_auth.Credentials,
     shadow: ?shadow_run.Loaded,
     io: std.Io,
+    started_at: u64,
+    started_at_utc: u64,
+    liquidity: [2]?simulated.Liquidity,
 
     pub fn open(init: std.process.Init, dir: std.Io.Dir, path: []const u8) !?*GatewayRole {
         var buffer: [1024]u8 = undefined;
@@ -75,6 +79,9 @@ pub const GatewayRole = struct {
         role.ioc_fee_atoms = if (shadow) |manifest| manifest.parsed.value.ioc_fee_atoms else parsed.value.ioc_fee_atoms;
         role.reducing_ioc_rebate_atoms = if (shadow) |manifest| manifest.parsed.value.reducing_ioc_rebate_atoms else parsed.value.reducing_ioc_rebate_atoms;
         role.io = init.io;
+        role.started_at = @intCast(std.Io.Clock.awake.now(init.io).nanoseconds);
+        role.started_at_utc = @intCast(std.Io.Clock.real.now(init.io).nanoseconds);
+        role.liquidity = @splat(null);
         role.wire_capture = if (parsed.value.okx_wire_capture) |capture| .{
             .symbol = capture.symbol,
             .rules = .{
@@ -201,6 +208,8 @@ pub const GatewayRole = struct {
         adapter.next_event_identity = @max(adapter.next_event_identity, try std.math.add(u64, member.ingress_sequence, 1));
         trace.record(io, "gateway_route_authority", route_start, source.command.command_id);
         const monotonic = self.setReceiptTimes(io, index);
+        adapter.liquidity = self.liveLiquidity(member, adapter, monotonic, adapter.receipt_times.receive_utc_ns.?);
+        defer adapter.liquidity = null;
         const first_sequence = adapter.next_event_identity;
         const result = self.gateway.sendCommittedSimulation(source, monotonic) catch |err|
             return self.dispatchUnknown(adapter, source, first_sequence, err);
@@ -211,6 +220,42 @@ pub const GatewayRole = struct {
             if (record.event == .fill) record.event.fill.venue_fill_time_utc_ns = adapter.receipt_times.source_utc_ns;
         }
         return batch;
+    }
+
+    fn liveLiquidity(self: *GatewayRole, member: *const writer.SimulationDispatchEvidence, adapter: *SimulatedVenue, now: u64, utc: u64) ?*simulated.Liquidity {
+        const manifest = self.shadow orelse return null;
+        const run = manifest.parsed.value;
+        const book = member.book orelse return null;
+        const envelope = book.envelope;
+        const received = envelope.times.monotonic_ns orelse return null;
+        const source_time = envelope.times.source_utc_ns orelse return null;
+        if (received < self.started_at or received > now or now - received > run.max_book_age_ns or
+            source_time < self.started_at_utc or source_time > utc or utc - source_time > run.max_book_age_ns or
+            book.snapshot.depth == null or book.snapshot.best_bid.rules_version != member.source.instrument.rules.version) return null;
+        for (run.public_books, 0..) |scope, index| {
+            if (scope.venue != member.venue or envelope.venue != scope.venue or
+                scope.instrument != member.source.command.instrument or book.snapshot.instrument != scope.instrument or
+                envelope.identity.stream != scope.stream or scope.version != book.snapshot.best_bid.rules_version) continue;
+            adapter.minimum_lots = scope.minimum_lots;
+            adapter.minimum_notional_atoms = scope.minimum_notional_atoms;
+            const slot = &self.liquidity[index];
+            if (slot.*) |*prior| {
+                const previous = prior.book.envelope;
+                if (envelope.identity.sequence < previous.identity.sequence) return null;
+                if (envelope.identity.sequence == previous.identity.sequence or
+                    (previous.adapter_session == envelope.adapter_session and previous.source_stream == envelope.source_stream and
+                        previous.source_sequence == envelope.source_sequence)) return prior;
+                if (source_time < previous.times.source_utc_ns.?) return null;
+                if (source_time == previous.times.source_utc_ns.? and
+                    std.meta.eql(prior.book.snapshot.depth.?.bids, book.snapshot.depth.?.bids) and
+                    std.meta.eql(prior.book.snapshot.depth.?.asks, book.snapshot.depth.?.asks)) return prior;
+                prior.update(book);
+                return prior;
+            }
+            slot.* = simulated.Liquidity.init(book);
+            return &slot.*.?;
+        }
+        return null;
     }
 
     fn dispatchUnknown(self: *GatewayRole, adapter: *SimulatedVenue, source: *const execution.CommittedCommand, first_sequence: u64, cause: anyerror) !canonical.AdapterOutputBatch {
@@ -309,11 +354,16 @@ pub const GatewayRole = struct {
             .fact_stream = if (self.shadow) |manifest| try manifest.parsed.value.factStream(config.exchange_account) else 1,
             .ioc_fee_atoms = self.ioc_fee_atoms,
             .reducing_ioc_rebate_atoms = self.reducing_ioc_rebate_atoms,
+            .live_ioc = if (self.shadow) |manifest| manifest.parsed.value.execution_model == .live_book_ioc_v1 else false,
             .order_observer = if (config.venue == 1 and self.wire_capture != null) .{
                 .context = self,
                 .observe = captureOrder,
             } else null,
         };
+        if (adapter.live_ioc) {
+            adapter.live_clock = self.io;
+            adapter.max_book_age_ns = self.shadow.?.parsed.value.max_book_age_ns;
+        }
         const interface = adapter.adapter();
         try interface.start(config);
         try self.gateway.add(.{

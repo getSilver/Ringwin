@@ -13,7 +13,9 @@ pub const RunManifest = struct {
     strategy_instance: u128,
     strategy_manifest_sha256: []const u8,
     input_dataset: []const u8,
-    execution_model: enum { deterministic_ioc_at_limit_v1 },
+    execution_model: enum { deterministic_ioc_at_limit_v1, live_book_ioc_v1 },
+    public_books: []const PublicBook = &.{},
+    max_book_age_ns: u64 = 0,
     accounts: []const Account,
     ioc_fee_atoms: i128,
     reducing_ioc_rebate_atoms: i128,
@@ -28,6 +30,17 @@ pub const RunManifest = struct {
         rules: []const Rule,
     };
     pub const Rule = struct { instrument: u128, version: u64 };
+    pub const PublicBook = struct {
+        venue: u64,
+        instrument: u128,
+        version: u64,
+        stream: u64,
+        symbol: []const u8,
+        lot: []const u8,
+        tick: []const u8,
+        minimum_lots: u64,
+        minimum_notional_atoms: u64 = 0,
+    };
 
     pub fn decisionStream(self: RunManifest) u64 {
         return streams.decision(self.simulation_run_identity);
@@ -82,6 +95,23 @@ pub const Loaded = struct {
                 for (account.rules[0..rule_index]) |prior| if (prior.instrument == rule.instrument) return error.InvalidRunManifest;
             }
         }
+        switch (run.execution_model) {
+            .deterministic_ioc_at_limit_v1 => if (run.public_books.len != 0 or run.max_book_age_ns != 0)
+                return error.InvalidRunManifest,
+            .live_book_ioc_v1 => {
+                if (run.public_books.len != 2 or run.max_book_age_ns == 0) return error.InvalidRunManifest;
+                for (run.public_books, 0..) |book, index| {
+                    if ((book.venue != 1 and book.venue != 21) or book.stream == 0 or book.symbol.len == 0 or book.minimum_lots == 0)
+                        return error.InvalidRunManifest;
+                    for (run.accounts) |account| {
+                        if (run.permitsRoute(run.portfolio, account.identity, book.venue, book.instrument, book.version)) break;
+                    } else return error.InvalidRunManifest;
+                    for (run.public_books[0..index]) |prior| {
+                        if (prior.instrument == book.instrument or prior.stream == book.stream) return error.InvalidRunManifest;
+                    }
+                }
+            },
+        }
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
         return .{
@@ -100,6 +130,7 @@ pub const Loaded = struct {
             deployment.account_count != run.accounts.len or shard.strategyAuthority(run.strategy_instance).portfolio_identity != run.portfolio)
             return error.RunManifestMismatch;
         var rule_count: usize = 0;
+        const assets = shard.activatedAssets();
         for (run.accounts, deployment.accounts[0..deployment.account_count]) |account, deployed| {
             const state = shard.accountState(account.identity) orelse return error.RunManifestMismatch;
             if (deployed.identity != account.identity or deployed.environment != .simulation or deployed.venue != account.venue or
@@ -110,6 +141,10 @@ pub const Loaded = struct {
                 if (deployment.owner(account.identity, rule.instrument) != domain.identity) return error.RunManifestMismatch;
                 const instrument = shard.pairInstrument(account.identity, rule.instrument) orelse return error.RunManifestMismatch;
                 if (instrument.rules.version != rule.version) return error.RunManifestMismatch;
+                for (run.public_books) |book| {
+                    if (book.instrument != rule.instrument) continue;
+                    try state.instrument_registry.validateVenueUnits(&assets, book.instrument, book.version, try canonical.Decimal.parse(book.lot), try canonical.Decimal.parse(book.tick));
+                }
                 rule_count += 1;
             }
         }

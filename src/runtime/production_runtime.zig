@@ -334,8 +334,11 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
     defer stream.close(init.io);
     active_socket.store(stream.socket.handle, .seq_cst);
     try verifyController(stream, fixture, parent);
+    if (live_engine) |*engine_| {
+        if (engine_.public_book_age_ns != 0) engine_.startHost(init, generation);
+    }
     try writeStatus(&stream, init.io, .hello);
-    try writeStatus(&stream, init.io, if (live_engine != null) .recovery_only else .ready);
+    try writeStatus(&stream, init.io, if (live_engine != null and live_engine.?.public_book_age_ns == 0) .recovery_only else .ready);
 
     var draining = false;
     var drain_deadline: ?i96 = null;
@@ -520,7 +523,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 try output.interface.flush();
             },
             .ingest_canonical, .read_committed => {
-                const active_engine = live_engine orelse return error.EngineUnavailable;
+                const active_engine = if (live_engine) |*current| current else return error.EngineUnavailable;
                 var frame: [production_engine.max_record_bytes]u8 = undefined;
                 const result: decision_writer.CommittedRecord = if (command == .ingest_canonical) blk: {
                     if (draining or active_engine.owner.ingressRecoveryPending()) return error.VenueRecoveryIncomplete;
@@ -528,7 +531,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                     if (size == 0 or size > production_engine.max_input_bytes) return error.InvalidCanonicalFrame;
                     try readExact(&stream, init.io, frame[0..size]);
                     const writer_start = trace.stamp(init.io);
-                    const committed = try production_engine.ingest(active_engine.owner, frame[0..size]);
+                    const committed = try active_engine.ingestFrame(frame[0..size]);
                     trace.record(init.io, "engine_canonical_commit", writer_start, size);
                     break :blk .{ .cursor = committed };
                 } else try active_engine.owner.nextCommittedRecord(try readFrameInt(&stream, init.io, u64), &frame);
@@ -560,7 +563,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 try output.interface.flush();
             },
             .dispatch_evidence => {
-                const active_engine = live_engine orelse return error.EngineUnavailable;
+                const active_engine = if (live_engine) |*current| current else return error.EngineUnavailable;
                 if (draining) return error.InvalidRoleTransition;
                 var ids: [canonical.max_order_commands_per_batch]u64 = undefined;
                 const count = try readFrameInt(&stream, init.io, u8);
@@ -568,7 +571,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 for (ids[0..count]) |*id| id.* = try readFrameInt(&stream, init.io, u64);
                 var storage: [decision_writer.max_dispatch_handoff_bytes]u8 = undefined;
                 const encode_start = trace.stamp(init.io);
-                const bytes = try active_engine.owner.committedSimulationDispatch(ids[0..count], &storage);
+                const bytes = try active_engine.dispatchEvidence(ids[0..count], &storage);
                 trace.record(init.io, "dispatch_evidence_encode", encode_start, bytes.len);
                 var output = stream.writer(init.io, &.{});
                 try output.interface.writeInt(u32, @intCast(bytes.len), .little);

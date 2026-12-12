@@ -14,6 +14,8 @@ const control = @import("control_channel.zig");
 const pair = @import("../trading/pair_trading_authorization.zig");
 const shadow_stream = @import("../model/shadow_stream.zig");
 const shadow_run = @import("shadow_run.zig");
+const canonical = @import("../model/canonical_event.zig");
+const LiveBook = @import("../adapters/simulated/simulated_venue.zig").LiveBook;
 const HostRevocationReason = @import("../trading/trading_shard_event.zig").HostRevocationReason;
 
 pub const max_input_bytes = codec.max_encoded_len - 1;
@@ -47,6 +49,11 @@ pub const Engine = struct {
     recovered_sources: u32 = 0,
     config: std.json.Parsed(Config),
     shadow_strategy_manifest: ?[32]u8 = null,
+    public_manifest: ?shadow_run.Loaded = null,
+    public_book_age_ns: u64 = 0,
+    latest_public: [2]?canonical.EventEnvelope = @splat(null),
+    latest_depth: [2]?canonical.EventEnvelope = @splat(null),
+    newest_receive: u64 = 0,
     host: ?*strategy_host.Host = null,
     native: ?*NativeAuthority = null,
     dynamic: std.ArrayList(*dynamic_strategy.Process) = .empty,
@@ -74,7 +81,6 @@ pub const Engine = struct {
         errdefer parsed.deinit();
         const config = parsed.value;
         if (config.decision_stream == 0 or config.deployment_digest.len != 64 or
-            ((config.strategy_host != null or config.native_strategy != null) and config.recovery_sources.len == 0) or
             (config.strategy_host != null and config.native_strategy != null))
             return error.InvalidEngineConfiguration;
         var digest: [32]u8 = undefined;
@@ -89,24 +95,37 @@ pub const Engine = struct {
         errdefer init.gpa.destroy(owner);
         try recover(owner, file_store.interface(), init.io, config.decision_stream, digest);
         var shadow_strategy_manifest: ?[32]u8 = null;
+        var public_manifest: ?shadow_run.Loaded = null;
+        errdefer if (public_manifest) |manifest| manifest.parsed.deinit();
+        var public_book_age_ns: u64 = 0;
         if (shadow_stream.decisionRun(config.decision_stream) != null) {
             const manifest = try shadow_run.Loaded.read(init, dir);
-            defer manifest.parsed.deinit();
+            defer if (public_manifest == null) manifest.parsed.deinit();
             const shard = try owner.source();
             try manifest.validateDeployment(shard);
             try manifest.verifyOpeningFacts(owner);
             if (config.native_strategy != null) return error.InvalidEngineConfiguration;
             shadow_strategy_manifest = manifest.strategy_digest;
+            if (manifest.parsed.value.execution_model == .live_book_ioc_v1) {
+                if (config.recovery_sources.len != 0 or config.strategy_host == null) return error.InvalidEngineConfiguration;
+                public_manifest = manifest;
+                public_book_age_ns = manifest.parsed.value.max_book_age_ns;
+                try owner.completeIngressRecovery();
+            }
             const strategy = manifest.parsed.value.strategy_instance;
             if (!shard.pairTradingScopeBound(strategy))
                 try commitStrategyFact(owner, .{ .pair_trading_scope_bound = strategy });
         }
+        if (public_book_age_ns == 0 and (config.strategy_host != null or config.native_strategy != null) and config.recovery_sources.len == 0)
+            return error.InvalidEngineConfiguration;
         try revokeHosts(owner);
         var engine: Engine = .{
             .owner = owner,
             .file_store = file_store,
             .config = parsed,
             .shadow_strategy_manifest = shadow_strategy_manifest,
+            .public_manifest = public_manifest,
+            .public_book_age_ns = public_book_age_ns,
         };
         for (config.recovery_sources) |source| {
             if (!source.valid() or engine.source_count == engine.sources.len) return error.InvalidEngineConfiguration;
@@ -153,6 +172,88 @@ pub const Engine = struct {
             engine.native = authority;
         }
         return engine;
+    }
+
+    pub fn ingestFrame(self: *Engine, frame: []const u8) !u64 {
+        var record = try codec.decode(frame);
+        if (self.public_book_age_ns == 0 or record.envelope.scope != .instrument) {
+            try commitCanonical(self.owner, record);
+            return (try self.owner.source()).authoritativeBarrier();
+        }
+        const envelope = &record.envelope;
+        const raw = envelope.raw_evidence;
+        const received = envelope.times.monotonic_ns orelse return error.InvalidPublicBookFrame;
+        if (received < self.newest_receive or envelope.identity.stream != envelope.adapter_session or
+            raw.sequence == 0 or raw.stream != envelope.adapter_session or std.mem.allEqual(u8, &raw.digest, 0)) return error.InvalidPublicBookFrame;
+        for (self.public_manifest.?.parsed.value.public_books, 0..) |scope, index| {
+            if (envelope.venue != scope.venue or envelope.instrument != scope.instrument) continue;
+            const instrument = switch (record.event) {
+                .instrument_definition_observed => |definition| definition.instrument,
+                .market_data_health_changed => |health| health.instrument,
+                .l2_book_snapshot => |book| book.instrument,
+                .l2_book_delta => |book| book.instrument,
+                else => return error.InvalidPublicBookFrame,
+            };
+            if (instrument != scope.instrument) return error.InvalidPublicBookFrame;
+            if (self.latest_public[index]) |previous| {
+                if (envelope.adapter_session == previous.adapter_session) {
+                    if (envelope.identity.sequence != previous.identity.sequence + 1 or raw.sequence < previous.raw_evidence.sequence)
+                        return error.InvalidPublicBookFrame;
+                } else self.latest_depth[index] = null;
+            }
+            const shard = try self.owner.source();
+            const market = shard.canonical_market.get(instrument);
+            const version: ?u64 = switch (record.event) {
+                .instrument_definition_observed => |definition| definition.rules_version,
+                .l2_book_snapshot => |book| book.best_bid.rules_version,
+                .l2_book_delta => |book| book.best_bid.rules_version,
+                else => null,
+            };
+            self.latest_public[index] = envelope.*;
+            self.newest_receive = received;
+            envelope.identity = .{ .stream = scope.stream, .sequence = shard.authoritativeBarrier() + 1 };
+            if (version != null and version != scope.version) {
+                self.latest_depth[index] = null;
+                if (market == null) return shard.authoritativeBarrier();
+                record.event = .{ .market_data_health_changed = .{ .instrument = instrument, .health = .gap } };
+                envelope.event_type = @intFromEnum(canonical.eventType(record.event));
+            }
+            if (record.event == .market_data_health_changed and market == null) return shard.authoritativeBarrier();
+            try commitCanonical(self.owner, record);
+            switch (record.event) {
+                .l2_book_snapshot, .l2_book_delta => self.latest_depth[index] = envelope.*,
+                .market_data_health_changed => |health| if (health.health != .healthy) {
+                    self.latest_depth[index] = null;
+                },
+                else => {},
+            }
+            return (try self.owner.source()).authoritativeBarrier();
+        }
+        return error.PublicBookOutsideRunManifest;
+    }
+
+    fn currentBooks(self: *const Engine) ![2]?LiveBook {
+        var books: [2]?LiveBook = @splat(null);
+        if (self.public_book_age_ns == 0) return books;
+        const shard = try self.owner.source();
+        const now: u64 = @intCast(std.Io.Clock.awake.now(self.owner.io).nanoseconds);
+        const utc: u64 = @intCast(std.Io.Clock.real.now(self.owner.io).nanoseconds);
+        for (self.public_manifest.?.parsed.value.public_books, 0..) |scope, index| {
+            const entry = shard.canonical_market.get(scope.instrument) orelse continue;
+            if (!entry.depthAvailable() or entry.active_rules_version != scope.version) continue;
+            const envelope = self.latest_depth[index] orelse continue;
+            const received = envelope.times.monotonic_ns orelse continue;
+            const source_time = envelope.times.source_utc_ns orelse continue;
+            if (received > now or now - received > self.public_book_age_ns or source_time > utc or utc - source_time > self.public_book_age_ns)
+                continue;
+            books[index] = .{ .snapshot = entry.last_book.?, .envelope = envelope };
+        }
+        return books;
+    }
+
+    pub fn dispatchEvidence(self: *Engine, ids: []const u64, storage: []u8) ![]const u8 {
+        const books = try self.currentBooks();
+        return self.owner.committedSimulationDispatch(ids, if (books[0] != null and books[1] != null) &books else &.{}, storage);
     }
 
     fn commitStrategyFact(context: *anyopaque, payload: trading.CorePayload) !void {
@@ -723,11 +824,44 @@ pub const Engine = struct {
     }
 
     pub fn readAuthority(self: *const Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+        const Selector = struct { operation: []const u8 };
+        const request = try std.json.parseFromSlice(Selector, gpa, bytes, .{ .ignore_unknown_fields = true });
+        defer request.deinit();
+        if (std.mem.eql(u8, request.value.operation, "shadow_market")) {
+            if (self.public_book_age_ns == 0) return error.LiveBookRunRequired;
+            const books = try self.currentBooks();
+            return std.json.Stringify.valueAlloc(gpa, .{
+                .barrier = (try self.owner.source()).authoritativeBarrier(),
+                .scope = self.public_manifest.?.parsed.value.public_books,
+                .books = books,
+                .status = if (books[0] != null and books[1] != null) "ready" else "awaiting_fresh_depth",
+            }, .{ .emit_nonportable_numbers_as_strings = true });
+        }
+        if (std.mem.eql(u8, request.value.operation, "shadow_dispatch")) {
+            if (self.public_book_age_ns == 0) return error.LiveBookRunRequired;
+            const shard = try self.owner.source();
+            var ids: [canonical.max_order_commands_per_batch]u64 = undefined;
+            var count: usize = 0;
+            for (shard.oms.command_history[0..shard.oms.command_history_count]) |command| {
+                const order = shard.oms.orderById(command.order_id) orelse continue;
+                if (order.revision != command.revision or order.dispatch_submitted) continue;
+                if (order.state != switch (command.operation) {
+                    .place => trading.oms.OrderState.pending_submit,
+                    .amend => trading.oms.OrderState.pending_amend,
+                    .cancel => trading.oms.OrderState.pending_cancel,
+                }) continue;
+                ids[count] = command.command_id;
+                count += 1;
+                if (count == ids.len) break;
+            }
+            return std.json.Stringify.valueAlloc(gpa, .{ .command_ids = ids[0..count] }, .{});
+        }
         const ready_strategy = if (self.host) |host| try host.readyStrategy(self.owner) else null;
         return readStrategyAuthority(self.owner, gpa, bytes, ready_strategy);
     }
 
     pub fn close(self: Engine, init: std.process.Init) void {
+        if (self.public_manifest) |manifest| manifest.parsed.deinit();
         if (self.host) |host| host.close(init);
         for (self.dynamic.items) |process| process.close();
         init.gpa.free(self.dynamic.allocatedSlice());
@@ -1017,7 +1151,7 @@ pub fn readStrategyAuthority(owner: *const Owner, gpa: std.mem.Allocator, bytes:
     if (request.operation == .shadow_order) {
         if (request.strategy_identity != null or request.scope_accounts != null or request.portfolio != null) return error.InvalidAuthorityFrame;
         const order = std.math.cast(u64, request.identity orelse return error.InvalidAuthorityFrame) orelse return error.InvalidAuthorityFrame;
-        return @import("production_cycle_projection.zig").shadowOrder(gpa, shard, order);
+        return @import("production_cycle_projection.zig").shadowOrder(gpa, owner, order);
     }
     if (request.operation == .strategy_instances) {
         if (request.strategy_identity != null or request.scope_accounts != null or request.identity != null or request.portfolio != null)

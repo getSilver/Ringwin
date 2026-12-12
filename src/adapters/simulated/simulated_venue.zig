@@ -16,6 +16,40 @@ const Binding = struct {
     adapter_session: canonical.AdapterSessionIdentity,
 };
 
+pub const LiveBook = struct {
+    snapshot: canonical.L2BookSnapshot,
+    envelope: canonical.EventEnvelope,
+};
+
+pub const Liquidity = struct {
+    book: LiveBook,
+    depth: canonical.BookDepth,
+
+    pub fn init(book: LiveBook) Liquidity {
+        return .{ .book = book, .depth = book.snapshot.depth.? };
+    }
+
+    pub fn update(self: *Liquidity, book: LiveBook) void {
+        var next = init(book);
+        const previous = self.book.snapshot.depth.?;
+        carryConsumption(&next.depth.bids, &self.depth.bids, &previous.bids);
+        carryConsumption(&next.depth.asks, &self.depth.asks, &previous.asks);
+        self.* = next;
+    }
+
+    fn carryConsumption(next: []canonical.DepthLevel, remaining: []const canonical.DepthLevel, previous: []const canonical.DepthLevel) void {
+        for (next) |*level| {
+            const lots = level.lots orelse continue;
+            for (remaining, previous) |unspent, original| {
+                if (level.ticks != original.ticks) continue;
+                const consumed = (original.lots orelse 0) - (unspent.lots orelse 0);
+                level.lots = @max(0, lots - consumed);
+                break;
+            }
+        }
+    }
+};
+
 pub const SimulatedVenue = struct {
     pub const OrderObserver = struct {
         context: *anyopaque,
@@ -35,6 +69,12 @@ pub const SimulatedVenue = struct {
     ioc_fee_atoms: ?i128 = null,
     reducing_ioc_rebate_atoms: i128 = 0,
     order_observer: ?OrderObserver = null,
+    live_ioc: bool = false,
+    live_clock: ?std.Io = null,
+    max_book_age_ns: u64 = 0,
+    liquidity: ?*Liquidity = null,
+    minimum_lots: u64 = 0,
+    minimum_notional_atoms: u64 = 0,
 
     pub fn adapter(self: *SimulatedVenue) venue.VenueAdapter {
         return .{ .ptr = self, .vtable = &.{
@@ -187,6 +227,10 @@ pub const SimulatedVenue = struct {
 
     fn emitOrderCommand(self: *SimulatedVenue, batch: *canonical.AdapterOutputBatch, binding: Binding, request: canonical.OrderCommand) !void {
         if (self.order_observer) |observer| try observer.observe(observer.context, request);
+        if (self.live_clock) |io| {
+            const utc: u64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
+            self.receipt_times = .{ .receive_utc_ns = utc, .source_utc_ns = utc, .audit_utc_ns = utc, .monotonic_ns = @intCast(std.Io.Clock.awake.now(io).nanoseconds) };
+        }
         var command = request;
         if (request.operation == .place and request.time_in_force == .immediate_or_cancel) {
             if (self.ioc_fee_atoms) |fee| command.fee_atoms = if (request.portfolio_reduce_only) 0 else fee;
@@ -222,6 +266,7 @@ pub const SimulatedVenue = struct {
         const venue_order = command.venue_order orelse try venueOrder(binding.venue, source_order_identity);
         switch (command.operation) {
             .place => {
+                if (self.live_ioc) return self.emitLiveIoc(batch, binding, command, venue_order, quantity, price);
                 try self.append(batch, binding, self.next_event_identity, .{ .execution_report = .{
                     .identity = self.next_event_identity,
                     .order = command.orderIdentity(),
@@ -316,6 +361,96 @@ pub const SimulatedVenue = struct {
                 .remaining_quantity = if (command.operation == .amend) quantity else zero_quantity,
             } }),
         }
+    }
+
+    fn emitLiveIoc(self: *SimulatedVenue, batch: *canonical.AdapterOutputBatch, binding: Binding, command: canonical.OrderCommand, venue_order: canonical.VenueOrderRef, quantity: canonical.InstrumentQuantity, limit: canonical.InstrumentPrice) !void {
+        var report: canonical.ExecutionReport = .{
+            .identity = self.next_event_identity,
+            .order = command.orderIdentity(),
+            .client_order_id = command.client_order_id,
+            .venue_order = venue_order,
+            .instrument = command.instrument,
+            .exchange_account = command.exchange_account,
+            .revision = command.revision,
+            .side = command.side,
+            .status = .rejected,
+            .reject_reason = .venue_unavailable,
+            .original_quantity = quantity,
+            .cumulative_quantity = .{ .instrument = quantity.instrument, .rules_version = quantity.rules_version, .lots = 0 },
+            .remaining_quantity = .{ .instrument = quantity.instrument, .rules_version = quantity.rules_version, .lots = 0 },
+        };
+        if (command.time_in_force != .immediate_or_cancel or command.order_type != .ioc and command.order_type != .limit) {
+            report.reject_reason = .capability_unsupported;
+            return self.append(batch, binding, report.identity, .{ .execution_report = report });
+        }
+        const liquidity = self.liquidity orelse
+            return self.append(batch, binding, report.identity, .{ .execution_report = report });
+        const observed = liquidity.book.envelope.times;
+        const utc = self.receipt_times.receive_utc_ns.?;
+        const now = self.receipt_times.monotonic_ns.?;
+        if (now -| observed.monotonic_ns.? > self.max_book_age_ns or utc -| observed.source_utc_ns.? > self.max_book_age_ns)
+            return self.append(batch, binding, report.identity, .{ .execution_report = report });
+        const instrument = self.instrument_definitions.get(command.instrument).?;
+        const order_value = @as(i512, limit.ticks) * instrument.margin.price_tick_atoms * quantity.lots * instrument.rules.quantity_numerator;
+        const minimum_value = @as(i512, self.minimum_notional_atoms) * instrument.rules.quantity_denominator;
+        if (quantity.lots < self.minimum_lots or order_value < minimum_value) {
+            report.reject_reason = .unsupported_value;
+            return self.appendMarketReceipt(batch, binding, liquidity.book.envelope.identity.sequence, .{ .execution_report = report });
+        }
+        const book_sequence = liquidity.book.envelope.identity.sequence;
+        report.status = .accepted;
+        report.reject_reason = null;
+        report.remaining_quantity = quantity;
+        try self.appendMarketReceipt(batch, binding, book_sequence, .{ .execution_report = report });
+
+        const levels = if (command.side == .buy) liquidity.depth.asks[0..liquidity.depth.ask_count] else liquidity.depth.bids[0..liquidity.depth.bid_count];
+        var remaining = quantity.lots;
+        for (levels) |*level| {
+            if (if (command.side == .buy) level.ticks > limit.ticks else level.ticks < limit.ticks) break;
+            const available = level.lots orelse break;
+            const lots = @min(remaining, available);
+            if (lots == 0) continue;
+            const before = quantity.lots - remaining;
+            remaining -= lots;
+            const cumulative = quantity.lots - remaining;
+            const fee = prorate(command.fee_atoms, cumulative, quantity.lots) - prorate(command.fee_atoms, before, quantity.lots);
+            const rebate = prorate(command.rebate_atoms, cumulative, quantity.lots) - prorate(command.rebate_atoms, before, quantity.lots);
+            try self.appendMarketReceipt(batch, binding, book_sequence, .{ .fill = .{
+                .identity = self.next_event_identity,
+                .order = command.orderIdentity(),
+                .client_order_id = command.client_order_id,
+                .venue_order = venue_order,
+                .venue_trade = try venueTrade(binding.venue, self.next_event_identity, 1),
+                .instrument = command.instrument,
+                .exchange_account = command.exchange_account,
+                .side = command.side,
+                .quantity = .{ .instrument = quantity.instrument, .rules_version = quantity.rules_version, .lots = lots },
+                .price = .{ .instrument = limit.instrument, .rules_version = limit.rules_version, .ticks = level.ticks },
+                .fee = if (command.fee_asset) |asset| .{ .asset = asset, .atoms = fee } else null,
+                .rebate = if (command.rebate_asset) |asset| .{ .asset = asset, .atoms = rebate } else null,
+                .liquidity = .taker,
+            } });
+            level.lots = available - lots;
+            report.identity = self.next_event_identity;
+            report.cumulative_quantity.lots = cumulative;
+            report.remaining_quantity.lots = remaining;
+            report.status = if (remaining == 0) .filled else .partially_filled;
+            try self.appendMarketReceipt(batch, binding, book_sequence, .{ .execution_report = report });
+            if (remaining == 0) return;
+        }
+        report.identity = self.next_event_identity;
+        report.status = .canceled;
+        report.remaining_quantity.lots = 0;
+        try self.appendMarketReceipt(batch, binding, book_sequence, .{ .execution_report = report });
+    }
+
+    fn prorate(atoms: i128, lots: i128, total: i128) i128 {
+        return @intCast(@divTrunc(@as(i256, atoms) * lots, total));
+    }
+
+    fn appendMarketReceipt(self: *SimulatedVenue, batch: *canonical.AdapterOutputBatch, binding: Binding, book_sequence: u64, event: canonical.Payload) !void {
+        try self.append(batch, binding, self.next_event_identity, event);
+        batch.events[batch.len - 1].envelope.source_cross_sequence = book_sequence;
     }
 
     fn validOrderCommand(command: canonical.OrderCommand) bool {

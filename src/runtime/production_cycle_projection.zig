@@ -1,6 +1,9 @@
 //! Read-only active cycle view at a committed Writer barrier.
 const std = @import("std");
 const trading = @import("../trading/trading_shard.zig");
+const Writer = @import("decision_writer.zig").Owner;
+const journal = @import("../persistence/journal.zig");
+const canonical = trading.canonical;
 
 pub const Order = struct {
     intent_sequence: u64,
@@ -43,7 +46,8 @@ pub fn orderView(shard: *const trading.TradingShard, order: trading.oms.Order) !
     };
 }
 
-pub fn shadowOrder(gpa: std.mem.Allocator, shard: *const trading.TradingShard, id: u64) ![]u8 {
+pub fn shadowOrder(gpa: std.mem.Allocator, owner: *const Writer, id: u64) ![]u8 {
+    const shard = try owner.source();
     const run = @import("../model/shadow_stream.zig").decisionRun(shard.decision_stream_identity) orelse return error.ShadowRunRequired;
     const order = shard.oms.orderById(id) orelse return error.UnknownOrder;
     const account = shard.accountState(order.exchange_account) orelse return error.UnknownCycleAccount;
@@ -72,6 +76,17 @@ pub fn shadowOrder(gpa: std.mem.Allocator, shard: *const trading.TradingShard, i
             });
         }
     }
+    var evidence: OrderEvidence = .{ .gpa = gpa, .order = order };
+    defer evidence.receipts.deinit(gpa);
+    for (shard.oms.command_history[0..shard.oms.command_history_count]) |command| {
+        if (command.order_id == id and command.operation == .place) {
+            evidence.command = command.command_id;
+            break;
+        }
+    }
+    try owner.replayCommittedSegments(.{ .ptr = &evidence, .consume_fn = OrderEvidence.consume });
+    if (evidence.strategy_cursor != null or evidence.receipts.items.len != 0)
+        try owner.replayCommittedSegments(.{ .ptr = &evidence, .consume_fn = OrderEvidence.marketEvidence });
     return std.json.Stringify.valueAlloc(gpa, .{
         .barrier = shard.authoritativeBarrier(),
         .simulation_run_identity = run,
@@ -79,6 +94,10 @@ pub fn shadowOrder(gpa: std.mem.Allocator, shard: *const trading.TradingShard, i
         .fact_origin = "simulated_venue",
         .portfolio = order.portfolio,
         .order = try orderView(shard, order),
+        .order_command = evidence.command,
+        .strategy_cursor = evidence.strategy_cursor,
+        .strategy_book = evidence.strategy_book,
+        .receipts = evidence.receipts.items,
         .fills = fills.items,
         .ledger = ledger.items,
         .position_lots = portfolio.positionForInstrument(order.instrument).quantity,
@@ -86,6 +105,102 @@ pub fn shadowOrder(gpa: std.mem.Allocator, shard: *const trading.TradingShard, i
         .settlement_balance_atoms = portfolio.settlement_balance_atoms,
     }, .{ .emit_nonportable_numbers_as_strings = true });
 }
+
+const OrderEvidence = struct {
+    const BookEvidence = struct {
+        barrier: u64,
+        identity: canonical.EventIdentity,
+        raw: canonical.RawEvidenceRef,
+    };
+
+    const Receipt = struct {
+        barrier: u64,
+        fill: ?u128 = null,
+        report: ?canonical.ExecutionReportStatus = null,
+        reject_reason: ?canonical.CanonicalRejectReason = null,
+        book_sequence: ?u64 = null,
+        market_book: ?BookEvidence = null,
+        arrival: canonical.Times,
+    };
+
+    gpa: std.mem.Allocator,
+    order: trading.oms.Order,
+    command: ?u64 = null,
+    strategy_cursor: ?u64 = null,
+    strategy_book: ?BookEvidence = null,
+    receipts: std.ArrayList(Receipt) = .empty,
+
+    fn consume(context: *anyopaque, bytes: []const u8) !void {
+        const self: *OrderEvidence = @ptrCast(@alignCast(context));
+        var reader = try journal.Reader.init(bytes);
+        while (true) {
+            const record = switch (try reader.next()) {
+                .end => return,
+                .record => |record| record,
+            };
+            if (record.flags & journal.input_flag == 0) continue;
+            var input = try trading.decodeStableInput(record);
+            if (input == .core and input.core.payload == .history_candidate_started)
+                input = try trading.decodeStableInput(input.core.payload.history_candidate_started.originalRecord());
+            if (input == .core and self.strategy_cursor == null) {
+                switch (input.core.payload) {
+                    .external_order_intent => |intent| self.observeIntent(intent),
+                    .external_intent_group => |candidate| {
+                        if (candidate.rejection != null or candidate.isCycleCancel()) continue;
+                        const group = try @import("../strategy/strategy_host_gateway.zig").decodeIntentGroup(candidate.frame());
+                        for (group.members[0..group.count]) |intent| self.observeIntent(intent);
+                    },
+                    else => {},
+                }
+            }
+            if (input != .venue or input.venue.envelope.exchange_account != self.order.exchange_account) continue;
+            const envelope = input.venue.envelope;
+            var receipt: Receipt = .{ .barrier = record.sequence, .arrival = envelope.times };
+            switch (input.venue.event) {
+                .fill => |fill| {
+                    if (fill.order != self.order.id) continue;
+                    receipt.fill = fill.identity;
+                },
+                .execution_report => |report| {
+                    if (report.order != self.order.id) continue;
+                    receipt.report = report.status;
+                    receipt.reject_reason = report.reject_reason;
+                },
+                else => continue,
+            }
+            receipt.book_sequence = envelope.source_cross_sequence;
+            try self.receipts.append(self.gpa, receipt);
+        }
+    }
+
+    fn marketEvidence(context: *anyopaque, bytes: []const u8) !void {
+        const self: *OrderEvidence = @ptrCast(@alignCast(context));
+        var reader = try journal.Reader.init(bytes);
+        while (true) {
+            const record = switch (try reader.next()) {
+                .end => return,
+                .record => |record| record,
+            };
+            if (record.flags & journal.input_flag == 0) continue;
+            const input = try trading.decodeStableInput(record);
+            if (input != .venue or input.venue.envelope.instrument != self.order.instrument) continue;
+            const envelope = input.venue.envelope;
+            if (record.sequence <= (self.strategy_cursor orelse 0) and input.venue.event == .market_data_health_changed and
+                input.venue.event.market_data_health_changed.health != .healthy) self.strategy_book = null;
+            if (input.venue.event != .l2_book_snapshot and input.venue.event != .l2_book_delta) continue;
+            const book: BookEvidence = .{ .barrier = record.sequence, .identity = envelope.identity, .raw = envelope.raw_evidence };
+            if (record.sequence <= (self.strategy_cursor orelse 0)) self.strategy_book = book;
+            for (self.receipts.items) |*receipt| {
+                if (receipt.book_sequence == envelope.identity.sequence) receipt.market_book = book;
+            }
+        }
+    }
+
+    fn observeIntent(self: *OrderEvidence, intent: @import("../strategy/strategy_host_gateway.zig").OrderIntent) void {
+        if (intent.strategy_identity == self.order.strategy_instance and intent.intent_sequence == self.order.intent_sequence)
+            self.strategy_cursor = intent.strategy_cursor;
+    }
+};
 
 const Leg = struct {
     account: u128,

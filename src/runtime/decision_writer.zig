@@ -20,11 +20,13 @@ const safety_snapshot_reserve = 1024 * 1024;
 // Capacity of the opaque seed in a persisted private checkpoint bundle.
 pub const max_private_resume_bytes = 192 * 1024;
 const assets = @import("../trading/asset_registry.zig");
+const LiveBook = @import("../adapters/simulated/simulated_venue.zig").LiveBook;
 pub const SimulationDispatchEvidence = struct {
     source: execution.CommittedCommand,
     assets: [assets.max_entries]?assets.Entry,
     venue: canonical.VenueIdentity,
     ingress_sequence: u64,
+    book: ?LiveBook = null,
 };
 pub const DispatchGroup = struct {
     stream: u64,
@@ -1155,7 +1157,7 @@ pub const Owner = struct {
 
     /// Export the selected outbox rows and their current source facts from one
     /// durable cutoff. The transaction scratch is idle during this Writer turn.
-    pub fn committedSimulationDispatch(self: *Owner, ids: []const u64, destination: []u8) ![]const u8 {
+    pub fn committedSimulationDispatch(self: *Owner, ids: []const u64, books: []const ?LiveBook, destination: []u8) ![]const u8 {
         const shard = try self.simulationHandoffSource();
         var group: DispatchGroup = .{
             .stream = self.stream.id,
@@ -1168,6 +1170,13 @@ pub const Owner = struct {
         for (ids, 0..) |id, index| {
             if (id == 0 or std.mem.indexOfScalar(u64, ids[0..index], id) != null) return error.InvalidDispatchBatch;
             group.members[index] = .{ .command_id = id, .evidence = self.simulatedCommandEvidence(shard, id) };
+            if (group.members[index].?.evidence) |*evidence| {
+                for (books) |entry| {
+                    const book = entry orelse continue;
+                    if (book.snapshot.instrument == evidence.source.command.instrument and book.envelope.venue == evidence.venue)
+                        evidence.book = book;
+                }
+            }
         }
         const encode_start = trace.stamp(self.io);
         const bytes = try snapshot_codec.encodeBare(destination, &group);

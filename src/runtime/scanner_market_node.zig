@@ -329,7 +329,12 @@ pub fn main(init: std.process.Init) !void {
         defer frame_arena.deinit();
         var frames: std.ArrayList([]const u8) = .empty;
         if (cfg.export_canonical) {
-            if (batch) |events| for (events.slice()) |record| {
+            if (batch) |events| for (events.slice()) |original| {
+                var record = original;
+                if (failure != null) {
+                    record.event = .{ .market_data_health_changed = .{ .instrument = cfg.instrument, .health = .gap } };
+                    record.envelope.event_type = @intFromEnum(c.eventType(record.event));
+                }
                 var bytes: [codec.max_encoded_len]u8 = undefined;
                 const encoded = try codec.encode(&bytes, record);
                 const hex_frame = try frame_arena.allocator().alloc(u8, encoded.len * 2);
