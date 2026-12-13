@@ -108,6 +108,20 @@ class EventHistory:
             SELECT body FROM events WHERE last >= ? ORDER BY started, identity
         """, (now - RETENTION_MS,)))
 
+    def approval_evidence(self, event, start, end, now):
+        if (type(start) is not int or type(end) is not int or end > now
+                or not 0 <= start < end or end - start not in WINDOWS
+                or end < now - RETENTION_MS or event["wall_ms"] > end or event["last_wall_ms"] < start):
+            raise ValueError("history event outside selected window")
+        coverage = self.coverage(self.db, start, end)
+        count, duration = self.db.execute("""
+            SELECT count(*), coalesce(sum(min(last, ?) - max(started, ?)), 0) FROM events
+            WHERE last >= ? AND started <= ? AND json_extract(body, '$.payload.candidate.id') = ?
+        """, (end, start, start, end, event["payload"]["candidate"]["id"])).fetchone()
+        return dict(window_start_wall_ms=start, window_end_wall_ms=end, route_events=count,
+                    route_qualified_wall_ms=duration, coverage_gaps=len(coverage["gaps"]),
+                    **{key: coverage[key] for key in ("observed_wall_ms", "evaluated_wall_ms", "coverage_complete")})
+
     def coverage(self, db, start, end):
         covered_until = start
         gaps = []

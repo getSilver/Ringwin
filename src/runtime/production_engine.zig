@@ -924,6 +924,8 @@ pub const Engine = struct {
         const Selector = struct { operation: []const u8 };
         const request = try std.json.parseFromSlice(Selector, gpa, bytes, .{ .ignore_unknown_fields = true });
         defer request.deinit();
+        if (std.mem.eql(u8, request.value.operation, "preview_shadow_pair"))
+            return approvePairScoped(self.owner, gpa, bytes, self, true);
         if (std.mem.eql(u8, request.value.operation, "shadow_market")) {
             if (self.public_book_age_ns == 0) return error.LiveBookRunRequired;
             const books = try self.currentBooks();
@@ -961,8 +963,12 @@ pub const Engine = struct {
         }
         const ready_strategy = if (self.host) |host| try host.readyStrategy(self.owner) else null;
         if (self.public_manifest != null and std.mem.eql(u8, request.value.operation, "strategy_instances"))
-            return readStrategyInstances(gpa, try self.owner.source(), ready_strategy, true);
+            return readStrategyInstances(gpa, try self.owner.source(), ready_strategy, self.public_manifest);
         return readStrategyAuthority(self.owner, gpa, bytes, ready_strategy);
+    }
+
+    pub fn mutatePairApproval(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+        return changePairApprovalScoped(self.owner, gpa, bytes, self);
     }
 
     pub fn close(self: Engine, init: std.process.Init) void {
@@ -1102,7 +1108,7 @@ pub fn revokeHosts(owner: *Owner) !void {
 pub const max_authority_bytes = 256 * 1024;
 
 const PairApproval = struct {
-    operation: enum { approve_pair },
+    operation: enum { approve_pair, preview_shadow_pair },
     identity: u128,
     strategy: u128,
     portfolio: u128,
@@ -1115,10 +1121,45 @@ const PairApproval = struct {
         base_asset: u64,
         settlement_asset: u64,
         account: ?u128 = null,
+        base_scale: ?u8 = null,
+        settlement_scale: ?u8 = null,
+        rules_version: ?u32 = null,
     },
     direction: i8,
     mode: pair.Mode,
+    shadow: ?struct {
+        run: canonical.SimulationRunIdentity,
+        deployment: u128,
+        config_version: u64,
+    } = null,
 };
+
+fn validateShadowPair(engine: ?*const Engine, selection: PairApproval, request: pair.Request) !void {
+    const target = selection.shadow orelse return error.ShadowDeploymentRequired;
+    const active = engine orelse return error.ShadowDeploymentRequired;
+    const manifest = active.public_manifest orelse return error.LiveBookRunRequired;
+    const run = manifest.parsed.value;
+    if (target.run != run.simulation_run_identity or target.deployment != manifest.deployment_identity or
+        request.strategy != run.strategy_instance or request.portfolio != run.portfolio or
+        request.config_version != target.config_version) return error.ShadowDeploymentMismatch;
+    if (request.mode != .taker_taker) return error.ShadowGatewayRequiresDualIoc;
+    const host = active.host orelse return error.ShadowStrategyRouteUnavailable;
+    const configured = host.shadow_pair orelse return error.ShadowStrategyRouteUnavailable;
+    if (host.metadata.strategy_instance != request.strategy or host.metadata.strategy_config_version != request.config_version or
+        configured.direction != request.direction) return error.ShadowStrategyRouteMismatch;
+    for (request.legs, configured.legs, selection.legs, 0..) |leg, scope, selected, index| {
+        if (leg.environment != .simulation or !run.permitsRoute(request.portfolio, leg.account, leg.venue, leg.instrument, leg.rules_version))
+            return if (index == 0) error.ShadowGatewayFirstLegMismatch else error.ShadowGatewaySecondLegMismatch;
+        const book = for (run.public_books) |book| {
+            if (book.venue == leg.venue and book.instrument == leg.instrument and book.version == leg.rules_version) break book;
+        } else return if (index == 0) error.ShadowGatewayFirstLegMismatch else error.ShadowGatewaySecondLegMismatch;
+        if (leg.venue != scope.venue or leg.account != scope.account or leg.instrument != scope.instrument or
+            leg.rules_version != scope.rules_version or selected.product != scope.product or
+            selected.base_asset != scope.base_asset or selected.settlement_asset != scope.quote_asset or
+            book.minimum_lots != scope.minimum_lots or book.minimum_notional_atoms != scope.minimum_notional_atoms)
+            return if (index == 0) error.ShadowStrategyFirstLegMismatch else error.ShadowStrategySecondLegMismatch;
+    }
+}
 
 fn resolvePairApproval(shard: *const trading.TradingShard, selection: PairApproval) !pair.Request {
     const authority = shard.strategyAuthority(selection.strategy);
@@ -1126,6 +1167,7 @@ fn resolvePairApproval(shard: *const trading.TradingShard, selection: PairApprov
         authority.portfolio_identity != selection.portfolio or shard.strategyFenced(selection.strategy))
         return error.InvalidPairStrategy;
     var legs: [2]pair.Leg = undefined;
+    const assets = shard.activatedAssets();
     for (selection.legs, &legs, 0..) |selected, *leg, index| {
         var match: ?pair.Leg = null;
         for (shard.deployment.accounts[0..shard.deployment.account_count]) |account| {
@@ -1135,7 +1177,16 @@ fn resolvePairApproval(shard: *const trading.TradingShard, selection: PairApprov
             const entry = shard.pairInstrument(account.identity, selected.instrument) orelse continue;
             if (entry.venue != selected.venue or entry.product != selected.product or entry.rules.base_asset != selected.base_asset or
                 entry.rules.settlement_asset != selected.settlement_asset or
+                (selected.rules_version != null and selected.rules_version != entry.rules.version) or
                 shard.deployment.portfolioSliceLimit(account.identity, entry.rules.settlement_asset, selection.portfolio) == null) continue;
+            if (selected.base_scale) |scale| {
+                const asset = assets.get(selected.base_asset) orelse continue;
+                if (asset.definition.atomic_scale != scale) continue;
+            }
+            if (selected.settlement_scale) |scale| {
+                const asset = assets.get(selected.settlement_asset) orelse continue;
+                if (asset.definition.atomic_scale != scale) continue;
+            }
             if (match != null) return if (index == 0) error.AmbiguousPairFirstLeg else error.AmbiguousPairSecondLeg;
             match = .{ .venue = account.venue, .environment = account.environment, .account = account.identity, .instrument = entry.instrument, .rules_version = entry.rules.version };
         }
@@ -1191,10 +1242,14 @@ fn revocationRecord(shard: *const trading.TradingShard, index: usize) ?pair.Reco
 }
 
 pub fn changePairApproval(owner: *Owner, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    return changePairApprovalScoped(owner, gpa, bytes, null);
+}
+
+fn changePairApprovalScoped(owner: *Owner, gpa: std.mem.Allocator, bytes: []const u8, engine: ?*const Engine) ![]u8 {
     const header = try std.json.parseFromSlice(struct { operation: PairMutation }, gpa, bytes, .{ .ignore_unknown_fields = true });
     defer header.deinit();
     return switch (header.value.operation) {
-        .approve_pair => approvePair(owner, gpa, bytes),
+        .approve_pair => approvePairScoped(owner, gpa, bytes, engine, false),
         .revoke_pair => revokePair(owner, gpa, bytes),
     };
 }
@@ -1218,22 +1273,39 @@ fn revokePair(owner: *Owner, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
 
 /// Resolve the selected legs against the Writer's deployment and acknowledge committed approval.
 pub fn approvePair(owner: *Owner, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    return approvePairScoped(owner, gpa, bytes, null, false);
+}
+
+fn approvePairScoped(owner: *Owner, gpa: std.mem.Allocator, bytes: []const u8, engine: ?*const Engine, preview: bool) ![]u8 {
     const parsed = try std.json.parseFromSlice(PairApproval, gpa, bytes, .{});
     defer parsed.deinit();
     const selection = parsed.value;
+    if (preview != (selection.operation == .preview_shadow_pair)) return error.InvalidAuthorityFrame;
     const shard = try owner.source();
     const request = resolvePairApproval(shard, selection) catch |err|
         return pairOutcome(gpa, selection.identity, "rejected", @errorName(err));
-    if (shard.pair_authorizations.receipt(request.identity)) |record| {
+    if (preview or selection.shadow != null) validateShadowPair(engine, selection, request) catch |err|
+        return pairOutcome(gpa, selection.identity, "rejected", @errorName(err));
+    if (!preview) if (shard.pair_authorizations.receipt(request.identity)) |record| {
         if (!std.meta.eql(record.request, request))
             return pairOutcome(gpa, request.identity, "rejected", "PairAuthorizationIdentityConflict");
         return pairReceipt(gpa, record);
-    }
+    };
     shard.validatePairAuthorization(request) catch |err| return pairOutcome(gpa, request.identity, "rejected", @errorName(err));
     if (request.expected_version != shard.pair_authorizations.version)
         return pairOutcome(gpa, request.identity, "rejected", "PairAuthorizationVersionConflict");
     if (shard.pair_authorizations.count == shard.pair_authorizations.records.len)
         return pairOutcome(gpa, request.identity, "rejected", "PairAuthorizationCapacity");
+    if (preview) {
+        const books = try engine.?.currentBooks();
+        return std.json.Stringify.valueAlloc(gpa, .{
+            .status = "applicable",
+            .pair = strategy_authority.pairListEntry(request),
+            .fresh_depth = books[0] != null and books[1] != null,
+            .trading_authorized = shard.operational_state.effectiveTradingAuthority() and
+                shard.strategyAuthority(request.strategy).host_activation_identity != 0,
+        }, .{});
+    }
     const event_identity = try std.math.add(u64, shard.authoritativeBarrier(), 1);
     _ = owner.apply(.{ .core = .{ .identity = event_identity, .payload = .{ .pair_trading_authorization = request } } }) catch |err|
         return pairOutcome(gpa, request.identity, "unknown", @errorName(err));
@@ -1261,7 +1333,7 @@ pub fn readStrategyAuthority(owner: *const Owner, gpa: std.mem.Allocator, bytes:
     if (request.operation == .strategy_instances) {
         if (request.strategy_identity != null or request.scope_accounts != null or request.identity != null or request.portfolio != null)
             return error.InvalidAuthorityFrame;
-        return readStrategyInstances(gpa, shard, ready_strategy, false);
+        return readStrategyInstances(gpa, shard, ready_strategy, null);
     }
     const id = request.strategy_identity orelse return error.StrategyIdentityMismatch;
     if (id.len != 32) return error.StrategyIdentityMismatch;
@@ -1291,7 +1363,13 @@ pub fn readStrategyAuthority(owner: *const Owner, gpa: std.mem.Allocator, bytes:
     return strategy_authority.pairTradingList(gpa, shard, identity, request.scope_accounts orelse return error.InvalidAuthorityFrame);
 }
 
-fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingShard, ready_strategy: ?u128, live_shadow: bool) ![]u8 {
+fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingShard, ready_strategy: ?u128, manifest: ?shadow_run.Loaded) ![]u8 {
+    const ShadowAccount = struct {
+        identity: u128,
+        venue: u64,
+        settlement_asset: u64,
+        rules: []const shadow_run.RunManifest.Rule,
+    };
     const Instance = struct {
         binding: struct {
             strategy_identity: [32]u8,
@@ -1304,6 +1382,14 @@ fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingSh
         pair_trading_list: []strategy_authority.PairListEntry,
         pair_trading_list_empty: bool,
         inactive_pair_approvals: []strategy_authority.PairListEntry,
+        shadow: ?struct {
+            run: canonical.SimulationRunIdentity,
+            deployment: []const u8,
+            decision_stream: []const u8,
+            execution_model: @FieldType(shadow_run.RunManifest, "execution_model"),
+            books: []const shadow_run.RunManifest.PublicBook,
+            accounts: []const ShadowAccount,
+        } = null,
     };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -1320,7 +1406,7 @@ fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingSh
                 try inactive.append(arena.allocator(), strategy_authority.pairListEntry(record.request));
             };
         }
-        const authorized = live_shadow and identity == ready_strategy and authority.host_activation_identity != 0 and
+        const authorized = manifest != null and identity == ready_strategy and authority.host_activation_identity != 0 and
             shard.operational_state.effectiveTradingAuthority();
         var instance: Instance = .{
             .binding = .{
@@ -1338,7 +1424,27 @@ fn readStrategyInstances(gpa: std.mem.Allocator, shard: *const trading.TradingSh
         _ = try std.fmt.bufPrint(&instance.binding.strategy_identity, "{x:0>32}", .{identity});
         _ = try std.fmt.bufPrint(&instance.binding.decision_domain, "{x:0>32}", .{shard.decision_domain_identity});
         _ = try std.fmt.bufPrint(&instance.binding.portfolio_identity, "{x:0>32}", .{authority.portfolio_identity});
+        if (manifest) |loaded| {
+            const run = loaded.parsed.value;
+            if (identity == run.strategy_instance) {
+                const accounts = try arena.allocator().alloc(ShadowAccount, run.accounts.len);
+                for (run.accounts, accounts) |account, *scope| scope.* = .{
+                    .identity = account.identity,
+                    .venue = account.venue,
+                    .settlement_asset = account.settlement_asset,
+                    .rules = account.rules,
+                };
+                instance.shadow = .{
+                    .run = run.simulation_run_identity,
+                    .deployment = try std.fmt.allocPrint(arena.allocator(), "{d}", .{loaded.deployment_identity}),
+                    .decision_stream = try std.fmt.allocPrint(arena.allocator(), "{d}", .{run.decisionStream()}),
+                    .execution_model = run.execution_model,
+                    .books = run.public_books,
+                    .accounts = accounts,
+                };
+            }
+        }
         try instances.append(arena.allocator(), instance);
     }
-    return std.json.Stringify.valueAlloc(gpa, .{ .instances = instances.items }, .{});
+    return std.json.Stringify.valueAlloc(gpa, .{ .instances = instances.items }, .{ .emit_nonportable_numbers_as_strings = true });
 }

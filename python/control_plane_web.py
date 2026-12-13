@@ -662,6 +662,8 @@ class ControlPlaneApp:
                     result = console.request_approval(request["payload"])
                 elif operation == "approval_targets":
                     result = console.approval_targets()
+                elif operation == "preview_shadow_approval":
+                    result = console.preview_shadow_approval(request["payload"])
                 elif operation == "approval_status":
                     result = console.query_approval(request["payload"])
                 elif operation == "core_version":
@@ -747,6 +749,10 @@ class ControlPlaneApp:
             if submit is None:
                 raise OSError("核心名单权威连接不可用")
             result = submit(command)
+            if operation == "pair_approval_status" and result["status"] == "accepted":
+                evidence = self.scanner_console.approval_history_evidence(command["identity"], strategy, portfolio)
+                if evidence is not None:
+                    result["history_evidence"] = evidence
             if operation in ("revoke_pair", "pair_revocation_status") and result["status"] == "accepted":
                 self.scanner_console.revoke_delivery(command["identity"])
             return 200, {"ok": True, "result": result}

@@ -311,6 +311,16 @@ class History:
             if self.event_store is not None:
                 self.event_store.cancel(cursor)
 
+    def approval_evidence(self, identity, start, end):
+        with self.lock:
+            now = self._now()
+            if self.event_store is None:
+                raise OSError("persistent scanner history unavailable")
+            event = self.event_store.event(identity, now)
+            if event is None:
+                raise ValueError("history event unavailable")
+            return event, self.event_store.approval_evidence(event, start, end, now)
+
     def page(self, **request):
         with self.lock:
             now = self._now()

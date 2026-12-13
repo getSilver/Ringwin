@@ -20,6 +20,7 @@ from opportunity_scanner.scanner_archive import freeze, load, MAX_BYTES
 from opportunity_scanner.scanner_history import History, encoded
 from opportunity_scanner.scanner_config import ConfigStore, atomic_json, uint_text
 from opportunity_scanner.approved_evaluation import MAX_BYTES as MAX_APPROVED_EVALUATION_BYTES, evaluation_route, pair_mode
+from opportunity_scanner import shadow_approval
 
 MAX_CORE_ID = (1 << 128) - 1
 MAX_CORE_VERSION = (1 << 64) - 1
@@ -646,7 +647,10 @@ class ScannerConsole:
             historical = "event_identity" in selection
             if self.deployment_authority is not None and not historical:
                 raise ValueError("history event approval required")
+            shadow = "shadow" in selection
             expected = fields | ({"event_identity"} if historical else {"candidate_id"})
+            if shadow:
+                expected |= {"shadow", "window_start_wall_ms", "window_end_wall_ms", "selection_reason"}
             if set(selection) - (set() if historical else {"evaluation"}) != expected or type(selection["enabled"]) is not bool:
                 raise ValueError("scanner approval fields")
             uint_text(selection["identity"], minimum=1)
@@ -658,7 +662,10 @@ class ScannerConsole:
             if pending is not None:
                 if pending["selection"] != selection:
                     raise ValueError("scanner request identity conflict")
-                return self.query_approval(selection["identity"])
+                result = self.query_approval(selection["identity"])
+                if result["status"] != "unknown":
+                    return result
+                return self._query_or_submit(selection["identity"], pending, submit=True)
             saved = self._saved_approval(selection["identity"])
             if saved is not None:
                 if saved["selection"] != selection:
@@ -675,7 +682,15 @@ class ScannerConsole:
                 return previous["response"]
             if selection["expected_config_version"] != self.config["version"]:
                 raise ValueError("scanner config version conflict")
-            if historical:
+            evidence = None
+            if shadow:
+                reason = selection["selection_reason"].strip()
+                if not reason or len(reason) > 500 or not selection["enabled"]:
+                    raise ValueError("shadow approval requires a selection reason")
+                event, evidence = self._shadow_evidence(selection)
+                evidence["selection_reason"] = reason
+                row = event["payload"]["candidate"]
+            elif historical:
                 if not selection["enabled"] or not isinstance(selection["event_identity"], str):
                     raise ValueError("history event approval fields")
                 event = self.history.event(selection["event_identity"])
@@ -695,7 +710,13 @@ class ScannerConsole:
             resolved = dict(selection)
             if resolved["expected_core_version"] is None:
                 resolved["expected_core_version"] = self.core_version(selection["strategy_identity"])["core_version"]
-            if self.deployment_authority is not None:
+            if shadow:
+                target = self._shadow_target(selection)
+                binding = shadow_approval.resolve(event, target, resolved)
+                evidence["deployment"] = dict(binding["shadow"], execution_model=target["execution_model"],
+                                               decision_stream=target["decision_stream"])
+                evidence["trading_legs"] = binding["legs"]
+            elif self.deployment_authority is not None:
                 binding = self._deployment_selection(resolved, row)
             else:
                 if self.authority is None or self.resolve_selection is None:
@@ -708,6 +729,8 @@ class ScannerConsole:
             if type(binding) is not dict:
                 raise ValueError("core pair binding unavailable")
             request = dict(selection=selection, core=binding, candidate=row)
+            if evidence is not None:
+                request["history_evidence"] = evidence
             response = dict(identity=selection["identity"], status="pending", trading_qualified=False)
             self.history.request(selection["identity"], request, response)
             self._record("operations", secrets.token_hex(16), dict(action="pair_request", identity=selection["identity"]))
@@ -727,12 +750,71 @@ class ScannerConsole:
             if self.authority is None:
                 raise OSError("core pair authorization unavailable")
             return dict(bindings=self.trading_bindings, legacy_revoke=bool(self.trading_bindings))
-        return dict(bindings=[
-            dict(strategy_identity=str(int(row["binding"]["strategy_identity"], 16)),
-                 portfolio_identity=str(int(row["binding"]["portfolio_identity"], 16)))
-            for row in self.deployment_authority.instances()], legacy_revoke=False)
+        bindings = []
+        for row in self.deployment_authority.instances():
+            binding = row["binding"]
+            target = dict(strategy_identity=str(int(binding["strategy_identity"], 16)),
+                          portfolio_identity=str(int(binding["portfolio_identity"], 16)))
+            if row.get("shadow"):
+                shadow = row["shadow"]
+                target["shadow"] = dict(run=str(shadow["run"]), deployment=str(int(shadow["deployment"])),
+                                        config_version=str(binding["config_version"]), execution_model=shadow["execution_model"])
+            bindings.append(target)
+        return dict(bindings=bindings, legacy_revoke=False)
+
+    def _shadow_target(self, selection):
+        if self.deployment_authority is None:
+            raise ValueError("ShadowDeploymentRequired")
+        for row in self.deployment_authority.instances():
+            binding = row["binding"]
+            if (int(binding["strategy_identity"], 16), int(binding["portfolio_identity"], 16)) != (
+                    int(selection["strategy_identity"]), int(selection["portfolio_identity"])):
+                continue
+            if row.get("shadow"):
+                target = dict(row["shadow"], config_version=str(binding["config_version"]))
+                target["run"] = str(target["run"])
+                target["deployment"] = str(int(target["deployment"]))
+                target["decision_stream"] = str(int(target["decision_stream"]))
+                if selection["shadow"] == {key: target[key] for key in ("run", "deployment", "config_version")}:
+                    return target
+        raise ValueError("ShadowDeploymentMismatch")
+
+    def _shadow_evidence(self, selection):
+        event, evidence = self.history.approval_evidence(selection["event_identity"],
+            selection["window_start_wall_ms"], selection["window_end_wall_ms"])
+        payload = event["payload"]
+        row = payload["candidate"]
+        evidence.update(event_identity=event["identity"], event_wall_ms=event["wall_ms"],
+                        event_last_wall_ms=event["last_wall_ms"], threshold=payload["threshold"],
+                        legs=payload.get("leg_evidence"), direction=row["direction"], mode=pair_mode(row),
+                        plan_atoms=row["plan_atoms"], quote_asset=row["quote_asset"],
+                        quote_unit=next((asset for asset in self.source.assets if asset["identity"] == row["quote_asset"]), None),
+                        probability_lower_ppm=row["probability_lower_ppm"],
+                        policy_version=row["policy_version"], calibration_version=row["calibration_version"],
+                        model_hash=row["model_hash"], input_versions=row.get("input_versions"),
+                        scenario_digest=row["scenario_digest"])
+        return event, evidence
+
+    def preview_shadow_approval(self, selection):
+        with self.lock:
+            event, evidence = self._shadow_evidence(selection)
+            target = self._shadow_target(selection)
+            version = self.core_version(selection["strategy_identity"])["core_version"]
+            try:
+                command = shadow_approval.resolve(event, target, dict(selection, identity="1", expected_core_version=version))
+                result = self.deployment_authority.request(dict(command, operation="preview_shadow_pair"))
+                if result["status"] == "applicable":
+                    self._verify_deployed_receipt(result["pair"], command)
+                    for actual, expected in zip(result["pair"]["legs"], command["legs"]):
+                        actual["rules_version"] = expected["rules_version"]
+            except ValueError as error:
+                result = dict(status="rejected", reason=str(error))
+            return dict(result, evidence=evidence, core_version=version)
 
     def _deployment_selection(self, selection, row):
+        if any(binding.get("shadow") and binding["strategy_identity"] == selection["strategy_identity"]
+               for binding in self.approval_targets()["bindings"]):
+            raise ValueError("ShadowDeploymentRequired")
         path = self.config_store.path.with_name("scanner-trading-instruments.json")
         try:
             aliases = json.loads(path.read_text(encoding="utf-8"))
@@ -809,7 +891,18 @@ class ScannerConsole:
     def _saved_receipt(document):
         legs = document["evaluation"].get("legs", []) if document["schema"] == "approved_evaluation_v1" \
             else document.get("observation_legs", [])
-        return dict(document["receipt"], observation_legs=legs, trading_qualified=False)
+        receipt = dict(document["receipt"], observation_legs=legs, trading_qualified=False)
+        if "history_evidence" in document:
+            receipt["history_evidence"] = document["history_evidence"]
+        return receipt
+
+    def approval_history_evidence(self, identity, strategy, portfolio):
+        with self.lock:
+            saved = self._saved_approval(identity)
+            if saved and saved["receipt"] and (saved["selection"]["strategy_identity"],
+                    saved["selection"]["portfolio_identity"]) == (str(int(strategy, 16)), str(int(portfolio, 16))):
+                return saved.get("history_evidence")
+        return None
 
     def restore_pending_approvals(self):
         with self.lock:
@@ -870,6 +963,8 @@ class ScannerConsole:
                     delivery = dict(schema="approved_evaluation_v2", selection=selection, receipt=result,
                                     candidate_id=request["candidate"]["id"], route=evaluation_route(request["candidate"]),
                                     observation_legs=response["observation_legs"], evaluation=None)
+                    if "history_evidence" in request:
+                        response["history_evidence"] = delivery["history_evidence"] = request["history_evidence"]
                     atomic_json(path, delivery, MAX_APPROVED_EVALUATION_BYTES)
                     self.historical_approvals[path] = delivery
                     self.pending_approvals.pop(identity, None)

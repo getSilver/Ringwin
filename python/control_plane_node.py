@@ -81,7 +81,7 @@ class EngineStrategyAuthority:
         mutations = ("approve_pair", "revoke_pair")
         receipts = ("pair_approval_status", "pair_revocation_status")
         native = self.native and operation in self.native_operations
-        strategy_package.require(native or operation in ("pair_trading_list", "strategy_instances", "pair_authorization_version", "shadow_order")
+        strategy_package.require(native or operation in ("pair_trading_list", "strategy_instances", "pair_authorization_version", "shadow_order", "preview_shadow_pair")
                                  or operation in mutations + receipts,
                                  "engine strategy operation unavailable")
         data = strategy_package.canonical(value)
@@ -109,6 +109,8 @@ class EngineStrategyAuthority:
                     return result
                 elif operation == "pair_authorization_version" and set(result) == {"core_version"} and (
                         isinstance(result["core_version"], str) and result["core_version"].isdigit()):
+                    return result
+                elif operation == "preview_shadow_pair" and result.get("status") in ("applicable", "rejected"):
                     return result
                 elif operation in mutations + receipts and result.get("status") in (
                         "accepted", "rejected", "unknown") and result.get("identity") == value.get("identity"):

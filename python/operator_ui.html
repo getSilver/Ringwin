@@ -426,6 +426,12 @@ document.addEventListener("click", async event => {
     else if (result.status === "accepted") {
       const label = operation === "pair_approval_status" ? "批准已提交" : "撤销已提交";
       message = `${label}，版本 ${result.core_version}，提交序号 ${result.barrier}`;
+      if (result.history_evidence) {
+        const evidence = result.history_evidence;
+        message += ` · 影子运行 ${evidence.deployment.run} · 事件 ${evidence.event_identity}` +
+          ` · 已观察 ${(evidence.observed_wall_ms / 3600000).toFixed(2)} 小时 · 达标 ${evidence.route_events} 次` +
+          ` · ${evidence.selection_reason}`;
+      }
     } else if (result.status === "unknown") {
       message = "核心尚无确认回执，可按相同身份再次查询。";
     } else message = `请求被拒绝（${result.reason}）`;

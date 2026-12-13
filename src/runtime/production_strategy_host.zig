@@ -36,6 +36,7 @@ const Request = struct {
         portfolio_identity: []const u8,
         config_version: u64,
         scopes: []const struct { exchange_account: []const u8, instrument: []const u8 } = &.{},
+        config_json: ?[]const u8 = null,
     },
     manifest: struct {
         state_schema: struct { identity: []const u8, version: u32 },
@@ -49,6 +50,54 @@ const Request = struct {
     checkpoint_cursor: u64,
     strategy_manifest: []const u8,
     checkpoint_manifest: []const u8,
+};
+
+pub const ShadowPair = struct {
+    direction: i8,
+    legs: [2]struct {
+        venue: u64,
+        account: u128,
+        instrument: u128,
+        rules_version: u32,
+        product: @FieldType(trading.InstrumentEntry, "product"),
+        base_asset: u64,
+        quote_asset: u64,
+        minimum_lots: u64,
+        minimum_notional_atoms: u64,
+    },
+
+    fn fromConfig(gpa: std.mem.Allocator, config: []const u8) !ShadowPair {
+        const parsed = try std.json.parseFromSlice(struct {
+            direction: i8,
+            legs: [2]struct {
+                venue: u64,
+                account: []const u8,
+                product: enum { spot, linear },
+                rules: struct {
+                    instrument: []const u8,
+                    version: u32,
+                    base_asset: u64,
+                    quote_asset: u64,
+                    min_lots: u64,
+                    min_notional_atoms: u64,
+                },
+            },
+        }, gpa, config, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        var result: ShadowPair = .{ .direction = parsed.value.direction, .legs = undefined };
+        for (parsed.value.legs, &result.legs) |leg, *out| out.* = .{
+            .venue = leg.venue,
+            .account = try parseIdentity(leg.account),
+            .instrument = try parseIdentity(leg.rules.instrument),
+            .rules_version = leg.rules.version,
+            .product = if (leg.product == .spot) .spot else .isolated_linear,
+            .base_asset = leg.rules.base_asset,
+            .quote_asset = leg.rules.quote_asset,
+            .minimum_lots = leg.rules.min_lots,
+            .minimum_notional_atoms = leg.rules.min_notional_atoms,
+        };
+        return result;
+    }
 };
 
 pub const Host = struct {
@@ -76,6 +125,7 @@ pub const Host = struct {
     order_queries_declared: bool = false,
     order_cancels_declared: bool = false,
     maker_intents_declared: bool = false,
+    shadow_pair: ?ShadowPair = null,
     queries: [trading.oms.max_orders]PendingQuery = undefined,
     query_count: usize = 0,
 
@@ -201,6 +251,11 @@ pub const Host = struct {
             .order_queries_declared = declares(request.manifest.output_kinds, "order_query"),
             .order_cancels_declared = declares(request.manifest.output_kinds, "order_cancel"),
             .maker_intents_declared = declares(request.manifest.output_kinds, "maker_intent"),
+            .shadow_pair = if (config.expected_strategy_manifest != null and request.manifest.opening_receipts and
+                declares(request.manifest.output_kinds, "intent_group") and request.binding.config_json != null)
+                ShadowPair.fromConfig(init.gpa, request.binding.config_json.?) catch null
+            else
+                null,
         };
         errdefer host.pipe.process.deinit(init.io);
         try host.pipe.submit(init.io, .{ .begin = .{

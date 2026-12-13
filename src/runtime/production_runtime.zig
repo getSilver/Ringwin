@@ -523,7 +523,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
                 else if (command == .native_strategy_request)
                     active_engine.nativeRequest(init.gpa, request)
                 else
-                    production_engine.changePairApproval(active_engine.owner, init.gpa, request)) catch |err|
+                    active_engine.mutatePairApproval(init.gpa, request)) catch |err|
                     try std.json.Stringify.valueAlloc(init.gpa, .{ .@"error" = @errorName(err) }, .{});
                 defer init.gpa.free(response);
                 if (response.len > production_engine.max_authority_bytes) return error.InvalidAuthorityFrame;
