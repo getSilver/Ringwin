@@ -733,6 +733,7 @@ class ScannerConsole:
                 request["history_evidence"] = evidence
             response = dict(identity=selection["identity"], status="pending", trading_qualified=False)
             self.history.request(selection["identity"], request, response)
+            self._record("requests", selection["identity"], dict(selection=selection, candidate=row, core=binding))
             self._record("operations", secrets.token_hex(16), dict(action="pair_request", identity=selection["identity"]))
             return self._query_or_submit(selection["identity"], request, submit=True)
 
@@ -896,10 +897,10 @@ class ScannerConsole:
             receipt["history_evidence"] = document["history_evidence"]
         return receipt
 
-    def approval_history_evidence(self, identity, strategy, portfolio):
+    def approval_history_evidence(self, receipt, strategy, portfolio):
         with self.lock:
-            saved = self._saved_approval(identity)
-            if saved and saved["receipt"] and (saved["selection"]["strategy_identity"],
+            saved = self._saved_approval(receipt["identity"])
+            if saved and saved["receipt"] == receipt and (saved["selection"]["strategy_identity"],
                     saved["selection"]["portfolio_identity"]) == (str(int(strategy, 16)), str(int(portfolio, 16))):
                 return saved.get("history_evidence")
         return None
@@ -957,6 +958,8 @@ class ScannerConsole:
             if self.deployment_authority is not None and response["status"] == "accepted":
                 if uint_text(result["core_version"], maximum=MAX_CORE_VERSION) != int(request["core"]["expected_version"]) + 1:
                     raise ValueError("core pair confirmation version")
+                if "shadow" in request["core"] and result.get("shadow") != request["core"]["shadow"]:
+                    raise ValueError("core pair confirmation shadow deployment")
                 self._verify_deployed_receipt(result.get("pair"), request["core"])
                 response["observation_legs"] = request["candidate"].get("legs", [])
                 if path is not None:
@@ -973,8 +976,6 @@ class ScannerConsole:
                 del self.pending_approvals[identity]
         except (OSError, ValueError, KeyError, TypeError) as error:
             response = dict(identity=identity, status="unknown", reason=str(error), trading_qualified=False)
-        if submit:
-            self._record("requests", identity, dict(selection=request["selection"], candidate=request["candidate"], core=request["core"]))
         self.history.request(identity, request, response)
         return response
 

@@ -54,6 +54,7 @@ const Request = struct {
 
 pub const ShadowPair = struct {
     direction: i8,
+    base_scale: u8,
     legs: [2]struct {
         venue: u64,
         account: u128,
@@ -64,11 +65,36 @@ pub const ShadowPair = struct {
         quote_asset: u64,
         minimum_lots: u64,
         minimum_notional_atoms: u64,
+        quote_scale: u8,
+        quote_atoms_per_base_atom: Fraction,
+        base_atoms_per_lot: Fraction,
     },
+
+    const Fraction = struct {
+        numerator: i128,
+        denominator: i128 = 1,
+
+        fn parse(value: std.json.Value) !Fraction {
+            if (value == .integer) return .{ .numerator = value.integer };
+            if (value != .string) return error.InvalidShadowPairUnits;
+            if (std.mem.indexOfScalar(u8, value.string, '/')) |slash| {
+                const denominator = try std.fmt.parseInt(i128, value.string[slash + 1 ..], 10);
+                if (denominator <= 0) return error.InvalidShadowPairUnits;
+                return .{ .numerator = try std.fmt.parseInt(i128, value.string[0..slash], 10), .denominator = denominator };
+            }
+            const decimal = try trading.canonical.Decimal.parse(value.string);
+            return .{ .numerator = decimal.coefficient, .denominator = std.math.pow(i128, 10, decimal.scale) };
+        }
+
+        pub fn matches(self: Fraction, numerator: i384, denominator: i384) bool {
+            return @as(i384, self.numerator) * denominator == numerator * self.denominator;
+        }
+    };
 
     fn fromConfig(gpa: std.mem.Allocator, config: []const u8) !ShadowPair {
         const parsed = try std.json.parseFromSlice(struct {
             direction: i8,
+            base_scale: u8,
             legs: [2]struct {
                 venue: u64,
                 account: []const u8,
@@ -80,11 +106,15 @@ pub const ShadowPair = struct {
                     quote_asset: u64,
                     min_lots: u64,
                     min_notional_atoms: u64,
+                    quote_unit: struct { []const u8, u8 },
+                    tick_quote_atoms_per_base_atom: std.json.Value,
+                    base_atoms_per_lot: std.json.Value,
                 },
             },
         }, gpa, config, .{ .ignore_unknown_fields = true });
         defer parsed.deinit();
-        var result: ShadowPair = .{ .direction = parsed.value.direction, .legs = undefined };
+        if (parsed.value.base_scale > trading.canonical.Decimal.max_scale) return error.InvalidShadowPairUnits;
+        var result: ShadowPair = .{ .direction = parsed.value.direction, .base_scale = parsed.value.base_scale, .legs = undefined };
         for (parsed.value.legs, &result.legs) |leg, *out| out.* = .{
             .venue = leg.venue,
             .account = try parseIdentity(leg.account),
@@ -95,6 +125,9 @@ pub const ShadowPair = struct {
             .quote_asset = leg.rules.quote_asset,
             .minimum_lots = leg.rules.min_lots,
             .minimum_notional_atoms = leg.rules.min_notional_atoms,
+            .quote_scale = leg.rules.quote_unit[1],
+            .quote_atoms_per_base_atom = try Fraction.parse(leg.rules.tick_quote_atoms_per_base_atom),
+            .base_atoms_per_lot = try Fraction.parse(leg.rules.base_atoms_per_lot),
         };
         return result;
     }

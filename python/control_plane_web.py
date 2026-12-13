@@ -750,7 +750,7 @@ class ControlPlaneApp:
                 raise OSError("核心名单权威连接不可用")
             result = submit(command)
             if operation == "pair_approval_status" and result["status"] == "accepted":
-                evidence = self.scanner_console.approval_history_evidence(command["identity"], strategy, portfolio)
+                evidence = self.scanner_console.approval_history_evidence(result, strategy, portfolio)
                 if evidence is not None:
                     result["history_evidence"] = evidence
             if operation in ("revoke_pair", "pair_revocation_status") and result["status"] == "accepted":

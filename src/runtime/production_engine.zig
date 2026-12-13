@@ -964,7 +964,7 @@ pub const Engine = struct {
         const ready_strategy = if (self.host) |host| try host.readyStrategy(self.owner) else null;
         if (self.public_manifest != null and std.mem.eql(u8, request.value.operation, "strategy_instances"))
             return readStrategyInstances(gpa, try self.owner.source(), ready_strategy, self.public_manifest);
-        return readStrategyAuthority(self.owner, gpa, bytes, ready_strategy);
+        return readStrategyAuthorityScoped(self.owner, gpa, bytes, ready_strategy, self.public_manifest);
     }
 
     pub fn mutatePairApproval(self: *Engine, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
@@ -1134,7 +1134,7 @@ const PairApproval = struct {
     } = null,
 };
 
-fn validateShadowPair(engine: ?*const Engine, selection: PairApproval, request: pair.Request) !void {
+fn validateShadowPair(engine: ?*const Engine, shard: *const trading.TradingShard, selection: PairApproval, request: pair.Request) !void {
     const target = selection.shadow orelse return error.ShadowDeploymentRequired;
     const active = engine orelse return error.ShadowDeploymentRequired;
     const manifest = active.public_manifest orelse return error.LiveBookRunRequired;
@@ -1153,9 +1153,14 @@ fn validateShadowPair(engine: ?*const Engine, selection: PairApproval, request: 
         const book = for (run.public_books) |book| {
             if (book.venue == leg.venue and book.instrument == leg.instrument and book.version == leg.rules_version) break book;
         } else return if (index == 0) error.ShadowGatewayFirstLegMismatch else error.ShadowGatewaySecondLegMismatch;
+        const rules = shard.pairInstrument(leg.account, leg.instrument).?;
+        const unit = std.math.pow(i128, 10, configured.base_scale);
         if (leg.venue != scope.venue or leg.account != scope.account or leg.instrument != scope.instrument or
             leg.rules_version != scope.rules_version or selected.product != scope.product or
             selected.base_asset != scope.base_asset or selected.settlement_asset != scope.quote_asset or
+            selected.base_scale != configured.base_scale or selected.settlement_scale != scope.quote_scale or
+            !scope.quote_atoms_per_base_atom.matches(rules.margin.price_tick_atoms, unit) or
+            !scope.base_atoms_per_lot.matches(@as(i384, rules.rules.quantity_numerator) * unit, rules.rules.quantity_denominator) or
             book.minimum_lots != scope.minimum_lots or book.minimum_notional_atoms != scope.minimum_notional_atoms)
             return if (index == 0) error.ShadowStrategyFirstLegMismatch else error.ShadowStrategySecondLegMismatch;
     }
@@ -1211,16 +1216,25 @@ fn pairOutcome(gpa: std.mem.Allocator, identity: u128, status: []const u8, reaso
     return std.json.Stringify.valueAlloc(gpa, .{ .identity = try std.fmt.bufPrint(&id, "{d}", .{identity}), .status = status, .reason = reason }, .{});
 }
 
-fn pairReceipt(gpa: std.mem.Allocator, record: pair.Record) ![]u8 {
+fn pairReceipt(gpa: std.mem.Allocator, record: pair.Record, manifest: ?shadow_run.Loaded) ![]u8 {
     var id: [39]u8 = undefined;
     var version: [20]u8 = undefined;
     var barrier: [20]u8 = undefined;
+    var deployment: [39]u8 = undefined;
+    var config: [20]u8 = undefined;
+    var run: [20]u8 = undefined;
+    const scope: ?struct { run: []const u8, deployment: []const u8, config_version: []const u8 } = if (manifest) |loaded| .{
+        .run = try std.fmt.bufPrint(&run, "{d}", .{loaded.parsed.value.simulation_run_identity}),
+        .deployment = try std.fmt.bufPrint(&deployment, "{d}", .{loaded.deployment_identity}),
+        .config_version = try std.fmt.bufPrint(&config, "{d}", .{record.request.config_version}),
+    } else null;
     return std.json.Stringify.valueAlloc(gpa, .{
         .identity = try std.fmt.bufPrint(&id, "{d}", .{record.request.identity}),
         .status = "accepted",
         .core_version = try std.fmt.bufPrint(&version, "{d}", .{record.version}),
         .barrier = try std.fmt.bufPrint(&barrier, "{d}", .{record.barrier}),
         .pair = strategy_authority.pairListEntry(record.request),
+        .shadow = scope,
     }, .{});
 }
 
@@ -1261,14 +1275,14 @@ fn revokePair(owner: *Owner, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
     const shard = try owner.source();
     const index = shard.pairRevocationIndex(request) catch |err|
         return pairOutcome(gpa, request.identity, "rejected", @errorName(err));
-    if (revocationRecord(shard, index)) |record| return pairReceipt(gpa, record);
+    if (revocationRecord(shard, index)) |record| return pairReceipt(gpa, record, null);
     if (shard.currentPairApproval(request.strategy, index) == null)
         return pairOutcome(gpa, request.identity, "rejected", "PairApprovalSuperseded");
     const event_identity = try std.math.add(u64, shard.authoritativeBarrier(), 1);
     _ = owner.apply(.{ .core = .{ .identity = event_identity, .payload = .{ .pair_trading_revocation = request } } }) catch |err|
         return pairOutcome(gpa, request.identity, "unknown", @errorName(err));
     const record = revocationRecord(try owner.source(), index) orelse return error.PairConfirmationUnavailable;
-    return pairReceipt(gpa, record);
+    return pairReceipt(gpa, record, null);
 }
 
 /// Resolve the selected legs against the Writer's deployment and acknowledge committed approval.
@@ -1284,12 +1298,12 @@ fn approvePairScoped(owner: *Owner, gpa: std.mem.Allocator, bytes: []const u8, e
     const shard = try owner.source();
     const request = resolvePairApproval(shard, selection) catch |err|
         return pairOutcome(gpa, selection.identity, "rejected", @errorName(err));
-    if (preview or selection.shadow != null) validateShadowPair(engine, selection, request) catch |err|
+    if (preview or selection.shadow != null) validateShadowPair(engine, shard, selection, request) catch |err|
         return pairOutcome(gpa, selection.identity, "rejected", @errorName(err));
     if (!preview) if (shard.pair_authorizations.receipt(request.identity)) |record| {
         if (!std.meta.eql(record.request, request))
             return pairOutcome(gpa, request.identity, "rejected", "PairAuthorizationIdentityConflict");
-        return pairReceipt(gpa, record);
+        return pairReceipt(gpa, record, if (engine) |active| active.public_manifest else null);
     };
     shard.validatePairAuthorization(request) catch |err| return pairOutcome(gpa, request.identity, "rejected", @errorName(err));
     if (request.expected_version != shard.pair_authorizations.version)
@@ -1310,10 +1324,14 @@ fn approvePairScoped(owner: *Owner, gpa: std.mem.Allocator, bytes: []const u8, e
     _ = owner.apply(.{ .core = .{ .identity = event_identity, .payload = .{ .pair_trading_authorization = request } } }) catch |err|
         return pairOutcome(gpa, request.identity, "unknown", @errorName(err));
     const record = (try owner.source()).pair_authorizations.receipt(request.identity) orelse return error.PairConfirmationUnavailable;
-    return pairReceipt(gpa, record);
+    return pairReceipt(gpa, record, if (engine) |active| active.public_manifest else null);
 }
 
 pub fn readStrategyAuthority(owner: *const Owner, gpa: std.mem.Allocator, bytes: []const u8, ready_strategy: ?u128) ![]u8 {
+    return readStrategyAuthorityScoped(owner, gpa, bytes, ready_strategy, null);
+}
+
+fn readStrategyAuthorityScoped(owner: *const Owner, gpa: std.mem.Allocator, bytes: []const u8, ready_strategy: ?u128, manifest: ?shadow_run.Loaded) ![]u8 {
     const Request = struct {
         operation: enum { pair_trading_list, strategy_instances, pair_authorization_version, pair_approval_status, pair_revocation_status, shadow_order },
         strategy_identity: ?[]const u8 = null,
@@ -1346,10 +1364,10 @@ pub fn readStrategyAuthority(owner: *const Owner, gpa: std.mem.Allocator, bytes:
         if (request.operation == .pair_revocation_status) {
             const index = shard.pairRevocationIndex(.{ .identity = approval, .strategy = identity, .portfolio = portfolio }) catch
                 return pairOutcome(gpa, approval, "unknown", null);
-            if (revocationRecord(shard, index)) |record| return pairReceipt(gpa, record);
+            if (revocationRecord(shard, index)) |record| return pairReceipt(gpa, record, null);
         } else if (shard.pair_authorizations.receipt(approval)) |record| {
             if (record.request.strategy == identity and record.request.portfolio == portfolio)
-                return pairReceipt(gpa, record);
+                return pairReceipt(gpa, record, manifest);
         }
         return pairOutcome(gpa, approval, "unknown", null);
     }

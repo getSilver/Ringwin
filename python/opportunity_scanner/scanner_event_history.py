@@ -39,6 +39,11 @@ class EventHistory:
                 id INTEGER PRIMARY KEY, started INTEGER NOT NULL, last INTEGER NOT NULL, state TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS coverage_retention ON coverage(last);
+            CREATE TABLE IF NOT EXISTS route_coverage (
+                route TEXT NOT NULL, started INTEGER NOT NULL, last INTEGER NOT NULL,
+                evaluated INTEGER NOT NULL, PRIMARY KEY (route, started, evaluated)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS route_coverage_retention ON route_coverage(last);
             CREATE TABLE IF NOT EXISTS gaps (wall_ms INTEGER NOT NULL, body TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS gap_retention ON gaps(wall_ms);
         """)
@@ -46,6 +51,8 @@ class EventHistory:
             self.db.execute("ALTER TABLE coverage ADD COLUMN state TEXT NOT NULL DEFAULT 'partial'")
         self.pages = {}
         self.coverage_head = None
+        self.route_heads = {}
+        self.route_head_at = None
         self.last_pruned = None
         self.count, = self.db.execute("SELECT count(*) FROM events").fetchone()
         with self.write():
@@ -82,6 +89,18 @@ class EventHistory:
         with self.write():
             self.db.execute("INSERT INTO gaps VALUES (?, ?)", (row["wall_ms"], json.dumps(row)))
         self.coverage_head = None
+        self.route_heads.clear()
+
+    def observe_routes(self, wall_ms, states):
+        heads = {}
+        for route, evaluated in states.items():
+            start, previous = self.route_heads.get(route, (wall_ms, evaluated))
+            heads[route] = (start if previous == evaluated else wall_ms, evaluated)
+        self.db.executemany("""
+            INSERT INTO route_coverage VALUES (?, ?, ?, ?)
+            ON CONFLICT(route, started, evaluated) DO UPDATE SET last = excluded.last
+        """, ((route, start, wall_ms, evaluated) for route, (start, evaluated) in heads.items()))
+        return heads
 
     def prune(self, now):
         self.expire_pages()
@@ -92,9 +111,12 @@ class EventHistory:
             dropped = self.db.execute("DELETE FROM events WHERE last < ?", (cutoff,)).rowcount
             self.db.execute("DELETE FROM gaps WHERE wall_ms < ?", (cutoff,))
             self.db.execute("DELETE FROM coverage WHERE last < ?", (cutoff,))
+            self.db.execute("DELETE FROM route_coverage WHERE last < ?", (cutoff,))
         if self.coverage_head is not None and self.db.execute(
                 "SELECT 1 FROM coverage WHERE id = ?", (self.coverage_head[0],)).fetchone() is None:
             self.coverage_head = None
+        if self.route_head_at is not None and self.route_head_at < cutoff:
+            self.route_heads.clear()
         self.count -= dropped
         self.last_pruned = now
 
@@ -118,8 +140,14 @@ class EventHistory:
             SELECT count(*), coalesce(sum(min(last, ?) - max(started, ?)), 0) FROM events
             WHERE last >= ? AND started <= ? AND json_extract(body, '$.payload.candidate.id') = ?
         """, (end, start, start, end, event["payload"]["candidate"]["id"])).fetchone()
+        observed, evaluated = self.db.execute("""
+            SELECT sum(min(last, ?) - max(started, ?)),
+                   sum(evaluated * (min(last, ?) - max(started, ?))) FROM route_coverage
+            WHERE route = ? AND last >= ? AND started <= ?
+        """, (end, start, end, start, event["payload"]["candidate"]["id"], start, end)).fetchone()
         return dict(window_start_wall_ms=start, window_end_wall_ms=end, route_events=count,
-                    route_qualified_wall_ms=duration, coverage_gaps=len(coverage["gaps"]),
+                    route_qualified_wall_ms=duration, route_observed_wall_ms=observed,
+                    route_evaluated_wall_ms=evaluated, coverage_gaps=len(coverage["gaps"]),
                     **{key: coverage[key] for key in ("observed_wall_ms", "evaluated_wall_ms", "coverage_complete")})
 
     def coverage(self, db, start, end):

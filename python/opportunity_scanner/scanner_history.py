@@ -246,8 +246,10 @@ class History:
                     event["payload"]["leg_evidence"] = [leg_evidence.get(tuple(leg)) for leg in row["pair"]]
                 event["payload"]["evaluated_at_ns"] = envelope["snapshot"]["at_ns"]
                 changed[event_id] = event
+            route_states = {row["id"]: row["status"] in ("evaluated", "rejected") for row in rows
+                            if row.get("legs") and all(leg.get("depth") is not None for leg in row["legs"])}
             self._commit_events(changed, observed_at=wall_ms if observed and coverage else None,
-                                coverage=coverage, interrupt=observed and not coverage)
+                                coverage=coverage, interrupt=observed and not coverage, route_states=route_states)
             self._put(self.batches, "batches", identity, dict(kind="batches", identity=identity, session=session,
                 sequence=sequence, wall_ms=wall_ms, payload=envelope, threshold=threshold))
             self.batch_heads[session] = sequence, fingerprint, wall_ms
@@ -258,14 +260,18 @@ class History:
                 self.evidence_bytes += len(content.encode())
             self._trim(now)
 
-    def _commit_events(self, changed, *, observed_at=None, coverage=None, interrupt=True):
+    def _commit_events(self, changed, *, observed_at=None, coverage=None, interrupt=True, route_states=None):
         if self.event_store is not None:
             store = self.event_store
             with store.write():
                 for event in changed.values():
                     store.save_event(event)
                 head = store.observe(observed_at, coverage) if observed_at is not None else store.coverage_head
+                route_heads = store.observe_routes(observed_at, route_states) if observed_at is not None else store.route_heads
             store.coverage_head = None if interrupt else head
+            store.route_heads = {} if interrupt else route_heads
+            if observed_at is not None:
+                store.route_head_at = observed_at
             store.count += sum(identity not in self.events for identity in changed)
         for identity, event in changed.items():
             selector = event["session"], event["candidate"]
