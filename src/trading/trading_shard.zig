@@ -769,20 +769,32 @@ pub const TradingShard = struct {
             self.pending_history_candidate != null or self.pending_safety_history_candidate != null or self.deferred_history_admission_count != 0)
             return error.CycleNotClosed;
         var proof: @import("cycle_occupancy.zig").Closure = .{ .strategy = strategy, .first_sequence = first_sequence, .content_digest = cycle.content_digest, .reconciliation_roots = undefined };
+        const shadow = @import("../model/shadow_stream.zig").decisionRun(self.decision_stream_identity) != null;
         var view: TradingShard = undefined;
         copyTradingState(&view, self);
         for (cycle.members[0..cycle.count], 0..) |member, index| {
             const partition = if (member.account == self.primary_account_identity) null else self.secondaryAccountIndex(member.account) orelse return error.CycleNotClosed;
             if (partition) |account_index| view.exchangeAccountView(account_index);
             defer if (partition) |account_index| view.exchangeAccountView(account_index);
-            const cursor = view.reconciliation_cursor orelse return error.CycleNotClosed;
-            const archive = view.reconciliation_archive orelse return error.CycleNotClosed;
-            if (archive.receipt.root.barrier < cycle.fact_sequence or view.pending_reconciliation_window != null or
-                view.open_economic_fact_count != 0 or view.open_economic_unknown_time_count != 0 or
-                cursor.closed_economic_fact_count != try view.totalEconomicFactCount() or
+            if (view.pending_reconciliation_window != null or view.open_economic_unknown_time_count != 0 or
                 view.economic_fault_count != 0 or view.unresolvedEconomicGate() or
                 view.economic_projection.reconciliation_break or view.economic_projection.suspense_settlement_atoms != 0 or
                 view.economic_projection.suspense_native_asset_count != 0) return error.CycleNotClosed;
+            const through = if (shadow) blk: {
+                const account = self.deployment.account(member.account) orelse return error.CycleNotClosed;
+                if (account.environment != .simulation or now_utc_ns != null) return error.CycleNotClosed;
+                // The isolated Writer owns the complete simulated execution
+                // and account history. Its ledger is the account-side proof.
+                proof.reconciliation_roots[index] = view.economic_projection.semanticDigest();
+                break :blk std.math.maxInt(u64);
+            } else blk: {
+                const cursor = view.reconciliation_cursor orelse return error.CycleNotClosed;
+                const archive = view.reconciliation_archive orelse return error.CycleNotClosed;
+                if (archive.receipt.root.barrier < cycle.fact_sequence or view.open_economic_fact_count != 0 or
+                    cursor.closed_economic_fact_count != try view.totalEconomicFactCount()) return error.CycleNotClosed;
+                proof.reconciliation_roots[index] = cursor.root_digest;
+                break :blk cursor.through_utc_ns;
+            };
             try view.economic_projection.assertClosed();
             const entry = view.instrumentEntry(member.instrument) orelse return error.CycleNotClosed;
             const owned = view.economic_projection.portfolioLayer(cycle.portfolio) orelse return error.CycleNotClosed;
@@ -813,7 +825,7 @@ pub const TradingShard = struct {
                     const rule = self.cycles.residualRule(asset) orelse return error.ResidualDisabled;
                     const definition = view.asset_registry.get(asset) orelse return error.CycleResidual;
                     const unit = try view.baseAtomsPerLot(entry);
-                    if (atoms <= 0 or atoms >= unit.atoms or rule.asset_version != definition.definition.version or now < cursor.through_utc_ns)
+                    if (atoms <= 0 or atoms >= unit.atoms or rule.asset_version != definition.definition.version or now < through)
                         return error.CycleResidual;
                     // A shared Asset's other instrument must not donate its inventory to this cycle.
                     for (owned.instrument_positions[0..owned.instrument_position_count]) |other|
@@ -860,7 +872,7 @@ pub const TradingShard = struct {
                 if ((order.state != .filled and order.state != .canceled and order.state != .rejected) or
                     order.reservation_active or order.reservation.atoms != 0 or order.pending_reservation != null or order.pending_previous_spec != null or
                     order.pending_basis_quantity != 0 or order.replacement != null or
-                    order.terminal_observed_at_utc_ns == 0 or order.terminal_observed_at_utc_ns > cursor.through_utc_ns or
+                    order.terminal_observed_at_utc_ns == 0 or order.terminal_observed_at_utc_ns > through or
                     order.cumulative_quantity != try view.economic_projection.appliedCanonicalFillQuantity(order.id)) return error.CycleNotClosed;
                 var belongs = false;
                 var completed = false;
@@ -881,7 +893,6 @@ pub const TradingShard = struct {
                 if (order.strategy_instance != strategy) return error.CycleNotClosed;
             }
             if (!found) return error.CycleNotClosed;
-            proof.reconciliation_roots[index] = cursor.root_digest;
         }
         return proof;
     }
@@ -3257,6 +3268,17 @@ pub const TradingShard = struct {
         return result;
     }
 
+    /// The isolated account's committed fills are the source of its holdings.
+    pub fn shadowNetExchangePosition(self: *const TradingShard, instrument: canonical.InstrumentIdentity) !canonical.InstrumentQuantity {
+        const entry = self.instrumentEntry(instrument) orelse return error.UnknownOmsInstrument;
+        const exchange = &self.economic_projection.exchange;
+        const lots = if (entry.product == .spot) blk: {
+            const unit = try self.baseAtomsPerLot(entry);
+            break :blk @divFloor(exchange.spotInventoryAtoms(unit.asset), unit.atoms);
+        } else exchange.positionForInstrument(instrument).quantity;
+        return .{ .instrument = instrument, .rules_version = entry.rules.version, .lots = lots };
+    }
+
     /// Native holdings retain sublot residuals; they are never order quantities.
     pub fn currentSpotAssetBalance(self: *const TradingShard, instrument: canonical.InstrumentIdentity) ?canonical.AssetAmount {
         if (!self.canonical_account.valid or self.canonical_account.exchange_account != self.exchange_account_identity) return null;
@@ -4764,7 +4786,7 @@ pub const TradingShard = struct {
             }
         }
         if (native_fee) |charge| _ = try self.consumeResidualAtoms(.fill, fill.identity, order.portfolio, order.strategy_instance, original_cycle, fill.instrument, charge.asset, charge.atoms, payload_digest);
-        const changed = try self.economic_projection.applyCanonicalFillWithSource(.{
+        const changed = try self.economic_projection.applyCanonicalFillForRun(.{
             .inventory_only_lots = inventory_only_lots,
             .identity = fill_id,
             .order_id = order_id,
@@ -4788,7 +4810,7 @@ pub const TradingShard = struct {
             .exchange_margin_ppm = if (instrument_config.margin_configured) instrument_config.margin.venue_initial_margin_ppm else self.venue_initial_margin_ppm,
             .margin_rounding_atoms = if (instrument_config.margin.native) |native| native.margin_rounding_atoms else 1,
             .product = instrument_config.product,
-        }, payload_digest, .{ .canonical_fill = fill, .exchange_account = self.exchange_account_identity, .portfolio = if (order.portfolio != 0) order.portfolio else if (!self.deployment.sealed) self.portfolio_identity else return error.DeploymentBindingMismatch, .strategy = order.strategy_instance, .cycle_first_sequence = original_cycle });
+        }, payload_digest, .{ .canonical_fill = fill, .exchange_account = self.exchange_account_identity, .portfolio = if (order.portfolio != 0) order.portfolio else if (!self.deployment.sealed) self.portfolio_identity else return error.DeploymentBindingMismatch, .strategy = order.strategy_instance, .cycle_first_sequence = original_cycle }, @import("../model/shadow_stream.zig").decisionRun(self.decision_stream_identity) != null);
         if (!changed) return;
         try self.rememberEconomicTime(fill_id, .fill, payload_digest, fill.venue_fill_time_utc_ns);
         try self.checkEconomicRanges();
@@ -6261,13 +6283,21 @@ pub const TradingShard = struct {
                     if (!matched) return error.InvalidHostRevocation;
                 } else {
                     var authority = self.strategyAuthority(revocation.strategy_identity);
-                    if (revocation.activation_identity == 0 or revocation.activation_identity != authority.host_activation_identity) return error.InvalidHostRevocation;
+                    if (revocation.activation_identity != authority.host_activation_identity or
+                        (revocation.activation_identity == 0 and revocation.reason != .shadow_recovery)) return error.InvalidHostRevocation;
                     authority.host_activation_identity = 0;
                     authority.host_activation_barrier = 0;
                     authority.host_activation_session = .{ .fencing = 0, .shard = 0, .generation = 0 };
                     authority.host_activation_fact_sequence = 0;
                     authority.host_activation_state_digest = @splat(0);
                     try self.storeStrategyAuthority(authority);
+                }
+                if (revocation.reason == .shadow_recovery) {
+                    if (revocation.session != null or @import("../model/shadow_stream.zig").decisionRun(self.decision_stream_identity) == null)
+                        return error.InvalidHostRevocation;
+                    self.operational_state.trading_authorized = false;
+                    if (self.operational_state.mode == .trading) self.operational_state.mode = .ready;
+                    self.operational_state.version += 1;
                 }
                 if (revocation.reason == .fault and self.operational_state.initialized) try self.applyOperationalGate(.{
                     .gate_identity = 0x484f53544641554c + @as(u128, self.authoritativeBarrier()),

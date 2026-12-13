@@ -212,6 +212,9 @@ pub const GatewayRole = struct {
         defer adapter.liquidity = null;
         const first_sequence = adapter.next_event_identity;
         if (adapter.live_ioc and source.command.operation == .place and self.gateway.committedCommandNeverAttempted(source)) {
+            const delay = self.shadow.?.parsed.value.latency_profile.venue_arrival_ns;
+            const admitted_at = source.command.authority.dispatch_deadline_monotonic_ns -| capability.max_dispatch_age_ns;
+            if (delay != 0 and monotonic < admitted_at +| delay) return error.SimulationArrivalPending;
             const cause: ?canonical.CanonicalRejectReason = if (monotonic >= source.command.authority.dispatch_deadline_monotonic_ns)
                 .deadline_expired
             else if (adapter.liquidity == null or !source.market_healthy)
@@ -230,8 +233,14 @@ pub const GatewayRole = struct {
         if (result != .accepted) return self.dispatchUnknown(adapter, source, first_sequence, error.DispatchNotAccepted);
         var batch = (try adapter.adapter().tryDrain()) orelse
             return self.dispatchUnknown(adapter, source, first_sequence, error.MissingVenueResult);
+        const visibility = if (self.shadow) |manifest| manifest.parsed.value.latency_profile.receipt_visibility_ns else 0;
         for (batch.events[0..batch.len]) |*record| {
             if (record.event == .fill) record.event.fill.venue_fill_time_utc_ns = adapter.receipt_times.source_utc_ns;
+            if (visibility != 0) {
+                record.envelope.times.monotonic_ns = record.envelope.times.monotonic_ns.? +| visibility;
+                record.envelope.times.receive_utc_ns = record.envelope.times.receive_utc_ns.? +| visibility;
+                record.envelope.times.audit_utc_ns = record.envelope.times.receive_utc_ns;
+            }
         }
         return batch;
     }

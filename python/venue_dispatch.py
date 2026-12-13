@@ -25,6 +25,11 @@ def relay_committed_commands(engine, gateway, command_ids):
     A lost reply leaves the outcome unknown. The caller must reconcile before
     resuming this group.
     """
+    receipts, unresolved = collect_committed_commands(engine, gateway, command_ids)
+    return commit_dispatch_receipts(engine, gateway, receipts, unresolved)
+
+
+def collect_committed_commands(engine, gateway, command_ids):
     ids = tuple(command_ids)
     if not 1 <= len(ids) <= MAX_DISPATCH_COMMANDS or len(set(ids)) != len(ids) or any(
             type(identity) is not int or not 0 < identity < 1 << 64 for identity in ids):
@@ -42,6 +47,10 @@ def relay_committed_commands(engine, gateway, command_ids):
         if not member_receipts:
             unresolved.append(identity)
         receipts.extend(member_receipts)
+    return receipts, unresolved
+
+
+def commit_dispatch_receipts(engine, gateway, receipts, unresolved):
     barrier = _commit_receipts(engine, receipts)
     barrier = relay_order_queries(engine, gateway, barrier=barrier)
     if unresolved:

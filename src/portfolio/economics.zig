@@ -738,6 +738,10 @@ pub const Projection = struct {
     }
 
     pub fn applyCanonicalFillWithSource(self: *Projection, fill: Fill, payload_digest: history.Digest, source: FillSource) !bool {
+        return self.applyCanonicalFillForRun(fill, payload_digest, source, false);
+    }
+
+    pub fn applyCanonicalFillForRun(self: *Projection, fill: Fill, payload_digest: history.Digest, source: FillSource, shadow: bool) !bool {
         if (source.core_payload_len > source.core_payload_bytes.len or
             !std.mem.allEqual(u8, source.core_payload_bytes[source.core_payload_len..], 0) or
             (source.canonical_fill != null and source.core_payload_len != 0)) return error.InvalidEconomicFact;
@@ -761,7 +765,7 @@ pub const Projection = struct {
             return error.EconomicFactCapacityExceeded;
         const before = candidate.digest();
         const ledger_start = candidate.ledger_count;
-        try candidate.applyMirroredFillForPortfolio(fill, .fill, source.portfolio);
+        try candidate.applyMirroredFillForPortfolio(fill, .fill, source.portfolio, shadow);
         candidate.attributeLedger(ledger_start, source.portfolio);
         const changed = !std.mem.eql(u8, &before, &candidate.digest());
         const quantity = std.math.cast(i64, fill.quantity.lots) orelse return error.Overflow;
@@ -1484,10 +1488,10 @@ pub const Projection = struct {
     }
 
     fn applyMirroredFill(self: *Projection, fill: Fill, kind: FactKind) !void {
-        return self.applyMirroredFillForPortfolio(fill, kind, self.primary_portfolio_identity);
+        return self.applyMirroredFillForPortfolio(fill, kind, self.primary_portfolio_identity, false);
     }
 
-    fn applyMirroredFillForPortfolio(self: *Projection, fill: Fill, kind: FactKind, identity: u128) !void {
+    fn applyMirroredFillForPortfolio(self: *Projection, fill: Fill, kind: FactKind, identity: u128, shadow: bool) !void {
         const owned = try self.portfolioLayerMutable(identity);
         if (fill.inventory_only_lots < 0 or fill.inventory_only_lots > fill.quantity.lots or
             (fill.inventory_only_lots != 0 and (fill.product != .spot or fill.side != .sell)) or
@@ -1519,8 +1523,8 @@ pub const Projection = struct {
         }
         var portfolio = owned.*;
         var exchange = self.exchange;
-        const portfolio_movement = try applyFillToLayer(&portfolio, fill, fill.portfolio_margin_ppm);
-        const exchange_movement = try applyFillToLayer(&exchange, fill, fill.exchange_margin_ppm);
+        const portfolio_movement = try applyFillToLayer(&portfolio, fill, fill.portfolio_margin_ppm, shadow);
+        const exchange_movement = try applyFillToLayer(&exchange, fill, fill.exchange_margin_ppm, shadow);
         if (self.extra_portfolio_count == 0 and portfolio_movement != exchange_movement) return error.EconomicLayerMismatch;
         self.netting_settlement_atoms = try std.math.add(i128, self.netting_settlement_atoms, try std.math.sub(i128, exchange_movement, portfolio_movement));
         for ([_]struct { amount: ?canonical.AssetAmount, account: LedgerAccount }{
@@ -1712,8 +1716,8 @@ pub const Projection = struct {
             self.seen_count += 1;
             var portfolio = self.portfolio;
             var exchange = self.exchange;
-            const portfolio_movement = try applyFillToLayer(&portfolio, fill, fill.portfolio_margin_ppm);
-            const exchange_movement = try applyFillToLayer(&exchange, fill, fill.exchange_margin_ppm);
+            const portfolio_movement = try applyFillToLayer(&portfolio, fill, fill.portfolio_margin_ppm, false);
+            const exchange_movement = try applyFillToLayer(&exchange, fill, fill.exchange_margin_ppm, false);
             self.netting_settlement_atoms = try std.math.add(i128, self.netting_settlement_atoms, try std.math.sub(i128, exchange_movement, portfolio_movement));
             if (forced.expected_realized_pnl_atoms) |expected| {
                 if (try std.math.sub(i128, exchange.realized_pnl_atoms, self.exchange.realized_pnl_atoms) != expected)
@@ -1748,7 +1752,7 @@ pub const Projection = struct {
         self.seen[self.seen_count] = .{ .identity = forced.identity, .kind = .forced_execution, .fingerprint = fingerprint };
         self.seen_count += 1;
         var exchange = self.exchange;
-        const movement = try applyFillToLayer(&exchange, fill, fill.exchange_margin_ppm);
+        const movement = try applyFillToLayer(&exchange, fill, fill.exchange_margin_ppm, false);
         exchange.penalty_atoms = try std.math.add(i128, exchange.penalty_atoms, penalty);
         exchange.settlement_balance_atoms = try std.math.sub(i128, exchange.settlement_balance_atoms, penalty);
         const cash_change = try std.math.sub(i128, exchange.settlement_balance_atoms, self.exchange.settlement_balance_atoms);
@@ -2123,7 +2127,7 @@ fn sameAttributedEconomics(portfolio: Layer, exchange: Layer) bool {
         portfolio.unrealized_pnl_atoms == exchange.unrealized_pnl_atoms;
 }
 
-fn applyFillToLayer(layer: *Layer, fill: Fill, margin_ppm: i64) !i128 {
+fn applyFillToLayer(layer: *Layer, fill: Fill, margin_ppm: i64, shadow: bool) !i128 {
     const quantity = std.math.cast(i64, fill.quantity.lots) orelse return error.Overflow;
     if (fill.price_tick_value.atoms <= 0 or fill.quantity_denominator <= 0)
         return error.InvalidEconomicFact;
@@ -2159,13 +2163,20 @@ fn applyFillToLayer(layer: *Layer, fill: Fill, margin_ppm: i64) !i128 {
         // The integer tail belongs to inventory-only proceeds, preserving the exact total price.
         const gross_notional = @divFloor(try std.math.mul(i128, notional, gross_quantity), quantity);
         const realized_gross = if (gross_quantity == 0) @as(i128, 0) else try updatePosition(&entry.position, direction, gross_quantity, gross_notional);
-        const realized = try std.math.add(i128, realized_gross, try std.math.sub(i128, notional, gross_notional));
+        var realized = try std.math.add(i128, realized_gross, try std.math.sub(i128, notional, gross_notional));
         inventory.balance_atoms = next_asset;
         entry.base_asset = fill.base_atom_value.asset;
         entry.base_atoms_per_lot = fill.base_atom_value.atoms;
         entry.spot_asset_atoms = try std.math.add(i128, entry.spot_asset_atoms, delta);
         entry.base_fee_atoms = try std.math.add(i128, entry.base_fee_atoms, fill.base_fee.atoms);
         entry.base_rebate_atoms = try std.math.add(i128, entry.base_rebate_atoms, fill.base_rebate.atoms);
+        // A base-asset fee is a ledger debit, so it need not have a sale
+        // behind it. Release the remaining acquisition cost when the last
+        // sellable inventory leaves this instrument.
+        if (shadow and fill.side == .sell and entry.spot_asset_atoms == 0 and entry.position.quantity > 0) {
+            realized = try std.math.sub(i128, realized, entry.position.open_cost_atoms);
+            entry.position = .{};
+        }
         const trade_cash_delta = if (fill.side == .buy) -notional else notional;
         layer.settlement_balance_atoms = try std.math.add(i128, layer.settlement_balance_atoms, try std.math.sub(i128, trade_cash_delta, net_fee));
         layer.realized_pnl_atoms = try std.math.add(i128, layer.realized_pnl_atoms, realized);

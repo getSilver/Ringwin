@@ -54,6 +54,7 @@ pub const Engine = struct {
     latest_public: [2]?canonical.EventEnvelope = @splat(null),
     latest_depth: [2]?canonical.EventEnvelope = @splat(null),
     newest_receive: u64 = 0,
+    funding_row: usize = 0,
     host: ?*strategy_host.Host = null,
     native: ?*NativeAuthority = null,
     dynamic: std.ArrayList(*dynamic_strategy.Process) = .empty,
@@ -131,6 +132,16 @@ pub const Engine = struct {
                     }, .event = event });
                 }
                 try owner.completeIngressRecovery();
+                if (generation > 1) try owner.checkpointCommittedTail();
+                const current = try owner.source();
+                if (current.operational_state.trading_authorized) {
+                    const strategy = manifest.parsed.value.strategy_instance;
+                    try commitStrategyFact(owner, .{ .host_activation_revoked = .{
+                        .strategy_identity = strategy,
+                        .activation_identity = current.strategyAuthority(strategy).host_activation_identity,
+                        .reason = .shadow_recovery,
+                    } });
+                }
             }
             const strategy = manifest.parsed.value.strategy_instance;
             if (!shard.pairTradingScopeBound(strategy))
@@ -201,6 +212,10 @@ pub const Engine = struct {
             else => false,
         };
         if (self.public_book_age_ns == 0 or !market_event and record.envelope.scope == .account) {
+            if (self.public_manifest != null and canonical.FactOrigin.fromStream(record.envelope.identity.stream) != null) {
+                const awake: u64 = @intCast(std.Io.Clock.awake.now(self.owner.io).nanoseconds);
+                if ((record.envelope.times.monotonic_ns orelse 0) > awake) return error.SimulationReceiptPending;
+            }
             try commitCanonical(self.owner, record);
             return (try self.owner.source()).authoritativeBarrier();
         }
@@ -229,6 +244,8 @@ pub const Engine = struct {
                         return error.InvalidPublicBookFrame;
                 } else self.latest_depth[index] = null;
             }
+            // Public book and reference facts also consume the resident Writer trace.
+            if ((try self.owner.source()).trace.len >= 192) try self.owner.checkpoint();
             const shard = try self.owner.source();
             const market = shard.canonical_market.get(instrument);
             const version: ?u64 = switch (record.event) {
@@ -308,6 +325,8 @@ pub const Engine = struct {
     }
 
     pub fn dispatchEvidence(self: *Engine, ids: []const u64, storage: []u8) ![]const u8 {
+        if (self.public_manifest != null and !(try self.owner.source()).operational_state.effectiveTradingAuthority())
+            return error.TradingNotAuthorized;
         const books = try self.currentBooks();
         return self.owner.committedSimulationDispatch(ids, books, storage);
     }
@@ -896,6 +915,12 @@ pub const Engine = struct {
     }
 
     pub fn pumpHost(self: *Engine) !void {
+        while (true) {
+            const previous = self.funding_row;
+            try self.settleShadowFunding();
+            if (previous == self.funding_row) break;
+        }
+        try self.closeShadowCycle();
         if (self.host) |host| try host.poll(self.owner);
         for (self.dynamic.items) |process| self.pumpDynamic(process) catch |err|
             std.log.err("native strategy at decision barrier {d}: {s}", .{ self.owner.shard.authoritativeBarrier(), @errorName(err) });
@@ -911,6 +936,132 @@ pub const Engine = struct {
             if ((try self.owner.source()).tradingPauseProgress()) |progress|
                 try commitStrategyFact(self.owner, .{ .lifecycle_progress = progress });
         }
+    }
+
+    fn closeShadowCycle(self: *Engine) !void {
+        const manifest = self.public_manifest orelse return;
+        const shard = try self.owner.source();
+        if (self.owner.hasPendingCheckpoint()) return;
+        if (manifest.parsed.value.funding_schedule) |schedule| {
+            const utc: u64 = @intCast(std.Io.Clock.real.now(self.owner.io).nanoseconds);
+            if (self.funding_row < schedule.settlements.len and utc >= schedule.at(schedule.settlements[self.funding_row].slot)) return;
+        }
+        const strategy = manifest.parsed.value.strategy_instance;
+        for (shard.oms.orders[0..shard.oms.order_count]) |order| {
+            if (order.strategy_instance == strategy and order.state != .filled and
+                order.state != .canceled and order.state != .rejected) return;
+        }
+        for (shard.cycles.records[0..shard.cycles.count]) |cycle| {
+            if (cycle.strategy != strategy) continue;
+            for (cycle.members[0..cycle.count]) |member| {
+                const account = shard.accountState(member.account) orelse return error.RunManifestMismatch;
+                const portfolio = account.economic_projection.portfolioLayer(cycle.portfolio) orelse return error.RunManifestMismatch;
+                if (portfolio.instrumentPosition(member.instrument)) |position| {
+                    if (position.position.quantity != 0 or position.spot_asset_atoms != 0) break;
+                }
+            } else {
+                const proof = shard.qualifyCycleClosure(strategy, cycle.first_sequence) catch |err| switch (err) {
+                    error.CycleNotClosed, error.CycleResidual => continue,
+                    else => return err,
+                };
+                try commitStrategyFact(self.owner, .{ .cycle_closed = proof });
+                break;
+            }
+        }
+    }
+
+    fn settleShadowFunding(self: *Engine) !void {
+        const manifest = self.public_manifest orelse return;
+        const run = manifest.parsed.value;
+        const schedule = run.funding_schedule orelse return;
+        if (self.funding_row == schedule.settlements.len) return;
+        const row = schedule.settlements[self.funding_row];
+        const utc: u64 = @intCast(std.Io.Clock.real.now(self.owner.io).nanoseconds);
+        const settlement_time = schedule.at(row.slot);
+        if (utc < settlement_time) return;
+        const shard = try self.owner.source();
+        const configured = for (run.accounts) |account| {
+            if (account.venue != 21) continue;
+            for (account.rules) |rule| {
+                if (rule.instrument == schedule.instrument) break;
+            } else continue;
+            break account;
+        } else unreachable;
+        const account = shard.accountState(configured.identity).?;
+        const economics = &account.economic_projection;
+        const instrument = shard.pairInstrument(configured.identity, schedule.instrument).?;
+        if (account.economic_baseline_utc_ns == 0) return;
+        if (settlement_time <= account.economic_baseline_utc_ns) {
+            self.funding_row += 1;
+            return;
+        }
+        // Use the settlement's original time after all potentially competing IOC
+        // reports and fills are known. An unresolved order leaves this slot open.
+        for (shard.oms.orders[0..shard.oms.order_count]) |order| {
+            if (order.instrument != schedule.instrument) continue;
+            const view = try @import("production_cycle_projection.zig").orderView(shard, order);
+            if (view.reserved_atoms != 0 or view.possible_lots != 0 or
+                (view.state != .filled and view.state != .canceled and view.state != .rejected)) return;
+        }
+        const identity = (@as(u64, 1) << 63) | @as(u64, row.slot);
+        for (economics.applied_fundings[0..economics.applied_funding_count]) |funding| {
+            if (funding.funding.identity == identity) {
+                self.funding_row += 1;
+                return;
+            }
+        }
+        var lots: i128 = 0;
+        for (economics.applied_fills[0..economics.applied_fill_count]) |fill| {
+            const source = fill.source.canonical_fill orelse continue;
+            if (source.instrument != schedule.instrument) continue;
+            const fill_time = source.venue_fill_time_utc_ns orelse return;
+            if (fill_time >= settlement_time) continue;
+            lots = try std.math.add(i128, lots, if (source.side == .buy) source.quantity.lots else -source.quantity.lots);
+        }
+        if (lots != 0) {
+            const units = instrument.rules;
+            const rate = try canonical.Decimal.parse(row.rate);
+            const numerator = -@as(i512, lots) * @as(i512, row.mark_ticks) * instrument.margin.price_tick_atoms * units.quantity_numerator * rate.coefficient;
+            const denominator = @as(i512, units.quantity_denominator) * std.math.pow(i512, 10, rate.scale);
+            const amount = std.math.cast(i128, @divFloor(numerator, denominator)) orelse return error.InvalidFundingAmount;
+            const stream = try run.factStream(configured.identity);
+            const sequence = shard.authoritativeBarrier() + 1;
+            var digest: [32]u8 = undefined;
+            _ = try std.fmt.hexToBytes(&digest, row.evidence_sha256);
+            try commitCanonical(self.owner, .{
+                .envelope = .{
+                    .event_type = @intFromEnum(canonical.EventType.funding_settlement),
+                    .schema_version = canonical.schema_version,
+                    .identity = .{ .stream = stream, .sequence = sequence },
+                    .source_fact_identity = identity,
+                    .scope = .account,
+                    .venue = configured.venue,
+                    .exchange_account = configured.identity,
+                    .instrument = schedule.instrument,
+                    .asset = configured.settlement_asset,
+                    .source_stream = stream,
+                    .source_sequence = sequence,
+                    .adapter_session = instrument.capability.?.adapter_session,
+                    .times = .{
+                        .source_utc_ns = settlement_time,
+                        .receive_utc_ns = utc,
+                        .audit_utc_ns = utc,
+                        .monotonic_ns = @intCast(std.Io.Clock.awake.now(self.owner.io).nanoseconds),
+                    },
+                    .raw_evidence = .{ .stream = stream, .sequence = @as(u64, row.slot) + 1, .digest = digest },
+                },
+                .event = .{ .funding_settlement = .{
+                    .identity = identity,
+                    .exchange_account = configured.identity,
+                    .instrument = schedule.instrument,
+                    .rules_version = instrument.rules.version,
+                    .venue_bill_id = identity,
+                    .amount = .{ .asset = configured.settlement_asset, .atoms = amount },
+                    .settlement_time_utc_ns = settlement_time,
+                } },
+            });
+        }
+        self.funding_row += 1;
     }
 
     pub fn dynamicPending(self: *const Engine) bool {
@@ -929,19 +1080,42 @@ pub const Engine = struct {
         if (std.mem.eql(u8, request.value.operation, "shadow_market")) {
             if (self.public_book_age_ns == 0) return error.LiveBookRunRequired;
             const books = try self.currentBooks();
+            const shard = try self.owner.source();
+            const run = self.public_manifest.?.parsed.value;
+            const utc: u64 = @intCast(std.Io.Clock.real.now(self.owner.io).nanoseconds);
+            const schedule = run.funding_schedule;
+            const due = if (schedule) |funding| if (utc < funding.first_utc_ns) 0 else @min(funding.slot_count, (utc - funding.first_utc_ns) / funding.period_ns + 1) else 0;
             return std.json.Stringify.valueAlloc(gpa, .{
-                .barrier = (try self.owner.source()).authoritativeBarrier(),
-                .scope = self.public_manifest.?.parsed.value.public_books,
+                .barrier = shard.authoritativeBarrier(),
+                .trading_control_version = shard.operational_state.version,
+                .scope = run.public_books,
                 .books = books,
                 .status = if (books[0] != null and books[1] != null) "ready" else "awaiting_fresh_depth",
+                .latency_profile = run.latency_profile,
+                .funding = .{
+                    .first_utc_ns = if (schedule) |funding| funding.first_utc_ns else null,
+                    .through_utc_ns = if (schedule) |funding| funding.at(funding.slot_count) else null,
+                    .due_slots = due,
+                    .covered_due_slots = self.funding_row,
+                    .status = if (schedule == null or utc < schedule.?.first_utc_ns or utc >= schedule.?.at(schedule.?.slot_count))
+                        "outside_coverage"
+                    else if (self.funding_row < due)
+                        "incomplete"
+                    else
+                        "covered_through_current_slot",
+                },
             }, .{ .emit_nonportable_numbers_as_strings = true });
         }
         if (std.mem.eql(u8, request.value.operation, "shadow_dispatch")) {
             if (self.public_book_age_ns == 0) return error.LiveBookRunRequired;
             const shard = try self.owner.source();
+            const latency = self.public_manifest.?.parsed.value.latency_profile;
+            const now: u64 = @intCast(std.Io.Clock.awake.now(self.owner.io).nanoseconds);
             const books = try self.currentBooks();
             if (books[0] == null or books[1] == null)
                 return std.json.Stringify.valueAlloc(gpa, .{ .command_ids = [_]u64{}, .status = "awaiting_fresh_depth" }, .{});
+            if (!shard.operational_state.effectiveTradingAuthority())
+                return std.json.Stringify.valueAlloc(gpa, .{ .command_ids = [_]u64{}, .status = "trading_disabled" }, .{});
             var ids: [canonical.max_order_commands_per_batch]u64 = undefined;
             var instruments: [canonical.max_order_commands_per_batch]u128 = undefined;
             var count: usize = 0;
@@ -953,13 +1127,22 @@ pub const Engine = struct {
                     .amend => trading.oms.OrderState.pending_amend,
                     .cancel => trading.oms.OrderState.pending_cancel,
                 }) continue;
+                if (latency.venue_arrival_ns != 0 and command.operation == .place) {
+                    const instrument = shard.pairInstrument(order.exchange_account, order.instrument) orelse continue;
+                    const capability = instrument.capability orelse continue;
+                    const admitted_at = command.authority.dispatch_deadline_monotonic_ns -| capability.max_dispatch_age_ns;
+                    if (now < admitted_at +| latency.venue_arrival_ns) continue;
+                }
                 if (std.mem.indexOfScalar(u128, instruments[0..count], command.instrument) != null) continue;
                 ids[count] = command.command_id;
                 instruments[count] = command.instrument;
                 count += 1;
                 if (count == ids.len) break;
             }
-            return std.json.Stringify.valueAlloc(gpa, .{ .command_ids = ids[0..count] }, .{});
+            return std.json.Stringify.valueAlloc(gpa, .{
+                .command_ids = ids[0..count],
+                .receipt_visibility_ns = latency.receipt_visibility_ns,
+            }, .{});
         }
         const ready_strategy = if (self.host) |host| try host.readyStrategy(self.owner) else null;
         if (self.public_manifest != null and std.mem.eql(u8, request.value.operation, "strategy_instances"))

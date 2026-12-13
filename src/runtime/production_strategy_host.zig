@@ -597,9 +597,10 @@ pub const Host = struct {
         if (output_count != 0) trace.record(io, "python_decision", publication.trace_start, output_count);
         self.cursor = publication.sequence;
         for (outputs[0..output_count]) |payload| {
-            const seq = try std.math.add(u64, (try owner.source()).authoritativeBarrier(), 1);
+            const shard_before = try owner.source();
+            const seq = try std.math.add(u64, shard_before.authoritativeBarrier(), 1);
             const utc: u64 = @intCast(std.Io.Clock.real.now(io).nanoseconds);
-            _ = try owner.apply(.{ .core = .{
+            var input: trading.CoreEvent = .{
                 .identity = seq,
                 .source_time = utc,
                 .receive_time = utc,
@@ -607,7 +608,17 @@ pub const Host = struct {
                 .wall_time = utc,
                 .time_presence = .{ .source = true, .receive = true, .monotonic = true, .wall = true },
                 .payload = payload,
-            } });
+            };
+            _ = owner.apply(.{ .core = input }) catch |err| {
+                if (err != error.AdmissionCapacity or payload != .external_intent_group or
+                    payload.external_intent_group.isCycleCancel() or
+                    @import("../model/shadow_stream.zig").decisionRun(shard_before.decision_stream_identity) == null) return err;
+                try owner.checkpoint();
+                input.identity = (try owner.source()).authoritativeBarrier() + 1;
+                input.payload.external_intent_group.rejection = .invalid_cursor;
+                _ = try owner.apply(.{ .core = input });
+                continue;
+            };
         }
     }
 
@@ -704,7 +715,8 @@ const Delivery = struct {
             var event = try self.project(record, input, instrument, had_depth, sequence, &payload);
             // Cycle views describe the current cutoff, including all decisions
             // committed from the previous ACK. Book observations keep every cutoff.
-            if (event == null and sequence == self.through and (!self.suppress or self.activation != null) and
+            const shadow = @import("../model/shadow_stream.zig").decisionRun(replay.shard.decision_stream_identity) != null;
+            if (event == null and sequence == self.through and (!self.suppress or self.activation != null or shadow) and
                 self.subscribed(.cycle_projection))
             {
                 if (try cycles.encode(&replay.shard, self.host.gateway.config.authorization.strategy_identity, self.activation != null, payload[0 .. payload.len - 192])) |projection_bytes| {
@@ -721,7 +733,7 @@ const Delivery = struct {
                 }
             }
             var funds_storage: [funds.capacity]u8 = undefined;
-            if (!self.suppress and self.host.opening_fees_configured) {
+            if (!self.suppress and self.host.opening_fees_configured and (!shadow or sequence == self.through)) {
                 if (event) |*item| {
                     const strategy = self.host.gateway.config.authorization.strategy_identity;
                     if (replay.shard.pairTradingScopeBound(strategy) or replay.shard.pair_authorizations.hasHistory(strategy)) {
@@ -751,8 +763,16 @@ const Delivery = struct {
         const book_updated = input == .venue and (input.venue.event == .l2_book_snapshot or input.venue.event == .l2_book_delta);
         const monotonic = std.math.cast(i64, record.monotonic_time) orelse return error.InvalidMarketTime;
         const wall = std.math.cast(i64, record.wall_time) orelse return error.InvalidMarketTime;
-        if (book_updated and book.depthAvailable() and depth_subscribed)
-            return try bridge.depthSnapshotInput(projection, identity, sequence, payload, monotonic, wall);
+        if (book_updated and book.depthAvailable() and depth_subscribed) {
+            const stream = self.host.replay.shard.decision_stream_identity;
+            // Live shadow evaluation uses the original receive monotonic clock.
+            // The canonical book and its UTC capture evidence stay in the Writer.
+            const receive_monotonic = if (@import("../model/shadow_stream.zig").decisionRun(stream) != null)
+                input.venue.envelope.times.monotonic_ns
+            else
+                null;
+            return try bridge.depthSnapshotInputAt(projection, identity, sequence, payload, monotonic, wall, receive_monotonic);
+        }
         if (health_subscribed)
             return bridge.bookHealthInput(book, sequence, payload, monotonic, wall);
         if (had_depth and !book.depthAvailable())

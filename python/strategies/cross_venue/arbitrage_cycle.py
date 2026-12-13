@@ -27,6 +27,16 @@ def _identity(value):
         raise b.Rejected("identity")
 
 
+def ioc_has_liquidity(payload, rules, side, lots, limit, *, now_ns, max_age_ns):
+    book = host.decode_depth_snapshot(payload)
+    swept = e.sweep(book, rules, side, lots, limit, now_ns=now_ns, max_age_ns=max_age_ns)
+    return bool(swept.filled_lots)
+
+
+def excess_lots(larger, smaller, rules):
+    return e.floor_atoms(e.exact(larger - smaller) / rules.base_atoms_per_lot)
+
+
 @dataclass(frozen=True)
 class LegSpec:
     account: int
@@ -592,7 +602,8 @@ class Cycle:
                     self.repair_used += 1
                     return self._emit(facts.cursor, "repair", (spec,))
             self.reasons.setdefault("repair_failed", facts.economic_ref)
-            lots = min(facts.safe_reduce_lots[big], e.floor_atoms(gap/self.plan.legs[big].rules.base_atoms_per_lot))
+            lots = min(facts.safe_reduce_lots[big], excess_lots(facts.positions[big], facts.positions[small],
+                                                              self.plan.legs[big].rules))
             quantities = tuple(lots if i == big else 0 for i in range(2))
             return self._reduce(facts, quantities, "trim_excess")
         return self._holding(facts, estimator, limits)
@@ -601,13 +612,12 @@ class Cycle:
         leg = self.plan.legs[index]
         side = leg.direction*(-1 if reducing else 1)
         try:
-            book = host.decode_depth_snapshot(facts.market.books[index])
-            swept = e.sweep(book, leg.rules, "buy" if side == 1 else "sell", lots, limit,
-                            now_ns=facts.at_ns, max_age_ns=self.plan.policy.max_book_age_ns)
+            eligible = ioc_has_liquidity(facts.market.books[index], leg.rules, "buy" if side == 1 else "sell",
+                                        lots, limit, now_ns=facts.at_ns, max_age_ns=self.plan.policy.max_book_age_ns)
         except ValueError:
             return None
         # IOC may partially fill; no request expands the precomputed price or quantity.
-        return (index, lots, limit, reducing) if swept.filled_lots else None
+        return (index, lots, limit, reducing) if eligible else None
 
     def _reduce(self, facts, quantities, reason):
         if (not facts.reducing_allowed or not facts.market.qualified or facts.at_ns >= self.plan.exit_deadline_ns

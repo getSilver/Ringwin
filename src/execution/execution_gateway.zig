@@ -228,7 +228,10 @@ pub const CommittedCommand = struct {
             .authority = try shard.currentDispatchAuthorityRefsForStrategy(outbox_command.instrument, outbox_command.strategy_instance),
             .fencing_token = shard.fencing_token,
             .effective_trading_authority = shard.operational_state.effectiveTradingAuthority(),
-            .position = shard.currentNetExchangePosition(outbox_command.instrument) orelse return error.NotSent,
+            .position = if (simulation and @import("../model/shadow_stream.zig").decisionRun(shard.decision_stream_identity) != null)
+                try shard.shadowNetExchangePosition(outbox_command.instrument)
+            else
+                shard.currentNetExchangePosition(outbox_command.instrument) orelse return error.NotSent,
             .instrument = instrument,
             .latest_asset_barrier = latest_asset_barrier,
             .settlement_available = shard.economic_fault_count == 0 and !shard.recovery_admission_pending and !shard.oms.recovery_only and

@@ -14,9 +14,15 @@ const Opening = struct {
 };
 
 fn commit(owner: *writer.Owner, account: ?u128, payload: trading.CorePayload) !void {
+    const opening_time: u64 = if (payload == .opening_balance)
+        @intCast(std.Io.Clock.real.now(owner.io).nanoseconds)
+    else
+        0;
     _ = try owner.apply(.{ .core = .{
         .identity = owner.shard.authoritativeBarrier() + 1,
         .account_scope = account,
+        .source_time = opening_time,
+        .time_presence = .{ .source = opening_time != 0 },
         .payload = payload,
     } });
 }
@@ -95,6 +101,16 @@ pub fn provision(init: std.process.Init, dir: std.Io.Dir, owner: *writer.Owner, 
         try commit(owner, account.identity, .{ .opening_balance = .{ .cash_atoms = account.opening_balance_atoms } });
         try commit(owner, account.identity, .{ .virtual_portfolio_activated = .{ .portfolio_identity = run.portfolio } });
         try commit(owner, account.identity, .{ .portfolio_transfer = .{ .portfolio_identity = run.portfolio, .amount_atoms = account.portfolio_opening_atoms } });
+    }
+    try commit(owner, null, .{ .strategy_activated = .{
+        .strategy_identity = run.strategy_instance,
+        .portfolio_identity = run.portfolio,
+        .config_version = opening.strategy_config_version,
+        .activation_identity = 1,
+    } });
+    for (run.accounts) |account| {
+        const rule = account.rules[0];
+        const spot = account.venue == 1;
         try commit(owner, account.identity, .{ .capability_profile_activation = .{
             .exchange_account = account.identity,
             .instrument = rule.instrument,
@@ -114,12 +130,6 @@ pub fn provision(init: std.process.Init, dir: std.Io.Dir, owner: *writer.Owner, 
             .supports_market_protection = false,
         } });
     }
-    try commit(owner, null, .{ .strategy_activated = .{
-        .strategy_identity = run.strategy_instance,
-        .portfolio_identity = run.portfolio,
-        .config_version = opening.strategy_config_version,
-        .activation_identity = 1,
-    } });
     try commit(owner, null, .{ .primary_lease_granted = .{ .fencing_token = 1 } });
     for (run.accounts) |account| {
         try commit(owner, account.identity, .{ .risk_lease_granted = .{

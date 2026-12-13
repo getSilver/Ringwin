@@ -63,6 +63,20 @@ pub fn shadowOrder(gpa: std.mem.Allocator, owner: *const Writer, id: u64) ![]u8 
     };
     var ledger: std.ArrayList(LedgerEntry) = .empty;
     defer ledger.deinit(gpa);
+    const FundingEvidence = struct {
+        settlement: canonical.FundingSettlement,
+        raw: canonical.RawEvidenceRef,
+    };
+    var funding_evidence: std.ArrayList(FundingEvidence) = .empty;
+    defer funding_evidence.deinit(gpa);
+    for (projection.applied_fundings[0..projection.applied_funding_count]) |funding| {
+        const settlement = funding.source.canonical_funding orelse continue;
+        if (settlement.instrument != order.instrument) continue;
+        try funding_evidence.append(gpa, .{
+            .settlement = settlement,
+            .raw = funding.source.canonical_envelope.?.raw_evidence,
+        });
+    }
     for (projection.applied_fills[0..projection.applied_fill_count]) |fill| {
         const canonical_fill = fill.source.canonical_fill orelse continue;
         if (fill.fill.order_id != id) continue;
@@ -81,6 +95,7 @@ pub fn shadowOrder(gpa: std.mem.Allocator, owner: *const Writer, id: u64) ![]u8 
     for (shard.oms.command_history[0..shard.oms.command_history_count]) |command| {
         if (command.order_id == id and command.operation == .place) {
             evidence.command = command.command_id;
+            evidence.cycle_first_sequence = std.math.cast(u64, command.authority.cycle.identity);
             break;
         }
     }
@@ -97,12 +112,24 @@ pub fn shadowOrder(gpa: std.mem.Allocator, owner: *const Writer, id: u64) ![]u8 
         .side = order.side,
         .limit_price = order.limit_price,
         .order_command = evidence.command,
+        .cycle_first_sequence = evidence.cycle_first_sequence,
+        .cycle_closed_barrier = if (evidence.cycle_first_sequence) |sequence|
+            if (shard.cycles.completed(order.strategy_instance, sequence)) |closed| closed.fact_sequence else null
+        else
+            null,
         .strategy_cursor = evidence.strategy_cursor,
         .strategy_book = evidence.strategy_book,
         .receipts = evidence.receipts.items,
         .fills = fills.items,
         .ledger = ledger.items,
         .position_lots = portfolio.positionForInstrument(order.instrument).quantity,
+        .spot_inventory_atoms = if (portfolio.instrumentPosition(order.instrument)) |position| position.spot_asset_atoms else 0,
+        .realized_pnl_atoms = portfolio.realized_pnl_atoms,
+        .fee_atoms = portfolio.fee_atoms,
+        .base_fee_atoms = if (portfolio.instrumentPosition(order.instrument)) |position| position.base_fee_atoms else 0,
+        .rebate_atoms = portfolio.rebate_atoms,
+        .funding_atoms = portfolio.funding_atoms,
+        .funding_settlements = funding_evidence.items,
         .settlement_asset = projection.settlement_asset,
         .settlement_balance_atoms = portfolio.settlement_balance_atoms,
     }, .{ .emit_nonportable_numbers_as_strings = true });
@@ -132,6 +159,7 @@ const OrderEvidence = struct {
     receipt_barrier: u64,
     open_receipt: ?usize = null,
     command: ?u64 = null,
+    cycle_first_sequence: ?u64 = null,
     strategy_cursor: ?u64 = null,
     strategy_book: ?BookEvidence = null,
     receipts: std.ArrayList(Receipt) = .empty,
@@ -224,6 +252,7 @@ const Leg = struct {
     instrument: u128,
     rules_version: u32,
     position_lots: i128,
+    spot_inventory_atoms: i128,
     economics_available: bool,
 };
 
@@ -232,6 +261,7 @@ const Cycle = struct {
     portfolio: u128,
     legs: []const Leg,
     orders: []const Order,
+    opened_at_utc_ns: u64,
 };
 
 pub fn encode(shard: *const trading.TradingShard, strategy: u128, recovery: bool, storage: []u8) !?[]const u8 {
@@ -244,10 +274,13 @@ pub fn encode(shard: *const trading.TradingShard, strategy: u128, recovery: bool
     for (shard.cycles.records[0..shard.cycles.count]) |cycle| {
         if (cycle.strategy != strategy) continue;
         const first = order_count;
+        var opened_at_utc_ns: u64 = 0;
         for (shard.oms.command_history[0..shard.oms.command_history_count]) |command| {
             if (command.operation != .place or command.strategy_instance != strategy or
                 command.authority.cycle.identity != cycle.first_sequence or command.authority.cycle.barrier != cycle.fact_sequence) continue;
             const order = shard.oms.orderById(command.order_id) orelse return error.MissingActiveCycleOrder;
+            if (!order.portfolio_reduce_only)
+                opened_at_utc_ns = @max(opened_at_utc_ns, order.terminal_observed_at_utc_ns);
             if (order_count == orders.len) return error.CycleProjectionCapacity;
             orders[order_count] = try orderView(shard, order);
             order_count += 1;
@@ -261,6 +294,7 @@ pub fn encode(shard: *const trading.TradingShard, strategy: u128, recovery: bool
                 .instrument = member.instrument,
                 .rules_version = instrument.rules.version,
                 .position_lots = portfolio.positionForInstrument(member.instrument).quantity,
+                .spot_inventory_atoms = if (portfolio.instrumentPosition(member.instrument)) |position| position.spot_asset_atoms else 0,
                 .economics_available = account.economic_fault_count == 0 and
                     !account.economic_projection.reconciliation_break and account.open_economic_unknown_time_count == 0,
             };
@@ -270,11 +304,30 @@ pub fn encode(shard: *const trading.TradingShard, strategy: u128, recovery: bool
             .portfolio = cycle.portfolio,
             .legs = legs[cycle_count][0..cycle.count],
             .orders = orders[first..order_count],
+            .opened_at_utc_ns = opened_at_utc_ns,
         };
         cycle_count += 1;
     }
-    if (cycle_count == 0) return null;
+    const shadow = @import("../model/shadow_stream.zig").decisionRun(shard.decision_stream_identity) != null;
+    if (cycle_count == 0 and !shadow) return null;
+    var next_intent: u64 = 1;
+    var last_closed: ?u64 = null;
+    if (shadow) for (shard.oms.intent_history[0..shard.oms.intent_history_count]) |intent| {
+        if (intent.strategy_instance == strategy)
+            next_intent = @max(next_intent, intent.intent_sequence + 1);
+    };
+    if (shadow) for (shard.cycles.closed[0..shard.cycles.closed_count]) |closed| {
+        if (closed.record.strategy == strategy)
+            last_closed = @max(last_closed orelse 0, closed.record.first_sequence);
+    };
     var writer = std.Io.Writer.fixed(storage);
-    try std.json.Stringify.value(.{ .barrier = shard.authoritativeBarrier(), .recovery = recovery, .cycles = cycles[0..cycle_count] }, .{}, &writer);
+    try std.json.Stringify.value(.{
+        .barrier = shard.authoritativeBarrier(),
+        .recovery = recovery,
+        .cycles = cycles[0..cycle_count],
+        .next_intent = if (shadow) next_intent else null,
+        .last_closed = last_closed,
+        .trading_enabled = shard.operational_state.effectiveTradingAuthority(),
+    }, .{}, &writer);
     return writer.buffered();
 }

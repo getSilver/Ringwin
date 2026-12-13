@@ -32,13 +32,14 @@ SystemOwner 在现有 Web 控制面查看机会统计，从实际观察到的合
 
 ## Frontier
 
-- [03 用实时规范盘口撮合已获授权的影子订单](issues/03-live-book-execution.md)
+- [06 在远程 Linux 部署并验收完整影子交易](issues/06-deploy-and-verify.md)
 
 ## Decisions so far
 
 - 扫描器使用正式评估结果写入 SQLite。历史窗口保留逐腿证据并区分未观察、缺项及评估后未达标。01 已通过认证入口的协议夹具取证，目标节点实时机会在 06 验收。
 - 由 SystemOwner 在现有 Web 根据统计确认路线。历史机会提供选线证据，新的 OrderIntent 取决于最新行情和正式策略条件。保留独立的交易启用及风控授权。
 - 04 已通过隔离 Engine、Host 与认证 Web 验收。批准回执绑定逐路线统计、双腿证据与 RunManifest，按原身份查询和撤销。目标节点真实选线仍在 06 核对。
+- 05 已在受控 Linux ShadowSimulation 完成经批准配对的持有、恢复、重新启用及退出。Writer 屏障 `247` 关闭周期，双腿持仓归零，资金费和重复回报余额核对通过。
 - 不预设首个验收 Venue、产品和币种。从部署后观察到的统计选择，并记录为什么选它及实际运行所用的风险、撮合、费用、延迟和必要市场输入版本。
 - 使用独立的 RunMode、SimulationRunIdentity、StreamIdentity、虚拟账户及 VirtualPortfolio。外部生产公共行情可以作为输入，仿真账户事实不进入真实账户账本，运行不使用交易所私有下单或资金接口。
 - 02 的正式 Linux Engine 和 Gateway 已用确定性输入在隔离 Writer 提交双腿成交。订单 `1`、`2` 的回报提交到屏障 `139`，重启后可按原订单身份查询。后续实时撮合和统计选线分别见 03 与 04。

@@ -183,6 +183,9 @@ def instance_frames(request, *, engine_session=False, opening_fees=None):
 
     def replay_event(record):
         nonlocal callbacks
+        restore_cycle = getattr(instance, "restore_committed_cycle", None)
+        if engine_session and record.event_type == 9 and restore_cycle is not None:
+            restore_cycle(api.Event(record.shard_sequence, record.event_type, record.schema_version, record.payload))
         before = instance.next_intent_sequence
         outputs = instance.on_event(api.Event(record.shard_sequence, record.event_type,
                                               record.schema_version, record.payload))
@@ -288,6 +291,9 @@ def instance_frames(request, *, engine_session=False, opening_fees=None):
             if activation == 0 or record.shard_sequence < activation_barrier:
                 replay_event(record)
                 continue
+            restore_cycle = getattr(instance, "restore_committed_cycle", None)
+            if engine_session and record.event_type == 9 and record.shard_sequence == activation_barrier and restore_cycle is not None:
+                restore_cycle(api.Event(record.shard_sequence, record.event_type, record.schema_version, record.payload))
             before = instance.next_intent_sequence
             previous = validated_snapshot(instance, manifest) if engine_session else None
             event = api.Event(record.shard_sequence, record.event_type, record.schema_version, record.payload)

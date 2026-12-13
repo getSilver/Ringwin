@@ -24,7 +24,7 @@ pub fn encode(shard: *const trading.TradingShard, strategy: u128, cursor: u64, o
     try json.beginArray();
     const current = shard.authoritativeBarrier() == cursor;
     if (current) {
-        const can_send = !shard.oms.blocksNewSend();
+        const can_send = shard.operational_state.effectiveTradingAuthority() and !shard.oms.blocksNewSend();
         for (0..shard.pair_authorizations.count) |index| {
             const approval = (shard.effectivePairAuthorization(strategy, index) orelse continue).request;
             const members: [2]occupancy.Member = .{

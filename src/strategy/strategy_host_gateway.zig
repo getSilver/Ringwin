@@ -927,11 +927,17 @@ test "subscription merge and intent rejection contract" {
 /// Build Host input exclusively from the currently healthy canonical projection.
 /// The caller binds the authoritative ShardSequence and decision clocks.
 pub fn depthSnapshotInput(projection: *const market_projection.Projection, instrument: u128, shard_sequence: u64, destination: []u8, monotonic_ns: i64, wall_ns: i64) !EventEnvelope {
+    return depthSnapshotInputAt(projection, instrument, shard_sequence, destination, monotonic_ns, wall_ns, null);
+}
+
+pub fn depthSnapshotInputAt(projection: *const market_projection.Projection, instrument: u128, shard_sequence: u64, destination: []u8, monotonic_ns: i64, wall_ns: i64, visible_monotonic_ns: ?u64) !EventEnvelope {
     const market = projection.get(instrument) orelse return error.MissingInstrumentDefinition;
     if (market.health != .healthy) return error.MarketGap;
-    const book = market.last_book orelse return error.MissingBookSnapshot;
+    var book = market.last_book orelse return error.MissingBookSnapshot;
+    const depth = if (book.depth) |*value| value else return error.MissingBookSnapshot;
+    const visible = std.math.cast(i64, depth.visible_at_ns) orelse return error.InvalidDepthTime;
+    if (visible_monotonic_ns) |time| depth.visible_at_ns = time;
     const payload = try depth_snapshot.encode(destination, book);
-    const visible = std.math.cast(i64, book.depth.?.visible_at_ns) orelse return error.InvalidDepthTime;
     return .{ .event_type = .depth_snapshot, .shard_sequence = shard_sequence, .time_presence = 0x1e, .source_time_ns = 0, .receive_time_ns = visible, .monotonic_time_ns = monotonic_ns, .wall_time_utc_ns = wall_ns, .payload = payload };
 }
 

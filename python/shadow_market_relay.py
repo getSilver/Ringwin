@@ -15,7 +15,8 @@ from threading import Event, Lock, Thread
 import time
 
 from opportunity_scanner.scanner_runtime import DEFAULT_SCANNER_ADAPTERS, PublicTransport
-from venue_dispatch import MAX_CANONICAL_BYTES, _commit_receipts, relay_committed_commands, relay_order_queries
+from venue_dispatch import (MAX_CANONICAL_BYTES, _commit_receipts, collect_committed_commands,
+                            commit_dispatch_receipts, relay_order_queries)
 from venue_recovery import _receive
 from control_plane_node import relay_engine_strategy
 
@@ -215,9 +216,15 @@ def relay_session(engine, gateway, sources, feeds, public_path, engine_lock):
             public.connect(public_path)
         except OSError as error:
             raise MarketUnavailable(str(error)) from error
+        pending = None
         try:
             while True:
-                ready = select.select([public], [], [], 0.02)[0]
+                if pending is not None and time.monotonic_ns() >= pending[0]:
+                    with engine_lock:
+                        commit_dispatch_receipts(engine, gateway, *pending[1])
+                    pending = None
+                timeout = 0.02 if pending is None else min(0.02, max(0, pending[0] - time.monotonic_ns()) / 1e9)
+                ready = select.select([public], [], [], timeout)[0]
                 if ready:
                     try:
                         size, = struct.unpack("<I", _receive(public, 4))
@@ -236,14 +243,25 @@ def relay_session(engine, gateway, sources, feeds, public_path, engine_lock):
                             source.submit(engine, operation, payload, received)
                     if operation == "disconnected":
                         raise MarketUnavailable(payload)
+                if pending is not None:
                     continue
                 with engine_lock:
-                    ids = read_projection(engine, "shadow_dispatch")["command_ids"]
+                    dispatch = read_projection(engine, "shadow_dispatch")
+                    ids = dispatch["command_ids"]
                     if ids:
-                        relay_committed_commands(engine, gateway, ids)
-                    else:
+                        receipts = collect_committed_commands(engine, gateway, ids)
+                        delay = dispatch["receipt_visibility_ns"]
+                        if delay:
+                            pending = time.monotonic_ns() + delay, receipts
+                        else:
+                            commit_dispatch_receipts(engine, gateway, *receipts)
+                    elif not ready:
                         relay_order_queries(engine, gateway)
         finally:
+            if pending is not None:
+                time.sleep(max(0, pending[0] - time.monotonic_ns()) / 1e9)
+                with engine_lock:
+                    commit_dispatch_receipts(engine, gateway, *pending[1])
             for source in sources:
                 if source.epoch == 0:
                     continue

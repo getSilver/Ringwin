@@ -1,4 +1,4 @@
-"""Formal Python Host entry for one opening in a shadow IOC run."""
+"""Formal Python Host entry for a single shadow IOC cycle."""
 
 from dataclasses import replace
 from fractions import Fraction
@@ -12,8 +12,9 @@ from opportunity_scanner.fee_schedules import FeeSchedules
 from opportunity_scanner.scanner_evaluation import EvaluationInputs, system_evaluation_clock_id
 from strategies.cross_venue import arbitrage_baseline as baseline
 from strategies.cross_venue import arbitrage_evaluation as evaluation
+from strategies.cross_venue.arbitrage_cycle import excess_lots, ioc_has_liquidity
 from strategies.cross_venue.arbitrage_economics import InstrumentRules
-from strategy_api import FeeCheckedIntentGroup, OrderIntent
+from strategy_api import ExactLimitPrice, FeeCheckedIntentGroup, IntentGroup, OrderIntent, OrderQuery
 from strategy_host import decode_book_health, decode_depth_snapshot
 from strategy_package import identity
 
@@ -35,6 +36,10 @@ class LiveIOC:
             self.route = int(config["route"], 16)
         self.max_age = baseline.uint(config["max_book_age_ns"], 1)
         self.max_skew = baseline.uint(config["max_leg_skew_ns"], 1)
+        self.hold_ns = baseline.uint(config["hold_ns"]) if "hold_ns" in config else None
+        self.exit_slippage_ppm = baseline.uint(config.get("exit_slippage_ppm", 0))
+        if self.exit_slippage_ppm >= 1_000_000:
+            raise ValueError("invalid shadow IOC exit protection")
         self.base_scale = config["base_scale"]
         baseline.uint(self.base_scale)
         self.legs = {}
@@ -71,7 +76,7 @@ class LiveIOC:
 
     def validate(self):
         baseline.uint(self.next_intent_sequence, 1)
-        if self.opening is not None and self.opening + 2 != self.next_intent_sequence:
+        if self.opening is not None and self.opening + 2 > self.next_intent_sequence:
             raise ValueError("shadow IOC checkpoint sequence")
 
     def snapshot(self):
@@ -114,16 +119,119 @@ class LiveIOC:
             self.reason = reason
         return ()
 
+    def restore_committed_cycle(self, event):
+        view = json.loads(event.payload_bytes)
+        if view["next_intent"] is None or view["barrier"] != event.sequence:
+            return
+        self.next_intent_sequence = max(self.next_intent_sequence, view["next_intent"])
+        if view["cycles"]:
+            cycle, = view["cycles"]
+            self.opening = cycle["first_sequence"]
+        elif view["last_closed"] is not None:
+            self.opening = view["last_closed"]
+
+    def manage_cycle(self, event):
+        view = json.loads(event.payload_bytes)
+        cycle = next((cycle for cycle in view["cycles"] if cycle["first_sequence"] == self.opening), None)
+        if view["last_closed"] == self.opening:
+            return self.wait("cycle_closed")
+        if cycle is None or view["recovery"]:
+            return ()
+        orders = cycle["orders"]
+        pending = tuple(order for order in orders if order["possible_lots"] or order["reserved_atoms"]
+                        or order["state"] not in ("filled", "canceled", "rejected"))
+        if pending:
+            self.wait("orders_pending")
+            return tuple(OrderQuery(self.opening, order["intent_sequence"])
+                         for order in pending if order["queryable"] and
+                         order["state"] in ("unknown", "filled", "canceled", "rejected"))[:1]
+        if self.next_intent_sequence > view["next_intent"]:
+            return self.wait("awaiting_intent_receipt")
+
+        projected = {leg["instrument"]: leg for leg in cycle["legs"]}
+        positions = tuple(projected[instrument] for instrument in self.legs)
+        exposure = tuple(Fraction(position["spot_inventory_atoms"]) if leg.kind == "spot" else
+                         abs(position["position_lots"]) * leg.rules.base_atoms_per_lot
+                         for position, leg in zip(positions, self.legs.values()))
+        if not any(exposure):
+            return self.wait("cycle_flat")
+        if not view["trading_enabled"] or not all(p["economics_available"] for p in positions):
+            return self.wait("position_waiting_for_authority")
+        deadline = cycle["opened_at_utc_ns"] + self.hold_ns
+        before_deadline = time.time_ns() < deadline
+        if exposure[0] == exposure[1] and before_deadline:
+            return self.wait("holding")
+
+        # Trim the excess when it is tradable. A rejected leg or an excess
+        # below the Venue minimum can require a full unwind.
+        at = time.monotonic_ns()
+        if before_deadline and all(exposure):
+            large = int(exposure[1] > exposure[0])
+            rules = tuple(self.legs.values())[large].rules
+            lots = excess_lots(exposure[large], exposure[1 - large], rules)
+            if lots >= rules.min_lots:
+                trim = tuple(lots * rules.base_atoms_per_lot if i == large else 0 for i in range(2))
+                outputs, _ = self.reductions(cycle["portfolio"], positions, trim, at)
+                if outputs:
+                    return outputs
+        outputs, residual = self.reductions(cycle["portfolio"], positions, exposure, at)
+        return outputs or self.wait("untradeable_residual" if residual else "exit_liquidity_unavailable")
+
+    def reductions(self, portfolio, positions, exposure, at):
+        members = []
+        residual = False
+        for index, ((instrument, leg), position, base) in enumerate(zip(self.legs.items(), positions, exposure)):
+            rules = leg.rules
+            payload = self.books.get(instrument)
+            lots = base // rules.base_atoms_per_lot
+            if base and lots < rules.min_lots:
+                residual = True
+            if payload is None or lots < rules.min_lots or position["rules_version"] != rules.version:
+                continue
+            side = "sell" if (index == 0) == (self.key[1] == 1) else "buy"
+            if (leg.kind == "linear" and (position["position_lots"] > 0) != (side == "sell")):
+                continue
+            book = decode_depth_snapshot(payload)
+            levels = book["bids"] if side == "sell" else book["asks"]
+            if not levels:
+                continue
+            best = levels[0][0]
+            factor = 1_000_000 + (self.exit_slippage_ppm if side == "buy" else -self.exit_slippage_ppm)
+            limit = (best * factor + (999_999 if side == "sell" else 0)) // 1_000_000
+            if rules.notional(limit, lots) < rules.min_notional_atoms:
+                residual = True
+                continue
+            try:
+                if not ioc_has_liquidity(payload, rules, side, lots, limit, now_ns=at, max_age_ns=self.max_age):
+                    continue
+            except ValueError:
+                continue
+            coefficient = rules.tick_quote_atoms_per_base_atom * 10**(18 + self.base_scale - rules.quote_unit[1])
+            members.append(OrderIntent(self.next_intent_sequence + len(members), portfolio, leg.account,
+                                       instrument, side, "ioc", True, lots,
+                                       ExactLimitPrice(limit, rules.version, int(coefficient))))
+        if not members:
+            return (), residual
+        self.next_intent_sequence += len(members)
+        self.wait("exiting")
+        return (members[0] if len(members) == 1 else IntentGroup(tuple(members)),), residual
+
     def on_event_with_route_funds(self, event, funds):
         self.on_event(event)
         if self.opening is not None:
             receipt = funds.opening_receipt(self.opening)
+            if receipt.status == "reserved" and self.hold_ns is not None:
+                return self.manage_cycle(event) if event.event_type == 9 else ()
             if receipt.status != "rejected":
                 return self.wait("opening_" + receipt.status)
             self.opening = None
-        if event.event_type != 7 or decode_depth_snapshot(event.payload_bytes)["instrument"] not in self.legs:
+        if event.event_type == 7:
+            if decode_depth_snapshot(event.payload_bytes)["instrument"] not in self.legs:
+                return ()
+        elif event.event_type != 9:
             return ()
         route = next((route for route in funds.routes if route.opening_allowed and
+                      (self.route is None or route.identity == self.route) and
                       (tuple((leg.venue, leg.account, leg.instrument) for leg in route.legs),
                        route.direction, route.mode, None) == self.key), None)
         if route is None:

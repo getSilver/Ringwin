@@ -19,6 +19,32 @@ pub const RunManifest = struct {
     accounts: []const Account,
     ioc_fee_atoms: i128,
     reducing_ioc_rebate_atoms: i128,
+    latency_profile: LatencyProfile = .{},
+    funding_schedule: ?FundingSchedule = null,
+
+    pub const LatencyProfile = struct {
+        version: u32 = 1,
+        venue_arrival_ns: u64 = 0,
+        receipt_visibility_ns: u64 = 0,
+    };
+    pub const FundingSchedule = struct {
+        instrument: u128,
+        first_utc_ns: u64,
+        period_ns: u64,
+        slot_count: u32,
+        settlements: []const Settlement,
+
+        pub const Settlement = struct {
+            slot: u32,
+            rate: []const u8,
+            mark_ticks: u64,
+            evidence_sha256: []const u8,
+        };
+
+        pub fn at(self: FundingSchedule, slot: u32) u64 {
+            return self.first_utc_ns + slot * self.period_ns;
+        }
+    };
 
     pub const Account = struct {
         identity: u128,
@@ -87,6 +113,9 @@ pub const Loaded = struct {
             run.input_dataset.len == 0 or run.accounts.len == 0 or run.accounts.len > @import("../trading/deployment_allocation.zig").max_accounts or
             run.ioc_fee_atoms < 0 or run.reducing_ioc_rebate_atoms < 0)
             return error.InvalidRunManifest;
+        if (run.latency_profile.version != 1 or run.latency_profile.venue_arrival_ns > run.max_book_age_ns or
+            run.latency_profile.receipt_visibility_ns > run.max_book_age_ns)
+            return error.InvalidRunManifest;
         var strategy_digest: [32]u8 = undefined;
         _ = try std.fmt.hexToBytes(&strategy_digest, run.strategy_manifest_sha256);
         for (run.accounts, 0..) |account, index| {
@@ -121,6 +150,27 @@ pub const Loaded = struct {
                     }
                 }
             },
+        }
+        if (run.funding_schedule) |schedule| {
+            if (schedule.first_utc_ns == 0 or schedule.period_ns == 0 or schedule.slot_count == 0)
+                return error.InvalidRunManifest;
+            _ = try std.math.add(u64, schedule.first_utc_ns, try std.math.mul(u64, schedule.slot_count, schedule.period_ns));
+            const book_version = for (run.public_books) |book| {
+                if (book.venue == 21 and book.instrument == schedule.instrument) break book.version;
+            } else return error.InvalidRunManifest;
+            var scope_count: usize = 0;
+            for (run.accounts) |account| {
+                if (run.permitsRoute(run.portfolio, account.identity, 21, schedule.instrument, book_version)) scope_count += 1;
+            }
+            if (scope_count != 1) return error.InvalidRunManifest;
+            for (schedule.settlements, 0..) |row, index| {
+                const rate = try canonical.Decimal.parse(row.rate);
+                var digest: [32]u8 = undefined;
+                _ = try std.fmt.hexToBytes(&digest, row.evidence_sha256);
+                if (row.slot >= schedule.slot_count or (index != 0 and row.slot <= schedule.settlements[index - 1].slot) or
+                    row.mark_ticks == 0 or @abs(rate.coefficient) > std.math.pow(u128, 10, rate.scale) or
+                    std.mem.allEqual(u8, &digest, 0)) return error.InvalidRunManifest;
+            }
         }
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
