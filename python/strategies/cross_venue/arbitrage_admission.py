@@ -459,7 +459,8 @@ class Admission:
                                    portfolio_identity=route.portfolio))
         return tuple(options), ()
 
-    def propose(self, observations, options, approvals, signals, facts, *, allow_receipt_cursor=False):
+    def propose(self, observations, options, approvals, signals, facts, *, allow_receipt_cursor=False,
+                _frame_evaluations=None):
         cfg = self.config
         if not isinstance(facts, Facts):
             raise b.Rejected("admission_facts")
@@ -576,7 +577,8 @@ class Admission:
                     continue
                 books = tuple(observation for observation in observations if observation.identity in plan.pair)
                 evaluation = scanner.evaluate_plan(plan, books, at_ns=facts.at_ns,
-                    max_age_ns=cfg.max_book_age_ns, max_skew_ns=cfg.max_leg_skew_ns)
+                    max_age_ns=cfg.max_book_age_ns, max_skew_ns=cfg.max_leg_skew_ns,
+                    _frame_evaluations=_frame_evaluations)
                 if not evaluation.qualified:
                     rejected.append((plan.policy.scope, evaluation.reason))
                     continue

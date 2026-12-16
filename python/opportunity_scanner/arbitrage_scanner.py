@@ -352,7 +352,8 @@ def _valid_until(plan, legs, times, max_age_ns):
                if plan else b.MAX_U64)
 
 
-def _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, legacy):
+def _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, max_skew_ns,
+                   legacy, frame_evaluations):
     policy = plan.policy
     reason = health or (unsupported if not legacy else "")
     if not reason:
@@ -363,16 +364,25 @@ def _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, le
         else:
             reason = unsupported
     outcome = None
+    cache_key = None
     if not reason:
+        if frame_evaluations is not None:
+            # Shadow keeps the frozen plan and observations alive for the entire frame.
+            cache_key = (id(plan), tuple(id(leg) for leg in legs), at_ns, max_age_ns, max_skew_ns, legacy)
+            if cache_key in frame_evaluations:
+                return frame_evaluations[cache_key]
         try:
             outcome = plan.evaluate_economics()
             reason = outcome.reason
         except (ValueError, OverflowError, ZeroDivisionError) as error:
             reason = str(error)[:256]
-    return PlanEvaluation(plan, outcome, reason, _valid_until(plan, legs, times, max_age_ns))
+    evaluated = PlanEvaluation(plan, outcome, reason, _valid_until(plan, legs, times, max_age_ns))
+    if cache_key is not None:
+        frame_evaluations[cache_key] = evaluated
+    return evaluated
 
 
-def evaluate_plan(plan, observations, *, at_ns, max_age_ns, max_skew_ns):
+def evaluate_plan(plan, observations, *, at_ns, max_age_ns, max_skew_ns, _frame_evaluations=None):
     """Evaluate one plan against its observations without building scanner rows."""
     v._tuple(observations, 64)
     if any(not isinstance(x, Observation) for x in observations):
@@ -387,12 +397,13 @@ def evaluate_plan(plan, observations, *, at_ns, max_age_ns, max_skew_ns):
     times, _, health = _market_health(legs, books, at_ns, max_age_ns, max_skew_ns)
     sell = 1 if plan.policy.direction == 1 else 0
     unsupported = _unsupported(legs, sell, e.compatible_quotes(legs[0].rules, legs[1].rules), False)
-    return _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, False)
+    return _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, max_skew_ns,
+                          False, _frame_evaluations)
 
 
 def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=None,
          plan_failures=None, input_versions=None, legacy=False, fx_rate=None, selected_pairs=None,
-         evaluation_details=True, quote_candidates=()):
+         evaluation_details=True, quote_candidates=(), _frame_evaluations=None):
     """Full replacement snapshot; omitted/expired rows cannot retain eligibility.
 
     Plans are frozen research scenario inputs, not scanner-generated forecasts.
@@ -469,7 +480,8 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
             options = grouped.get(key, {})
             if len(rows) >= 256:
                 raise b.Rejected("scan_candidate_capacity")
-            evaluated = [_evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, legacy)
+            evaluated = [_evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns,
+                                        max_skew_ns, legacy, _frame_evaluations)
                          for plan in options.values()]
             # Qualified quantities first; then actual-plan profit, lower occupancy, lower quantity.
             evaluated.sort(key=lambda x: (not x.qualified, *x.plan.quantity_rank(

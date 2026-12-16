@@ -146,9 +146,10 @@ class Session:
                 states = tuple(v for v in components.values() if isinstance(v, signals.Signal))
                 state_by_scope = {x.scope: x for x in states}
             monitor.update(frame.windows, at_ns=facts.at_ns, independent_evidence=frame.independent_evidence)
+            frame_evaluations = {}
             snapshot = scanner.scan(frame.observations, tuple(x.plan for x in frame.options),
                 at_ns=facts.at_ns, cursor=facts.cursor, max_age_ns=self.config.max_book_age_ns,
-                max_skew_ns=self.config.max_leg_skew_ns)
+                max_skew_ns=self.config.max_leg_skew_ns, _frame_evaluations=frame_evaluations)
             decision["candidates"] = [row for row in snapshot["candidates"] if row["mode"] == self.MODE]
             ages = [facts.at_ns-decode_depth_snapshot(x.book)["visible_at_ns"] for x in frame.observations]
             healthy = (bool(ages) and all(x.continuous and x.rules.valid_from_ns <= facts.at_ns < x.rules.valid_until_ns
@@ -168,7 +169,7 @@ class Session:
                     qualified=qualified and healthy, cursor=facts.cursor)
             # The batch has no reservation capability; signals belong only to this shadow.
             result = admission.Admission(self.config).propose(frame.observations, frame.options,
-                frame.approvals, states, facts)
+                frame.approvals, states, facts, _frame_evaluations=frame_evaluations)
             decision["rejections"] = [list(x) for x in result.rejections]
             if result.query_identity:
                 decision["rejections"].append([result.query_identity, "query_original_identity"])
