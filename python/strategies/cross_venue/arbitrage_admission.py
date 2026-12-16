@@ -561,47 +561,46 @@ class Admission:
                 continue
             per_key.setdefault(plan.key, []).append(option)
         qualified = []
-        for key, choices in per_key.items():
+        for choices in per_key.values():
             if len(choices) > cfg.max_quantity_candidates:
                 raise b.Rejected("quantity_capacity")
             evaluated = []
             for option in choices:
                 plan = option.plan
-                row_id = scanner.candidate_id(*key)
                 if any((x[1], x[2]) in facts.occupied for x in plan.pair):
-                    rejected.append((row_id, "instrument_occupied"))
+                    rejected.append((plan.policy.scope, "instrument_occupied"))
                     continue
                 needed = dict(option.requirements)
                 if not needed.keys() <= remaining.keys() or any(needed[k] > remaining[k] for k in needed):
-                    rejected.append((row_id, "funds_or_concentration"))
+                    rejected.append((plan.policy.scope, "funds_or_concentration"))
                     continue
                 books = tuple(observation for observation in observations if observation.identity in plan.pair)
-                snapshot = scanner.scan(books, (plan,), at_ns=facts.at_ns, cursor=facts.cursor,
+                evaluation = scanner.evaluate_plan(plan, books, at_ns=facts.at_ns,
                     max_age_ns=cfg.max_book_age_ns, max_skew_ns=cfg.max_leg_skew_ns)
-                row = next(x for x in snapshot["candidates"] if x["id"] == row_id)
-                if row["status"] != "evaluated":
-                    rejected.append((row_id, row["reason"]))
+                if not evaluation.qualified:
+                    rejected.append((plan.policy.scope, evaluation.reason))
                     continue
-                evaluated.append((option, row))
+                evaluated.append((option, evaluation))
             if evaluated:
-                option, row = min(evaluated, key=lambda x: (-int(x[1]["plan_atoms"]),
+                option, evaluation = min(evaluated, key=lambda x: (-x[1].outcome.plan_atoms,
                     x[0].plan.occupied_atoms, x[0].plan.policy.original_base, x[0].lots))
-                score = e.exact(Fraction(int(row["plan_atoms"]), e.integer(option.plan.occupied_atoms*
+                score = e.exact(Fraction(evaluation.outcome.plan_atoms, e.integer(option.plan.occupied_atoms*
                     max(option.occupancy_ns, cfg.time_floor_ns), 1)))
-                qualified.append((option, row, score))
+                qualified.append((option, evaluation, score))
         if not qualified:
             return Decision(rejections=tuple(sorted(rejected)))
-        option, row, score = min(qualified, key=lambda x: (-x[2], x[1]["id"]))
+        option, evaluation, score = min(qualified, key=lambda x: (-x[2], x[0].plan.policy.scope))
         plan = option.plan
+        outcome = evaluation.outcome
         scope = signal_scope(plan.pair, plan.policy.direction)
         state = states[scope]
         scope_binding = (option.route_identity, option.portfolio_identity, option.entry_limits) if option.route_identity else ()
         identity = b.fingerprint("admission_request", (state.opportunity, state.evaluations_used,
-            cfg.content_hash, facts.cursor, row["id"], option.lots, *scope_binding))
+            cfg.content_hash, facts.cursor, plan.policy.scope, option.lots, *scope_binding))
         until = min(state.deadline_ns, b.uint(facts.at_ns+cfg.recommendation_ttl_ns),
-                    int(row["valid_until_ns"]), by_key[plan.key].valid_until_ns, cfg.valid_until_ns)
-        request = Request(identity, scope, plan.key, option.lots, int(row["plan_atoms"]), int(row["target_atoms"]),
-            cfg.content_hash, facts.cursor, facts.fact_ref, row["scenario_digest"], row["estimator_digest"], until, score,
+                    evaluation.valid_until_ns, by_key[plan.key].valid_until_ns, cfg.valid_until_ns)
+        request = Request(identity, scope, plan.key, option.lots, outcome.plan_atoms, outcome.entry_target_atoms,
+            cfg.content_hash, facts.cursor, facts.fact_ref, outcome.scenario_digest, outcome.estimator_digest, until, score,
             option.entry_limits, option.route_identity, option.portfolio_identity)
         self.pending, self.pending_signal = request, state
         state.pending = identity

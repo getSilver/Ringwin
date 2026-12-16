@@ -284,6 +284,105 @@ def _valid_failure(failure):
             and type(failure["reason"]) is str and len(failure["reason"]) <= 256)
 
 
+@dataclass(frozen=True, slots=True)
+class PlanEvaluation:
+    plan: Plan
+    outcome: Optional[v.Evaluation]
+    reason: str
+    valid_until_ns: int
+
+    @property
+    def qualified(self):
+        return self.outcome is not None and self.outcome.allowed and not self.reason
+
+
+def _validate_plan_scope(plan, legs, at_ns):
+    try:
+        e.strategy_units(tuple(x.rules for x in legs), plan.policy.base_asset, plan.policy.quote_asset)
+    except ValueError as error:
+        raise b.Rejected("scan_asset_scope") from error
+    for scenario in plan.scenarios:
+        if len(scenario.entry.legs) != 2:
+            if scenario.entry.state == "flat":
+                continue
+            raise b.Rejected("scan_entry_scope")
+        for observed, projected in zip(legs, scenario.entry.legs):
+            if (observed.account, observed.rules, observed.kind) != (projected.account, projected.rules, projected.kind):
+                raise b.Rejected("scan_entry_scope")
+        if scenario.markets[0].at_ns == at_ns and scenario.markets[0].books != tuple(x.book for x in legs):
+            raise b.Rejected("scan_depth_scope")
+
+
+def _market_health(legs, books, at_ns, max_age_ns, max_skew_ns):
+    times = tuple(book["visible_at_ns"] for book in books if book is not None)
+    if any(t > at_ns for t in times):
+        raise b.Rejected("future_observation")
+    book_issues = tuple(("book_missing" if book is None else
+                        "data_gap" if not leg.continuous else
+                        "stale_data" if at_ns-book["visible_at_ns"] >= max_age_ns else
+                        "rules_expired" if not leg.rules.valid_from_ns <= at_ns < leg.rules.valid_until_ns else "")
+                        for leg, book in zip(legs, books))
+    skewed = len(times) == 2 and abs(times[0] - times[1]) > max_skew_ns
+    health = next((issue for issue in ("book_missing", "data_gap", "stale_data", "data_skew", "rules_expired")
+                   if issue in book_issues or (issue == "data_skew" and skewed)), "")
+    return times, book_issues, health
+
+
+def _unsupported(legs, sell, quote_compatible, legacy):
+    a, z = legs
+    unsupported = ("spot_spot_observation_only" if a.kind == z.kind == "spot" else "") if legacy else (
+        "spot_sell_unsupported" if legs[sell].kind == "spot" else "")
+    if not unsupported and (not e.compatible_exposure(a.rules, z.rules) or not quote_compatible):
+        unsupported = "evaluation_asset_scope"
+    return unsupported
+
+
+def _valid_until(plan, legs, times, max_age_ns):
+    age = min(max_age_ns, plan.policy.max_book_age_ns) if plan else max_age_ns
+    return min(*(min(b.MAX_U64, t+age) for t in times), *(x.rules.valid_until_ns for x in legs),
+               min(plan.valid_until_ns, plan.policy.deadline_ns, plan.calibration.valid_until_ns)
+               if plan else b.MAX_U64)
+
+
+def _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, legacy):
+    policy = plan.policy
+    reason = health or (unsupported if not legacy else "")
+    if not reason:
+        if at_ns >= plan.valid_until_ns or at_ns >= policy.deadline_ns:
+            reason = "expired"
+        elif policy.at_ns != at_ns:
+            reason = "evaluation_cutoff"
+        else:
+            reason = unsupported
+    outcome = None
+    if not reason:
+        try:
+            outcome = v.evaluate(plan.scenarios, policy, plan.estimator, plan.calibration,
+                                 plan.simulation_error, plan.limits)
+            reason = outcome.reason
+        except (ValueError, OverflowError, ZeroDivisionError) as error:
+            reason = str(error)[:256]
+    return PlanEvaluation(plan, outcome, reason, _valid_until(plan, legs, times, max_age_ns))
+
+
+def evaluate_plan(plan, observations, *, at_ns, max_age_ns, max_skew_ns):
+    """Evaluate one plan against its observations without building scanner rows."""
+    v._tuple(observations, 64)
+    if any(not isinstance(x, Observation) for x in observations):
+        raise b.Rejected("scan_input")
+    if len({x.identity for x in observations}) != len(observations):
+        raise b.Rejected("duplicate_observation")
+    legs = compatible_pairs(observations, selected_pairs=(plan.pair,)).get(plan.pair)
+    if legs is None:
+        raise b.Rejected("plan_outside_observation")
+    _validate_plan_scope(plan, legs, at_ns)
+    books = tuple(x.depth for x in legs)
+    times, _, health = _market_health(legs, books, at_ns, max_age_ns, max_skew_ns)
+    sell = 1 if plan.policy.direction == 1 else 0
+    unsupported = _unsupported(legs, sell, e.compatible_quotes(legs[0].rules, legs[1].rules), False)
+    return _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, False)
+
+
 def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=None,
          plan_failures=None, input_versions=None, legacy=False, fx_rate=None, selected_pairs=None,
          evaluation_details=True, quote_candidates=()):
@@ -323,21 +422,7 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
         if plan.pair not in pairs:
             raise b.Rejected("plan_outside_observation")
         # Validate the original binding even when a new observation filter hides it.
-        legs = pairs[plan.pair]
-        try:
-            e.strategy_units(tuple(x.rules for x in legs), plan.policy.base_asset, plan.policy.quote_asset)
-        except ValueError as error:
-            raise b.Rejected("scan_asset_scope") from error
-        for scenario in plan.scenarios:
-            if len(scenario.entry.legs) != 2:
-                if scenario.entry.state == "flat":
-                    continue
-                raise b.Rejected("scan_entry_scope")
-            for observed, projected in zip(legs, scenario.entry.legs):
-                if (observed.account, observed.rules, observed.kind) != (projected.account, projected.rules, projected.kind):
-                    raise b.Rejected("scan_entry_scope")
-            if scenario.markets[0].at_ns == at_ns and scenario.markets[0].books != tuple(x.book for x in legs):
-                raise b.Rejected("scan_depth_scope")
+        _validate_plan_scope(plan, pairs[plan.pair], at_ns)
         quantities = grouped.setdefault(plan.key, {})
         quantity = e.exact(plan.policy.original_base)
         if quantity in quantities:
@@ -352,23 +437,13 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
         registered_base = (a.registered_assets[0][0] if a.registered_assets and z.registered_assets
                            and a.registered_assets[0] == z.registered_assets[0] else None)
         books = tuple(books_by_identity.get(x.identity) for x in legs)
-        times = tuple(book["visible_at_ns"] for book in books if book is not None)
-        if any(t > at_ns for t in times):
-            raise b.Rejected("future_observation")
+        times, book_issues, health = _market_health(legs, books, at_ns, max_age_ns, max_skew_ns)
         depths = tuple(
             {side: dict(best_ticks=str(levels[0][0]), last_ticks=str(levels[-1][0]), levels=len(levels),
                         visible_lots=str(sum(lots for _, lots in levels)) if all(lots is not None for _, lots in levels) else None,
                         truncated=book[side+"_truncated"])
              for side, levels in (("bids", book["bids"]), ("asks", book["asks"]))} if book else None
             for book in books) if evaluation_details else ()
-        book_issues = tuple(("book_missing" if book is None else
-                            "data_gap" if not leg.continuous else
-                            "stale_data" if at_ns-book["visible_at_ns"] >= max_age_ns else
-                            "rules_expired" if not leg.rules.valid_from_ns <= at_ns < leg.rules.valid_until_ns else "")
-                            for leg, book in zip(legs, books))
-        skewed = len(times) == 2 and abs(times[0] - times[1]) > max_skew_ns
-        health = next((issue for issue in ("book_missing", "data_gap", "stale_data", "data_skew", "rules_expired")
-                       if issue in book_issues or (issue == "data_skew" and skewed)), "")
         for key in pair_keys(pair, legs, legacy=legacy):
             _, direction, mode, maker = key
             buy, sell = (0, 1) if direction == 1 else (1, 0)
@@ -383,54 +458,41 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                 buy_price = books[buy]["asks"][0][0] * legs[buy].rules.tick_quote_atoms_per_base_atom
                 sell_price = books[sell]["bids"][0][0] * legs[sell].rules.tick_quote_atoms_per_base_atom
                 observed_edge = (sell_price - buy_price) * 10_000 / buy_price
-            unsupported = ("spot_spot_observation_only" if a.kind == z.kind == "spot" else "") if legacy else (
-                "spot_sell_unsupported" if legs[sell].kind == "spot" else "")
-            if not unsupported and (not e.compatible_exposure(a.rules, z.rules) or not quote_compatible):
-                unsupported = "evaluation_asset_scope"
+            unsupported = _unsupported(legs, sell, quote_compatible, legacy)
             options = grouped.get(key, {})
             if len(rows) >= 256:
                 raise b.Rejected("scan_candidate_capacity")
-            evaluated = []
-            for plan in options.values():
-                policy = plan.policy
-                reason = health or (unsupported if not legacy else "") or ("expired" if at_ns >= plan.valid_until_ns or at_ns >= policy.deadline_ns else
-                                    "evaluation_cutoff" if policy.at_ns != at_ns else "")
-                result = None
-                if not reason:
-                    reason = unsupported
-                if not reason:
-                    try:
-                        result = v.evaluate(plan.scenarios, policy, plan.estimator, plan.calibration,
-                                            plan.simulation_error, plan.limits)
-                        reason = result.reason
-                    except (ValueError, OverflowError, ZeroDivisionError) as error:
-                        reason = str(error)[:256]
-                evaluated.append((plan, result, reason))
+            evaluated = [_evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, legacy)
+                         for plan in options.values()]
             # Qualified quantities first; then actual-plan profit, lower occupancy, lower quantity.
-            evaluated.sort(key=lambda x: (not (x[1] is not None and x[1].allowed and not x[2]),
-                -(x[1].plan_atoms if x[1] is not None and x[1].plan_atoms is not None else -e.MAX_INTEGER),
-                x[0].occupied_atoms, e.exact(x[0].policy.original_base)))
+            evaluated.sort(key=lambda x: (not x.qualified,
+                -(x.outcome.plan_atoms if x.outcome is not None and x.outcome.plan_atoms is not None else -e.MAX_INTEGER),
+                x.plan.occupied_atoms, e.exact(x.plan.policy.original_base)))
             candidate = candidate_id(*key)
             failure = plan_failures.get(candidate, "missing_evidence")
             failure_leg = None
             if type(failure) is dict:
                 failure_leg, failure = failure["leg"], failure["reason"]
-            plan, result, reason = evaluated[0] if evaluated else (None, None, health or unsupported or failure)
+            if evaluated:
+                best = evaluated[0]
+                plan, result, reason = best.plan, best.outcome, best.reason
+                end = best.valid_until_ns
+                qualified = best.qualified
+            else:
+                plan, result, reason = None, None, health or unsupported or failure
+                end = _valid_until(None, legs, times, max_age_ns)
+                qualified = False
             quote_signal = quote_signals.get((pair, direction)) if health else None
             if quote_signal:
                 reason = "pending_depth"
-            def validity(option):
-                age = min(max_age_ns, option.policy.max_book_age_ns) if option else max_age_ns
-                return min(*(min(b.MAX_U64, t+age) for t in times), *(x.rules.valid_until_ns for x in legs),
-                           min(option.valid_until_ns, option.policy.deadline_ns, option.calibration.valid_until_ns)
-                           if option else b.MAX_U64)
-
-            end = quote_signal[1] if quote_signal else validity(plan)
+                end = quote_signal[1]
+                qualified = False
             economic_rejections = ("reference_profit", "profit", "edge", "probability", "hard_gate")
             details = {}
             if evaluation_details:
                 fixed, fixed_reason = None, reason if not evaluated else "fixed_notional_evidence_missing"
-                for option, outcome, failure_reason in evaluated:
+                for evaluation in evaluated:
+                    option, outcome, failure_reason = evaluation.plan, evaluation.outcome, evaluation.reason
                     quote = e.strategy_quote(tuple(leg.rules for leg in legs), option.policy.quote_asset)
                     if quote.quote_unit is None:
                         continue
@@ -448,14 +510,13 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                                  reference_notional_atoms=str(option.policy.reference_notional_atoms),
                                  quote_asset=str(option.policy.quote_asset), plan_atoms=str(outcome.plan_atoms),
                                  quantity_base=_ratio(option.entry_base),
-                                 fee_version=option.fee_version, valid_until_ns=str(validity(option)),
+                                 fee_version=option.fee_version, valid_until_ns=str(evaluation.valid_until_ns),
                                  input_versions=(input_versions or {}).get(candidate, {}).get(str(option.policy.original_base), {}))
                     fixed_reason = ""
                     break
                 details = dict(fixed_notional=fixed, fixed_notional_reason=fixed_reason,
                                reference_notional_atoms=str(plan.policy.reference_notional_atoms) if plan else None,
-                               executable_quantity_base=_ratio(plan.entry_base)
-                               if result is not None and result.allowed and not reason else None)
+                               executable_quantity_base=_ratio(plan.entry_base) if qualified else None)
             probability = result.entry_probability if result else None
             route_legs = []
             for i, leg in enumerate(legs):
@@ -503,7 +564,7 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
                 **({"quote_edge_bp": _ratio(quote_signal[0] * 10_000)} if quote_signal else {}),
                 **estimated_fx,
                 **details,
-                "status": "evaluated" if result is not None and result.allowed and not reason else
+                "status": "evaluated" if qualified else
                           "rejected" if result is not None and reason in economic_rejections else "pending",
                 "reason": reason, "trading_qualified": False,
                 "quantity_base": _ratio(plan.policy.original_base) if plan else None,
