@@ -4,6 +4,7 @@ const trace = @import("hot_path_trace.zig");
 const lifecycle = @import("../strategy/strategy_host_lifecycle.zig");
 const bridge = @import("../strategy/strategy_host_gateway.zig");
 const checkpoints = @import("../strategy/strategy_host_recovery.zig");
+const durable = @import("../persistence/durable_store.zig");
 const journal = @import("../persistence/journal.zig");
 const trading = @import("../trading/trading_shard.zig");
 const HostRevocationReason = @import("../trading/trading_shard_event.zig").HostRevocationReason;
@@ -12,7 +13,10 @@ const cycles = @import("production_cycle_projection.zig");
 const funds = @import("production_route_funds.zig");
 const execution = @import("../execution/execution_gateway.zig");
 
-const checkpoint_limit = 8 * 1024 * 1024 + 192;
+const checkpoint_file = @import("production_host_checkpoint.zig");
+const checkpoint_limit = checkpoint_file.content_limit;
+const checkpoint_interval_ns = 60 * std.time.ns_per_s;
+pub const CheckpointScope = checkpoint_file.Scope;
 const event_capacity = 16 * 1024;
 const input_capacity = event_capacity + funds.capacity;
 const output_limit = 16;
@@ -139,7 +143,14 @@ pub const Host = struct {
     metadata: checkpoints.Metadata,
     checkpoint: []const u8,
     recovery_barrier: u64,
-    phase: enum { begin, replay, verify, catch_up, activation, active, stopped } = .begin,
+    started_ns: i96,
+    replay_descriptor_opens: usize = 0,
+    replay_payload_reads: usize = 0,
+    replay_ns: i96 = 0,
+    checkpoint_publication: ?checkpoint_file.Publication,
+    checkpoint_due_ns: i96,
+    checkpoint_snapshot: []u8 = &.{},
+    phase: enum { begin, replay, verify, catch_up, activation, active, saving_checkpoint, stopped } = .begin,
     fault: ?anyerror = null,
     next_batch: u64 = 1,
     publication: struct {
@@ -151,6 +162,8 @@ pub const Host = struct {
     gateway: bridge.Gateway,
     replay: *Replay,
     cursor: u64,
+    history: ?durable.ReplayCursor = null,
+    reader: ?journal.Reader = null,
     delivered_events: u64 = 0,
     activation_ack: ?u64 = null,
     opening_fees_configured: bool = false,
@@ -174,13 +187,14 @@ pub const Host = struct {
     };
 
     pub fn start(init: std.process.Init, owner: *Owner, generation: u64, config: Config) !*Host {
-        const host = try startAsync(init, owner, generation, config);
+        const host = try startAsync(init, owner, generation, config, null);
         errdefer host.close(init);
         try host.pump(owner);
         return host;
     }
 
-    pub fn startAsync(init: std.process.Init, owner: *Owner, generation: u64, config: Config) !*Host {
+    pub fn startAsync(init: std.process.Init, owner: *Owner, generation: u64, config: Config, checkpoint_scope: ?CheckpointScope) !*Host {
+        const started_ns = now(init.io);
         for ([_][]const u8{ config.python, config.script, config.request, config.checkpoint }) |path|
             if (!std.fs.path.isAbsolute(path)) return error.InvalidStrategyHostPath;
         const request_bytes = try readBounded(init, config.request, 1024 * 1024);
@@ -196,14 +210,14 @@ pub const Host = struct {
             (config.manual_fees != null and request.manifest.limits.max_output_frames_per_event != 1 and
                 !declares(request.manifest.output_kinds, "maker_intent")))
             return error.InvalidFormalHostOutputCapacity;
-        const checkpoint = try readBounded(init, config.checkpoint, checkpoint_limit);
+        var checkpoint: []const u8 = try readBounded(init, config.checkpoint, checkpoint_limit);
         errdefer init.gpa.free(checkpoint);
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(checkpoint, &digest, .{});
         if (!std.mem.eql(u8, &digest, &try parseDigest(config.checkpoint_sha256)) or !request.recover or checkpoint.len < 192)
             return error.InvalidStrategyHostCheckpoint;
         var plan = lifecycle.developmentPlan(0, generation, request.manifest.compatibility.python_abi);
-        const metadata: checkpoints.Metadata = .{
+        var metadata: checkpoints.Metadata = .{
             .schema_registry = plan.compatibility.schema_registry,
             .strategy_instance = try parseIdentity(request.binding.strategy_identity),
             .strategy_definition = try parseIdentity(request.binding.definition_identity),
@@ -267,6 +281,13 @@ pub const Host = struct {
         const replay = try init.gpa.create(Replay);
         errdefer init.gpa.destroy(replay);
         replay.* = .{};
+        var publication: ?checkpoint_file.Publication = if (checkpoint_scope) |scope| .init(scope, request_bytes, digest) else null;
+        if (publication) |*store| {
+            if (try store.restore(init, owner, &metadata, &replay.shard, &replay.candidate)) |saved| {
+                init.gpa.free(checkpoint);
+                checkpoint = saved;
+            }
+        }
         host.* = .{
             .replay = replay,
             .pipe = .{
@@ -277,6 +298,9 @@ pub const Host = struct {
             .metadata = metadata,
             .checkpoint = checkpoint,
             .recovery_barrier = recovery_barrier,
+            .started_ns = started_ns,
+            .checkpoint_publication = publication,
+            .checkpoint_due_ns = started_ns,
             .gateway = gateway,
             .cursor = metadata.strategy_cursor,
             .opening_fees_configured = fee_scopes != null,
@@ -319,6 +343,12 @@ pub const Host = struct {
         return self.pipe.job != null;
     }
 
+    pub fn checkpointDeadline(self: *const Host) ?i96 {
+        if (self.phase != .active or self.pending() or self.checkpoint_publication == null or
+            self.cursor <= self.metadata.strategy_cursor) return null;
+        return self.checkpoint_due_ns;
+    }
+
     pub fn idleOutput(self: *const Host) ?std.Io.File {
         if (self.phase != .active or self.pending()) return null;
         return self.pipe.process.child.stdout;
@@ -333,6 +363,7 @@ pub const Host = struct {
     }
 
     fn revokeSession(self: *Host, owner: *Owner, reason: HostRevocationReason) !void {
+        self.releaseHistory(owner.io);
         self.phase = .stopped;
         self.activation_ack = null;
         self.gateway.beginRecovery();
@@ -359,13 +390,14 @@ pub const Host = struct {
                 self.pipe.finish(io) catch {};
             if (!self.pending()) {
                 self.releaseCheckpoint();
+                self.releaseCheckpointSnapshot();
                 self.pipe.retire(io);
             }
             return;
         }
         const barrier = (try owner.source()).authoritativeBarrier();
         if (barrier - @max(self.cursor, self.recovery_barrier) > max_pending_facts) return error.StrategyHostBackpressure;
-        if (self.phase == .active and try self.readyStrategy(owner) == null) {
+        if ((self.phase == .active or self.phase == .saving_checkpoint) and try self.readyStrategy(owner) == null) {
             try self.stop(owner);
             if (!self.pending()) self.pipe.retire(io);
             return;
@@ -380,10 +412,20 @@ pub const Host = struct {
                 },
                 .verify => {
                     const recovered = self.pipe.process.supervisor.last_recovered.?;
-                    std.debug.print("strategy_host_recovery: generation={d} checkpoint={d} replay_through={d} subscribed_events={d} next_intent={d}\n", .{
-                        self.session.generation, self.metadata.strategy_cursor, self.recovery_barrier, self.delivered_events, recovered.next_intent_sequence,
+                    std.debug.print("strategy_host_recovery: generation={d} checkpoint={d} replay_through={d} subscribed_events={d} next_intent={d} descriptor_opens={d} payload_reads={d} host_committed_replay_ns={d}\n", .{
+                        self.session.generation, self.metadata.strategy_cursor, self.recovery_barrier, self.delivered_events, recovered.next_intent_sequence, self.replay_descriptor_opens, self.replay_payload_reads, self.replay_ns,
                     });
+                    self.metadata.next_intent_sequence = recovered.next_intent_sequence;
                     self.phase = .catch_up;
+                },
+                .saving_checkpoint => {
+                    self.releaseCheckpointSnapshot();
+                    if (self.pipe.saved_next_intent) |sequence| {
+                        self.metadata.strategy_cursor = self.cursor;
+                        self.metadata.next_intent_sequence = sequence;
+                        self.checkpoint_publication.?.slot ^= 1;
+                    }
+                    self.phase = .active;
                 },
                 .replay, .catch_up, .activation, .active => try self.consume(owner),
                 .stopped => unreachable,
@@ -392,15 +434,47 @@ pub const Host = struct {
         const committed = (try owner.source()).authoritativeBarrier();
         switch (self.phase) {
             .replay => if (self.cursor == self.recovery_barrier) {
+                self.releaseHistory(io);
                 try self.pipe.submit(io, .{ .verify = .{ .metadata = self.metadata, .barrier = self.recovery_barrier } });
                 self.phase = .verify;
             } else try self.deliver(owner, self.recovery_barrier, true, null),
             .catch_up => if (self.cursor == committed) {
                 try self.activate(owner);
             } else try self.deliver(owner, committed, true, null),
-            .active => if (self.cursor < committed) try self.deliver(owner, committed, false, null),
+            .active => if (self.checkpointDeadline()) |deadline| {
+                if (now(io) >= deadline) {
+                    try self.saveCheckpoint(owner);
+                } else if (self.cursor < committed) {
+                    try self.deliver(owner, committed, false, null);
+                }
+            } else if (self.cursor < committed) try self.deliver(owner, committed, false, null),
             else => unreachable,
         }
+    }
+
+    fn saveCheckpoint(self: *Host, owner: *Owner) !void {
+        const shard = &self.replay.shard;
+        const storage = try self.pipe.allocator.alloc(u8, try shard.snapshotEncodedSize());
+        errdefer self.pipe.allocator.free(storage);
+        const snapshot = try shard.snapshotAtCommittedBarrier(self.cursor, storage);
+        var expected = self.metadata;
+        expected.strategy_cursor = self.cursor;
+        expected.next_intent_sequence = @max(expected.next_intent_sequence, cycles.nextIntentSequence(shard, expected.strategy_instance));
+        const boundary = try owner.committedBoundaryDigest(self.cursor);
+        try self.pipe.submit(owner.io, .{ .save = .{
+            .publication = self.checkpoint_publication.?,
+            .snapshot = snapshot,
+            .boundary = boundary,
+            .expected = expected,
+        } });
+        self.checkpoint_snapshot = storage;
+        self.checkpoint_due_ns = now(owner.io) + checkpoint_interval_ns;
+        self.phase = .saving_checkpoint;
+    }
+
+    fn releaseCheckpointSnapshot(self: *Host) void {
+        self.pipe.allocator.free(self.checkpoint_snapshot);
+        self.checkpoint_snapshot = &.{};
     }
 
     fn activate(self: *Host, owner: *Owner) !void {
@@ -456,10 +530,24 @@ pub const Host = struct {
         self.checkpoint = &.{};
     }
 
+    fn releaseHistory(self: *Host, io: std.Io) void {
+        self.reader = null;
+        if (self.history) |*history| {
+            if (self.phase == .replay) {
+                self.replay_descriptor_opens += history.descriptor_reads;
+                self.replay_payload_reads += history.payload_reads;
+            }
+            history.close(io);
+            self.history = null;
+        }
+    }
+
     pub fn close(self: *Host, init: std.process.Init) void {
+        self.releaseHistory(init.io);
         if (self.pipe.job) |*job| job.cancel(init.io) catch {};
         self.pipe.process.deinit(init.io);
         self.releaseCheckpoint();
+        self.releaseCheckpointSnapshot();
         init.gpa.destroy(self.replay);
         init.gpa.destroy(self);
     }
@@ -517,7 +605,12 @@ pub const Host = struct {
 
     fn deliver(self: *Host, owner: *Owner, through: u64, suppress: bool, activation: ?lifecycle.Activation) !void {
         const replay_start = trace.stamp(owner.io);
-        defer trace.record(owner.io, "host_committed_replay", replay_start, through - self.cursor);
+        const recovering = self.phase == .replay;
+        const started = if (recovering) now(owner.io) else 0;
+        defer {
+            if (recovering) self.replay_ns += now(owner.io) - started;
+            trace.record(owner.io, "host_committed_replay", replay_start, through - self.cursor);
+        }
         var delivery: Delivery = .{
             .host = self,
             .owner = owner,
@@ -526,6 +619,19 @@ pub const Host = struct {
             .suppress = suppress,
             .activation = activation,
         };
+        if (self.history == null and (self.phase == .replay or self.phase == .catch_up))
+            self.history = try owner.openCommittedReplay(self.pipe.allocator, delivery.seen, through);
+        if (self.history) |*history| {
+            while (true) {
+                if (self.reader == null) self.reader = try history.next(owner.io) orelse break;
+                if (try delivery.read(&self.reader.?)) {
+                    if (delivery.seen == history.through) self.releaseHistory(owner.io);
+                    return;
+                }
+                self.reader = null;
+            }
+            return error.StrategyHostSequenceGap;
+        }
         owner.replayCommittedSegmentsAfter(delivery.seen, std.math.maxInt(usize), .{
             .ptr = &delivery,
             .consume_fn = Delivery.segment,
@@ -547,8 +653,8 @@ pub const Host = struct {
             try owner.activateHostGateway(&self.gateway);
             self.activation_ack = publication.sequence;
             self.phase = .active;
-            std.debug.print("strategy_host_activation: generation={d} committed={d} ack={d} outputs_before_ack=0\n", .{
-                self.session.generation, publication.sequence, publication.sequence,
+            std.debug.print("strategy_host_activation: generation={d} committed={d} ack={d} outputs_before_ack=0 ready_ns={d}\n", .{
+                self.session.generation, publication.sequence, publication.sequence, received_ns - self.started_ns,
             });
         }
 
@@ -684,15 +790,19 @@ const Delivery = struct {
     fn segment(context: *anyopaque, bytes: []const u8) !void {
         const self: *Delivery = @ptrCast(@alignCast(context));
         var reader = try journal.Reader.init(bytes);
+        if (try self.read(&reader)) return error.HostBatchPrepared;
+    }
+
+    fn read(self: *Delivery, reader: *journal.Reader) !bool {
         const replay = self.host.replay;
         const committed = try self.owner.source();
         while (true) {
             const record = switch (try reader.next()) {
-                .end => return,
+                .end => return false,
                 .record => |record| record,
             };
             if (record.sequence <= self.seen) continue;
-            if (record.sequence > self.through) return;
+            if (record.sequence > self.through) return false;
             if (record.sequence != self.seen + 1) return error.StrategyHostSequenceGap;
             const previous = self.seen;
             if (record.flags & 0xff != journal.input_flag) return error.OrphanDerivedFact;
@@ -704,7 +814,7 @@ const Delivery = struct {
             // from the Writer. Earlier cutoffs use its semantic replay path.
             if (record.sequence == committed.authoritativeBarrier()) {
                 @memcpy(std.mem.asBytes(&replay.shard), std.mem.asBytes(committed));
-            } else if (try trading.replayFactGroup(&reader, &replay.shard, &replay.candidate, record, input) != null) {
+            } else if (try trading.replayFactGroup(reader, &replay.shard, &replay.candidate, record, input) != null) {
                 return error.StrategyHostSequenceGap;
             }
             const sequence = replay.shard.authoritativeBarrier();
@@ -743,7 +853,7 @@ const Delivery = struct {
             }
             const events: []const bridge.EventEnvelope = if (event) |item| &.{item} else &.{};
             try self.send(@max(previous, self.host.cursor) + 1, sequence, events);
-            return error.HostBatchPrepared;
+            return true;
         }
     }
 
@@ -822,11 +932,18 @@ const Pipe = struct {
     input: [input_capacity]u8 = undefined,
     outputs: [output_limit]Output = undefined,
     output_count: usize = 0,
+    saved_next_intent: ?u64 = null,
 
     const Output = struct { bytes: [1024]u8, len: usize };
     const Work = union(enum) {
         begin: struct { checkpoint: []const u8, cursor: u64, barrier: u64 },
         verify: struct { metadata: checkpoints.Metadata, barrier: u64 },
+        save: struct {
+            publication: checkpoint_file.Publication,
+            snapshot: []const u8,
+            boundary: [32]u8,
+            expected: checkpoints.Metadata,
+        },
         input: struct { len: usize, sent_ns: i64, max_outputs: u64, activation: ?lifecycle.Activation },
         stop,
     };
@@ -877,6 +994,22 @@ const Pipe = struct {
                 const content = try self.process.receiveCheckpoint(io, storage);
                 const verified = try checkpoints.decodePayloadCheckpoint(content, expected);
                 if (!std.mem.eql(u8, &verified.state_digest, &recovered.state_digest)) return error.StrategyHostRecoveryMismatch;
+            },
+            .save => |save| {
+                const identity = try std.math.add(u64, self.process.last_checkpoint_request, 1);
+                const storage = try self.allocator.alloc(u8, checkpoint_limit + 128);
+                defer self.allocator.free(storage);
+                try self.process.requestCurrentCheckpoint(io, identity, save.expected);
+                const content = try self.process.receiveCheckpoint(io, storage);
+                self.saved_next_intent = null;
+                save.publication.publish(io, self.allocator, content, save.snapshot, save.boundary) catch |err| {
+                    std.log.warn("strategy_host_checkpoint_publish: cursor={d} error={s}", .{ save.expected.strategy_cursor, @errorName(err) });
+                    return;
+                };
+                self.saved_next_intent = std.mem.readInt(u64, content[104..112], .little);
+                std.debug.print("strategy_host_checkpoint: cursor={d} slot={d} next_intent={d}\n", .{
+                    save.expected.strategy_cursor, save.publication.slot, self.saved_next_intent.?,
+                });
             },
             .input => |input| {
                 if (input.activation) |activation| try self.process.activate(io, activation);

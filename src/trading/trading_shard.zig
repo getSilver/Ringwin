@@ -1900,10 +1900,15 @@ pub const TradingShard = struct {
         barrier: u64,
         destination: []u8,
     ) ![]const u8 {
-        if (self.trace.len > self.trace.events.len or self.trace.pinned_len > self.trace.pinned.len) return error.InvalidSnapshotState;
-        if (!stable_journal.sealed or barrier == 0 or
-            barrier != stable_journal.last_sequence or self.authoritativeBarrier() != barrier)
+        if (!stable_journal.sealed or barrier != stable_journal.last_sequence)
             return error.InvalidSnapshotBarrier;
+        return self.snapshotAtCommittedBarrier(barrier, destination);
+    }
+
+    /// Encode a projection already validated by committed fact-group replay.
+    pub fn snapshotAtCommittedBarrier(self: *const TradingShard, barrier: u64, destination: []u8) ![]const u8 {
+        if (barrier == 0 or self.authoritativeBarrier() != barrier) return error.InvalidSnapshotBarrier;
+        if (self.trace.len > self.trace.events.len or self.trace.pinned_len > self.trace.pinned.len) return error.InvalidSnapshotState;
         return snapshot_codec.writeWithPolicy(destination, .{
             .state_schema = state_schema_version,
             .release_artifact = release_artifact_identity,

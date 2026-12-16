@@ -1421,6 +1421,51 @@ pub const Owner = struct {
         return &self.decision_journal;
     }
 
+    pub fn verifySnapshotArchive(self: *const Owner, snapshot: *const trading.TradingShard) !bool {
+        if (snapshot.checkpointGeneration() == 0) return true;
+        return self.store.verifyArchiveReceipt(self.io, self.stream, snapshot.checkpointArchiveBarrier(), snapshot.checkpointArchiveRoot());
+    }
+
+    /// Identify the stable segment prefix at a StrategyHost snapshot boundary.
+    pub fn committedBoundaryDigest(self: *const Owner, barrier: u64) ![32]u8 {
+        const current = (try self.source()).authoritativeBarrier();
+        if (barrier == 0 or barrier > current) return error.InvalidReplayBarrier;
+        const Search = struct {
+            barrier: u64,
+            digest: ?[32]u8 = null,
+
+            fn segment(context: *anyopaque, bytes: []const u8) !void {
+                const search: *@This() = @ptrCast(@alignCast(context));
+                var reader = try journal.Reader.init(bytes);
+                while (true) {
+                    switch (try reader.next()) {
+                        .end => return,
+                        .record => |record| if (record.sequence == search.barrier) {
+                            var result: [32]u8 = undefined;
+                            std.crypto.hash.sha2.Sha256.hash(bytes[0..reader.offset], &result, .{});
+                            search.digest = result;
+                            return error.CommittedRecordFound;
+                        },
+                    }
+                }
+            }
+        };
+        var search: Search = .{ .barrier = barrier };
+        self.replayCommittedSegmentsAfter(barrier - 1, std.math.maxInt(usize), .{
+            .ptr = &search,
+            .consume_fn = Search.segment,
+        }) catch |err| switch (err) {
+            error.CommittedRecordFound => return search.digest.?,
+            else => return err,
+        };
+        return error.CommittedSequenceGap;
+    }
+
+    pub fn openCommittedReplay(self: *const Owner, allocator: std.mem.Allocator, after: u64, through: u64) !?durable.ReplayCursor {
+        if (through > (try self.source()).authoritativeBarrier()) return error.InvalidReplayBarrier;
+        return self.store.openReplay(self.io, allocator, self.stream, after, through, std.math.maxInt(usize));
+    }
+
     pub fn replayCommittedSegmentsAfter(self: *const Owner, after: u64, byte_budget: usize, consumer: durable.SegmentConsumer) !void {
         _ = try self.source();
         try self.store.replaySegmentsAfter(self.io, self.stream, after, byte_budget, consumer);

@@ -135,6 +135,7 @@ pub const Store = struct {
         gate: *const fn (*anyopaque) GateState,
         archive_receipt: ?*const fn (*anyopaque, std.Io, StreamIdentity) anyerror!ArchiveReceipt = null,
         verify_archive_receipt: ?*const fn (*anyopaque, std.Io, StreamIdentity, u64, [32]u8) anyerror!bool = null,
+        open_replay: ?*const fn (*anyopaque, std.Io, std.mem.Allocator, StreamIdentity, u64, u64, usize) anyerror!ReplayCursor = null,
         replay_segments_after: ?*const fn (*anyopaque, std.Io, StreamIdentity, u64, usize, SegmentConsumer) anyerror!void = null,
         replay_segments: ?*const fn (*anyopaque, std.Io, StreamIdentity, SegmentConsumer) anyerror!void = null,
         publish_order_history: ?*const fn (*anyopaque, std.Io, business_history.Batch) anyerror!business_history.Receipt = null,
@@ -199,6 +200,11 @@ pub const Store = struct {
         return self.vtable.replay_segments != null;
     }
 
+    pub fn openReplay(self: Store, io: std.Io, allocator: std.mem.Allocator, stream: StreamIdentity, after: u64, through: u64, budget: usize) !?ReplayCursor {
+        const open = self.vtable.open_replay orelse return null;
+        return try open(self.context, io, allocator, stream, after, through, budget);
+    }
+
     pub fn replaySegmentsAfter(self: Store, io: std.Io, stream: StreamIdentity, barrier: u64, byte_budget: usize, consumer: SegmentConsumer) !void {
         const replay = self.vtable.replay_segments_after orelse return error.SegmentReplayUnavailable;
         return replay(self.context, io, stream, barrier, byte_budget, consumer);
@@ -207,6 +213,73 @@ pub const Store = struct {
     pub fn replaySegments(self: Store, io: std.Io, stream: StreamIdentity, consumer: SegmentConsumer) !void {
         const replay = self.vtable.replay_segments orelse return error.SegmentReplayUnavailable;
         return replay(self.context, io, stream, consumer);
+    }
+};
+
+/// Owns the descriptor suffix and one payload buffer. The active inode is
+/// pinned before yielding to the Writer, which replaces it on subsequent writes.
+pub const ReplayCursor = struct {
+    allocator: std.mem.Allocator,
+    adapter: *LinuxFileAdapter,
+    descriptors: std.ArrayList(ArchiveReceipt),
+    tail: ?std.Io.File,
+    entry: ManifestEntry,
+    through: u64,
+    index: usize,
+    buffer: []u8,
+    payload_reads: usize = 0,
+    descriptor_reads: usize,
+
+    pub fn close(self: *ReplayCursor, io: std.Io) void {
+        if (self.tail) |file| file.close(io);
+        self.descriptors.deinit(self.allocator);
+        self.allocator.free(self.buffer);
+    }
+
+    pub fn next(self: *ReplayCursor, io: std.Io) !?journal.Reader {
+        errdefer self.adapter.gate = .closed;
+        if (self.adapter.gate != .open) return error.DurableStoreClosed;
+        if (self.index != 0) {
+            self.index -= 1;
+            const receipt = self.descriptors.items[self.index];
+            const bytes = try readArchivePayload(self.adapter.dir, io, receipt, self.buffer);
+            self.payload_reads += 1;
+            return try journal.Reader.init(bytes);
+        }
+        const file = self.tail orelse return null;
+        self.tail = null;
+        defer file.close(io);
+        const len = try file.readPositionalAll(io, self.buffer, 0);
+        const bytes = self.buffer[0..len];
+        if (len != self.entry.byte_len or !std.mem.eql(u8, &digest(bytes), &self.entry.digest))
+            return error.ArchiveRootConflict;
+        const prefix = try committedJournalPrefix(bytes, self.entry.committed_barrier);
+        var verifier = try journal.Reader.init(prefix);
+        if (verifier.next_sequence != try std.math.add(u64, self.entry.archived_barrier, 1))
+            return error.ArchiveRootConflict;
+        while (true) switch (try verifier.next()) {
+            .record => |record| try requireCurrentJournalSchema(record),
+            .end => break,
+        };
+        if (verifier.last_sequence != self.entry.committed_barrier or verifier.offset != prefix.len)
+            return error.ArchiveRootConflict;
+        self.payload_reads += 1;
+        return try journal.Reader.init(prefix);
+    }
+};
+
+/// Two independently committed Host snapshots in the Writer's state directory.
+pub const HostCheckpointFiles = struct {
+    dir: std.Io.Dir,
+
+    const names = [2][]const u8{ "strategy-host-checkpoint.0", "strategy-host-checkpoint.1" };
+
+    pub fn read(self: HostCheckpointFiles, io: std.Io, allocator: std.mem.Allocator, slot: u1, limit: usize) ![]u8 {
+        return self.dir.readFileAlloc(io, names[slot], allocator, .limited(limit));
+    }
+
+    pub fn publish(self: HostCheckpointFiles, io: std.Io, slot: u1, bytes: []const u8) !void {
+        try writeAtomicFile(self.dir, io, names[slot], bytes, true);
     }
 };
 
@@ -303,6 +376,17 @@ fn receiptFromPage(bytes: []const u8, root: [32]u8) !ArchiveReceipt {
     var previous: [32]u8 = undefined;
     @memcpy(&previous, bytes[96..128]);
     return .{ .stream = entry.identity, .covered_last = entry.last_sequence, .segment_count = @as(u64, entry.segment_index) + 1, .ordered_root = root, .latest_first_sequence = entry.first_sequence, .latest_last_sequence = entry.last_sequence, .latest_byte_len = entry.byte_len, .latest_payload_digest = entry.digest, .previous_root = previous };
+}
+
+fn readArchivePayload(dir: std.Io.Dir, io: std.Io, receipt: ArchiveReceipt, storage: []u8) ![]const u8 {
+    const index = std.math.cast(u32, receipt.segment_count - 1) orelse return error.ArchiveRootConflict;
+    const name = try segmentName(receipt.stream, index);
+    const len = try readInto(dir, io, name.slice(), storage);
+    const bytes = storage[0..len];
+    if (len != receipt.latest_byte_len or !std.mem.eql(u8, &digest(bytes), &receipt.latest_payload_digest))
+        return error.ArchiveRootConflict;
+    try verifySegmentMetadata(bytes, receipt);
+    return bytes;
 }
 
 fn requireCurrentJournalSchema(record: journal.Record) !void {
@@ -1048,6 +1132,10 @@ pub const LinuxFileAdapter = struct {
         return .{ .context = self, .vtable = &file_vtable };
     }
 
+    pub fn hostCheckpoints(self: *const LinuxFileAdapter) HostCheckpointFiles {
+        return .{ .dir = self.dir };
+    }
+
     pub fn injectFault(self: *LinuxFileAdapter, fault: Fault) void {
         self.fault = fault;
         self.fault_point = .any;
@@ -1166,11 +1254,7 @@ pub const LinuxFileAdapter = struct {
     }
 
     fn verifyArchivePayload(self: *LinuxFileAdapter, io: std.Io, receipt: ArchiveReceipt) !void {
-        const index = std.math.cast(u32, receipt.segment_count - 1) orelse return error.ArchiveRootConflict;
-        const name = try segmentName(receipt.stream, index);
-        const len = try readInto(self.dir, io, name.slice(), &self.scratch);
-        if (len != receipt.latest_byte_len or !std.mem.eql(u8, &digest(self.scratch[0..len]), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
-        try verifySegmentMetadata(self.scratch[0..len], receipt);
+        _ = try readArchivePayload(self.dir, io, receipt, &self.scratch);
     }
 
     fn appendImpl(context: *anyopaque, io: std.Io, request: Append) anyerror!void {
@@ -1484,6 +1568,65 @@ pub const LinuxFileAdapter = struct {
         return replaySegmentsAfterImpl(context, io, identity, 0, std.math.maxInt(usize), consumer);
     }
 
+    fn openReplayImpl(context: *anyopaque, io: std.Io, allocator: std.mem.Allocator, identity: StreamIdentity, after: u64, through: u64, budget: usize) anyerror!ReplayCursor {
+        const self: *LinuxFileAdapter = @ptrCast(@alignCast(context));
+        var store_failed = true;
+        errdefer if (store_failed) {
+            self.gate = .closed;
+        };
+        if (self.gate != .open) return error.DurableStoreClosed;
+        const stream = try self.loadStream(io, identity, false);
+        if (after >= through or through > stream.committed_barrier) return error.InvalidReplayBarrier;
+        const entry = (try findManifest(&self.manifest, identity, stream.segment_index, false)).*;
+        var descriptors: std.ArrayList(ArchiveReceipt) = .empty;
+        errdefer descriptors.deinit(allocator);
+        var descriptor_reads: usize = 0;
+        var root = entry.archive_root;
+        var last = entry.archived_barrier;
+        var count = stream.segment_index;
+        var bytes: usize = 0;
+        while (last > after and count != 0) : (count -= 1) {
+            const receipt = try self.readArchive(io, identity, root);
+            const index = try archiveIndexName(identity, count - 1);
+            var indexed_root: [32]u8 = undefined;
+            if (try readInto(self.dir, io, index.slice(), &indexed_root) != root.len or
+                !std.mem.eql(u8, &indexed_root, &root) or receipt.segment_count != count or receipt.covered_last != last)
+                return error.ArchiveRootConflict;
+            descriptor_reads += 2;
+            if (receipt.latest_first_sequence <= through) {
+                bytes = try std.math.add(usize, bytes, receipt.latest_byte_len);
+                descriptors.append(allocator, receipt) catch |err| {
+                    store_failed = false;
+                    return err;
+                };
+            }
+            root = receipt.previous_root;
+            last = receipt.latest_first_sequence - 1;
+        }
+        if (count == 0 and (last != 0 or !std.mem.eql(u8, &root, &@as([32]u8, @splat(0)))))
+            return error.ArchiveRootConflict;
+        var tail: ?std.Io.File = null;
+        errdefer if (tail) |file| file.close(io);
+        if (through > entry.archived_barrier) {
+            bytes = try std.math.add(usize, bytes, entry.byte_len);
+            const name = try segmentName(identity, stream.segment_index);
+            tail = try self.dir.openFile(io, name.slice(), .{});
+        }
+        if (bytes > budget) return error.ReplayByteBudgetExceeded;
+        store_failed = false;
+        return .{
+            .allocator = allocator,
+            .adapter = self,
+            .descriptors = descriptors,
+            .tail = tail,
+            .entry = entry,
+            .through = through,
+            .index = descriptors.items.len,
+            .buffer = try allocator.alloc(u8, max_segment_bytes + 1),
+            .descriptor_reads = descriptor_reads,
+        };
+    }
+
     fn replaySegmentsAfterImpl(context: *anyopaque, io: std.Io, identity: StreamIdentity, barrier: u64, byte_budget: usize, consumer: SegmentConsumer) anyerror!void {
         const self: *LinuxFileAdapter = @ptrCast(@alignCast(context));
         var consumer_failed = false;
@@ -1727,7 +1870,7 @@ pub const LinuxFileAdapter = struct {
         return receipt;
     }
 
-    const file_vtable: Store.VTable = .{ .append = appendImpl, .commit = commitImpl, .seal = sealImpl, .rotate = rotateImpl, .publish = publishImpl, .recover = recoverImpl, .gate = gateImpl, .replay_segments = replaySegmentsImpl, .archive_receipt = archiveReceiptImpl, .verify_archive_receipt = verifyArchiveReceiptImpl, .replay_segments_after = replaySegmentsAfterImpl, .publish_order_history = publishOrderHistoryImpl, .query_order_history = queryOrderHistoryImpl, .recover_order_history = recoverOrderHistoryImpl };
+    const file_vtable: Store.VTable = .{ .append = appendImpl, .commit = commitImpl, .seal = sealImpl, .rotate = rotateImpl, .publish = publishImpl, .recover = recoverImpl, .gate = gateImpl, .open_replay = openReplayImpl, .replay_segments = replaySegmentsImpl, .archive_receipt = archiveReceiptImpl, .verify_archive_receipt = verifyArchiveReceiptImpl, .replay_segments_after = replaySegmentsAfterImpl, .publish_order_history = publishOrderHistoryImpl, .query_order_history = queryOrderHistoryImpl, .recover_order_history = recoverOrderHistoryImpl };
 
     fn persistSegment(self: *LinuxFileAdapter, io: std.Io, stream: *Stream) !void {
         const identity = stream.identity;

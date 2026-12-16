@@ -907,7 +907,11 @@ pub const Engine = struct {
         if (self.config.value.strategy_host) |configured| {
             var config = configured;
             config.expected_strategy_manifest = self.shadow_strategy_manifest;
-            self.host = strategy_host.Host.startAsync(init, self.owner, generation, config) catch |err| {
+            const checkpoints: ?strategy_host.CheckpointScope = if (self.public_manifest) |manifest|
+                .{ .files = self.file_store.hostCheckpoints(), .deployment = manifest.deployment_identity }
+            else
+                null;
+            self.host = strategy_host.Host.startAsync(init, self.owner, generation, config, checkpoints) catch |err| {
                 std.log.warn("strategy_host_start: generation={d} error={s}", .{ generation, @errorName(err) });
                 return;
             };

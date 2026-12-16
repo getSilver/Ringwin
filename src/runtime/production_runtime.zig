@@ -195,24 +195,29 @@ fn readFrameInt(stream: *std.Io.net.Stream, io: std.Io, comptime T: type) !T {
     return std.mem.readInt(T, &bytes, .little);
 }
 
-fn waitForCommand(stream: *std.Io.net.Stream, io: std.Io, drain_deadline: ?i96, host_pending: bool, host_output: ?std.Io.File) !?Command {
+fn waitForCommand(stream: *std.Io.net.Stream, io: std.Io, drain_deadline: ?i96, host_pending: bool, host_output: ?std.Io.File, checkpoint_deadline: ?i96) !?Command {
     if (comptime builtin.os.tag == .linux) {
         var descriptors = [_]std.posix.pollfd{
             .{ .fd = stream.socket.handle, .events = std.os.linux.POLL.IN, .revents = 0 },
             .{ .fd = if (host_output) |output| output.handle else -1, .events = 0, .revents = 0 },
         };
-        const timeout_ms: i32 = if (drain_deadline) |deadline| blk: {
-            const remaining = deadline - std.Io.Clock.awake.now(io).nanoseconds;
-            if (remaining <= 0) return error.DrainDeadline;
-            break :blk @intCast(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms));
-        } else -1;
+        const current = std.Io.Clock.awake.now(io).nanoseconds;
+        const drain = drain_deadline orelse std.math.maxInt(i96);
+        const checkpoint = checkpoint_deadline orelse std.math.maxInt(i96);
+        if (drain <= current) return error.DrainDeadline;
+        if (checkpoint <= current) return error.HostPoll;
+        const deadline = @min(drain, checkpoint);
+        const timeout_ms: i32 = if (deadline == std.math.maxInt(i96))
+            -1
+        else
+            @intCast(@min(std.math.maxInt(i32), @divTrunc(deadline - current + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
         const host_poll_ms = 1;
         const timeout = if (!host_pending) timeout_ms else if (timeout_ms < 0) host_poll_ms else @min(timeout_ms, host_poll_ms);
         const ready = std.posix.poll(&descriptors, timeout) catch |err| {
             if (termination_requested.load(.seq_cst)) return null;
             return err;
         };
-        if (ready == 0) return if (host_pending) error.HostPoll else error.DrainDeadline;
+        if (ready == 0) return if (host_pending or checkpoint < drain) error.HostPoll else error.DrainDeadline;
         if (descriptors[1].revents != 0) return error.HostDisconnected;
     }
     return readCommand(stream, io);
@@ -357,6 +362,7 @@ fn serveRole(init: std.process.Init, role: Role, socket_path: []const u8, startu
             (if (host) |active| active.pending() else false) or
                 (if (live_engine) |*active| active.dynamicPending() else false),
             if (host) |active| active.idleOutput() else null,
+            if (host) |active| active.checkpointDeadline() else null,
         ) catch |err| {
             if (err == error.HostPoll) continue;
             if (err == error.HostDisconnected) {

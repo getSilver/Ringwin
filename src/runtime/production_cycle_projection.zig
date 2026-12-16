@@ -310,12 +310,7 @@ pub fn encode(shard: *const trading.TradingShard, strategy: u128, recovery: bool
     }
     const shadow = @import("../model/shadow_stream.zig").decisionRun(shard.decision_stream_identity) != null;
     if (cycle_count == 0 and !shadow) return null;
-    var next_intent: u64 = 1;
     var last_closed: ?u64 = null;
-    if (shadow) for (shard.oms.intent_history[0..shard.oms.intent_history_count]) |intent| {
-        if (intent.strategy_instance == strategy)
-            next_intent = @max(next_intent, intent.intent_sequence + 1);
-    };
     if (shadow) for (shard.cycles.closed[0..shard.cycles.closed_count]) |closed| {
         if (closed.record.strategy == strategy)
             last_closed = @max(last_closed orelse 0, closed.record.first_sequence);
@@ -325,9 +320,18 @@ pub fn encode(shard: *const trading.TradingShard, strategy: u128, recovery: bool
         .barrier = shard.authoritativeBarrier(),
         .recovery = recovery,
         .cycles = cycles[0..cycle_count],
-        .next_intent = if (shadow) next_intent else null,
+        .next_intent = if (shadow) nextIntentSequence(shard, strategy) else null,
         .last_closed = last_closed,
         .trading_enabled = shard.operational_state.effectiveTradingAuthority(),
     }, .{}, &writer);
     return writer.buffered();
+}
+
+pub fn nextIntentSequence(shard: *const trading.TradingShard, strategy: u128) u64 {
+    var next: u64 = 1;
+    for (shard.oms.intent_history[0..shard.oms.intent_history_count]) |intent| {
+        if (intent.strategy_instance == strategy)
+            next = @max(next, intent.intent_sequence + 1);
+    }
+    return next;
 }
