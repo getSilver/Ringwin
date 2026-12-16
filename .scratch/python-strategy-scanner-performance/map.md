@@ -44,13 +44,14 @@ Status: open
 - [05](issues/05-single-plan.md) 已让通用资金准入直接使用有类型的经济评估结果，并记录逐帧对照、历史读回和发布成本。
 - [06](issues/06-ioc-ranking.md) 已共享单计划经济评估与候选内数量排序，并记录完整 IOC 逐游标输出、有效期、扫描发布及 Trial 的独立路径证据。
 - [07](issues/07-shadow-frame.md) 已记录离线 Shadow 同帧逐档复用、逐帧一致性和整帧耗时。资金限制仍可使准入选择较小档位。
+- [08](issues/08-verify-performance.md) 已归档[五条离线路径的整体复测](verify-performance-report.md)。已测业务输出一致，五条 p95 均未达到既定收益门槛，正式授权、恢复及长期内存证据仍缺，Frontier 保持开放。
 - 完整模型、Trial IOC、通用资金准入和离线 Shadow 分开计量，扫描器单独报告覆盖率与耗时。
 - 共享计算逻辑。每个 StrategyInstance 仍按当前行情、资金与授权独立决策。
 - 与[扫描历史配对批准](../scanner-history-approval/map.md)和[长日志恢复优化](../shadow-simulation/strategy-host-replay-optimization.md)分别跟踪。
 
 ## Not yet specified
 
-常驻 Host、较大模型和多数量负载的收益待复测。尚未承诺固定提速比例。
+常驻 Host、较大模型和多数量负载的整体尾延迟收益仍待确认。尚未承诺固定提速比例。
 
 ## Out of scope
 
