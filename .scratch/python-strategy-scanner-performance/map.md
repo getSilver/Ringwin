@@ -33,7 +33,6 @@ Status: open
 
 ## Frontier
 
-- [02 让完整 IOC 和扫描器复用已发布的模型输入](issues/02-model-inputs.md)
 - [03 让开仓评估复用费率并保留提交复核](issues/03-fee-revisions.md)
 - [04 让行情更新与多档采样复用盘口](issues/04-book-sampling.md)
 - [05 通用资金准入直接评估单个计划](issues/05-single-plan.md)
@@ -41,6 +40,7 @@ Status: open
 ## Decisions so far
 
 - 已保存[离线基线](baseline-report.md)，并固定[复测窗口与波动判据](baseline-method.md)。
+- [02](issues/02-model-inputs.md) 已完成模型输入复用与逐候选精确数量查重，并记录离线行为对照及冷加载、稳态和替换成本。
 - 完整模型、Trial IOC、通用资金准入和离线 Shadow 分开计量，扫描器单独报告覆盖率与耗时。
 - 共享计算逻辑。每个 StrategyInstance 仍按当前行情、资金与授权独立决策。
 - 与[扫描历史配对批准](../scanner-history-approval/map.md)和[长日志恢复优化](../shadow-simulation/strategy-host-replay-optimization.md)分别跟踪。

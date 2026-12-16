@@ -5,9 +5,13 @@ This module never fits models, calibrates probabilities, or grants trading autho
 from collections import deque
 from dataclasses import replace
 from fractions import Fraction
+from functools import cache
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 from opportunity_scanner import arbitrage_scanner as s
 from opportunity_scanner.scanner_archive import freeze, thaw, MAX_BYTES
@@ -19,6 +23,29 @@ from strategies.cross_venue import arbitrage_evaluation as v
 from strategies.cross_venue import arbitrage_probability as p
 
 SCHEMA = "scanner_evaluation_inputs_v1"
+
+
+@cache
+def system_evaluation_clock_id():
+    """Keep registered deadlines across process restarts within the same OS clock."""
+    try:
+        if os.name == "nt":
+            powershell = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+            identity = subprocess.check_output(
+                [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+                 "$ErrorActionPreference='Stop'; $os=Get-CimInstance Win32_OperatingSystem; "
+                 "$os.CSName + ':' + $os.LastBootUpTime.ToUniversalTime().Ticks"],
+                timeout=5, stderr=subprocess.DEVNULL, text=True, creationflags=subprocess.CREATE_NO_WINDOW).strip()
+            if identity and identity.rpartition(":")[2].isdigit():
+                return "windows:" + hashlib.sha256(identity.encode()).hexdigest()
+        elif sys.platform == "linux":
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+            namespace = Path("/proc/self/ns/time")
+            if boot:
+                return f"linux:{boot}:{namespace.stat().st_ino if namespace.exists() else 0}"
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 class LegUnavailable(b.Rejected):
@@ -37,6 +64,7 @@ class EvaluationInputs:
         self.path, self.clock_id, self.synthetic = Path(path), clock_id, synthetic
         self.fees = fees
         self.version, self.digest = 0, None
+        self._publication = None
         self.books = {}
         self.state = dict(state="unloaded", clock_id=clock_id, missing=["evaluation_inputs"], plans=0)
 
@@ -47,15 +75,22 @@ class EvaluationInputs:
             raw = stream.read(MAX_BYTES+1)
         if len(raw) > MAX_BYTES:
             raise b.Rejected("evaluation_inputs_capacity")
-        tree = json.loads(raw, object_pairs_hook=_object)
-        digest = hashlib.sha256(json.dumps(tree, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        doc = thaw(tree)
-        if (type(doc) is not dict or set(doc) != {"schema", "version", "clock_id", "source_kind",
-                "valid_from_ns", "valid_until_ns", "cases"} or doc["schema"] != SCHEMA):
-            raise b.Rejected("evaluation_inputs_schema")
-        b.uint(doc["version"], 1)
-        b.uint(doc["valid_from_ns"])
-        b.uint(doc["valid_until_ns"], doc["valid_from_ns"]+1)
+        # Compare the read bytes so replacement and in-place writes are visible
+        # even on filesystems where file metadata cannot identify a publication.
+        unchanged = self._publication is not None and raw == self._publication[0]
+        if unchanged:
+            _, doc, digest, indexed, duplicates = self._publication
+        else:
+            self._publication = None
+            tree = json.loads(raw, object_pairs_hook=_object)
+            digest = hashlib.sha256(json.dumps(tree, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            doc = thaw(tree)
+            if (type(doc) is not dict or set(doc) != {"schema", "version", "clock_id", "source_kind",
+                    "valid_from_ns", "valid_until_ns", "cases"} or doc["schema"] != SCHEMA):
+                raise b.Rejected("evaluation_inputs_schema")
+            b.uint(doc["version"], 1)
+            b.uint(doc["valid_from_ns"])
+            b.uint(doc["valid_until_ns"], doc["valid_from_ns"]+1)
         if doc["version"] < self.version or doc["version"] == self.version and self.digest != digest:
             raise b.Rejected("evaluation_inputs_version_conflict")
         if doc["clock_id"] != self.clock_id:
@@ -67,7 +102,30 @@ class EvaluationInputs:
         if type(doc["cases"]) is not tuple or len(doc["cases"]) > 256:
             raise b.Rejected("evaluation_case_capacity")
         self.version, self.digest = doc["version"], digest
-        return doc
+        if not unchanged:
+            indexed, duplicates = self._index_cases(doc["cases"])
+            self._publication = raw, doc, digest, indexed, duplicates
+        return doc, indexed, duplicates
+
+    @staticmethod
+    def _index_cases(cases):
+        indexed, quantities, duplicates = {}, {}, set()
+        for case in cases:
+            key = case.get("key") if type(case) is dict else None
+            valid_key = (type(key) is tuple and len(key) == 4 and type(key[0]) is tuple and len(key[0]) == 2
+                and all(type(leg) is tuple and len(leg) == 3 and all(type(n) is int and 0 < n < 1 << 128 for n in leg) for leg in key[0])
+                and key[0][0] < key[0][1] and type(key[1]) is int and key[1] in (-1, 1)
+                and (key[2] == "taker_taker" and key[3] is None or key[2] == "maker_taker" and type(key[3]) is int and key[3] in (0,1)))
+            if not valid_key:
+                return None, set()
+            indexed.setdefault(key, []).append(case)
+            policy = case.get("policy")
+            if isinstance(policy, v.Policy):
+                seen = quantities.setdefault(key, set())
+                if policy.original_base in seen:
+                    duplicates.add(key)
+                seen.add(policy.original_base)
+        return indexed, duplicates
 
     def remember_observations(self, observations):
         current = {o.identity for o in observations if o.continuous}
@@ -102,11 +160,13 @@ class EvaluationInputs:
             raise b.Rejected("model_warming:"+point.reason)
         return point
 
-    def build(self, observations, *, at_ns, max_age_ns, max_skew_ns, bindings, pairs=None):
+    def build(self, observations, *, at_ns, max_age_ns, max_skew_ns, bindings, pairs=None,
+              candidate_key=None, live_funds=None):
         """Return plans AND concrete per-candidate admission failures for one cutoff."""
         self.remember_observations(observations)
         pairs = s.compatible_pairs(observations, selected_pairs=pairs)
-        keys = [key for pair, legs in pairs.items() for key in s.pair_keys(pair, legs)]
+        keys = [key for pair, legs in pairs.items() for key in s.pair_keys(pair, legs)
+                if candidate_key is None or key == candidate_key]
         if len(keys) > 256:
             raise b.Rejected("scan_candidate_capacity")
         failures, plans, versions = {}, [], {}
@@ -119,42 +179,39 @@ class EvaluationInputs:
                 except ValueError as error:
                     fee_errors[pair] = str(error)
         try:
-            doc = self._load(at_ns)
-        except (OSError, ValueError, TypeError, KeyError, OverflowError) as error:
+            doc, indexed, duplicates = self._load(at_ns)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, ZeroDivisionError, RecursionError) as error:
             reason = str(error)[:256]
             failures = {s.candidate_id(*key): fee_errors.get(key[0], reason) for key in keys}
             self.state = dict(state="missing", clock_id=self.clock_id,
                               missing=sorted({reason, *failures.values()}), plans=0)
             return (), failures, {}
-        indexed = {}
-        for case in doc["cases"]:
-            key = case.get("key") if type(case) is dict else None
-            valid_key = (type(key) is tuple and len(key) == 4 and type(key[0]) is tuple and len(key[0]) == 2
-                and all(type(leg) is tuple and len(leg) == 3 and all(type(n) is int and 0 < n < 1 << 128 for n in leg) for leg in key[0])
-                and key[0][0] < key[0][1] and type(key[1]) is int and key[1] in (-1, 1)
-                and (key[2] == "taker_taker" and key[3] is None or key[2] == "maker_taker" and type(key[3]) is int and key[3] in (0,1)))
-            if not valid_key:
-                self.state = dict(state="invalid", clock_id=self.clock_id, missing=["evaluation_case_key"], plans=0)
-                return (), {s.candidate_id(*key): "evaluation_case_key" for key in keys}, {}
-            indexed.setdefault(s.candidate_id(*case["key"]), []).append(case)
+        if indexed is None:
+            self.state = dict(state="invalid", clock_id=self.clock_id, missing=["evaluation_case_key"], plans=0)
+            return (), {s.candidate_id(*key): "evaluation_case_key" for key in keys}, {}
         for key in keys:
             identity = s.candidate_id(*key)
             if key[0] in fee_errors:
                 failures[identity] = fee_errors[key[0]]
                 continue
-            cases = indexed.get(identity, ())
+            if key in duplicates:
+                failures[identity] = "duplicate_evaluation_quantity"
+                continue
+            cases = indexed.get(key, ())
             if not cases:
                 failures[identity] = "evaluation_case_missing"
             for case in cases:
                 try:
+                    if live_funds is not None:
+                        case = dict(case, funds_available=tuple(
+                            min(available, historical) for available, historical in
+                            zip((live_funds[leg] for leg in key[0]), case["funds_available"], strict=True)))
                     plan = self._plan(case, pairs[key[0]], at_ns, max_age_ns, max_skew_ns, bindings,
                                       doc["valid_until_ns"], fee_rules.get(key[0]))
+                    if live_funds is not None:
+                        plan = replace(plan, entry_orders=tuple(zip(case["target_lots"], case["entry_limits"])))
                     if fee_version is not None:
                         plan = replace(plan, fee_version=fee_version)
-                    if any(old.key == plan.key and old.policy.original_base == plan.policy.original_base for old in plans):
-                        plans = [old for old in plans if old.key != plan.key]
-                        failures[identity] = "duplicate_evaluation_quantity"
-                        break
                     plans.append(plan)
                     versions.setdefault(identity, {})[str(plan.policy.original_base)] = dict(
                         case["versions"], package=str(doc["version"]), package_digest=self.digest,
@@ -165,7 +222,7 @@ class EvaluationInputs:
                     failures[identity] = f"{error.args[0]}_missing"[:256]
                 except (ValueError, TypeError, OverflowError, ZeroDivisionError) as error:
                     failures[identity] = str(error)[:256]
-            if any(plan.key == key for plan in plans):
+            if identity in versions:
                 failures.pop(identity, None)
         missing = sorted({failure["reason"] if type(failure) is dict else failure for failure in failures.values()})
         self.state = dict(state="ready" if plans else "missing", clock_id=self.clock_id,
