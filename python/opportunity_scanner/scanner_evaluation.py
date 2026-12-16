@@ -170,7 +170,7 @@ class EvaluationInputs:
         if len(keys) > 256:
             raise b.Rejected("scan_candidate_capacity")
         failures, plans, versions = {}, [], {}
-        fee_version = self.fees.view()["version"] if self.fees is not None else None
+        fee_version = self.fees.version if self.fees is not None else None
         fee_rules, fee_errors = {}, {}
         if fee_version is not None:
             for pair, legs in pairs.items():

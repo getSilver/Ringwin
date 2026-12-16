@@ -3,6 +3,7 @@ import copy
 import json
 import re
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from threading import RLock
 
@@ -10,6 +11,7 @@ from opportunity_scanner.scanner_config import atomic_json, _object, uint_text
 from strategies.cross_venue.arbitrage_economics import FeeRule
 
 MAX_BYTES = 2 * 1024 * 1024
+SCHEMA = "manual_fee_schedules_v1"
 
 
 def percent_ppm(value):
@@ -36,23 +38,29 @@ def validate(row):
 class FeeSchedules:
     def __init__(self, path):
         self.path, self.lock = Path(path), RLock()
-        self.document = dict(schema="manual_fee_schedules_v1", version="0", revisions=[])
         try:
             with self.path.open("rb") as stream:
                 raw = stream.read(MAX_BYTES + 1)
         except FileNotFoundError:
-            pass
+            self._document = dict(schema=SCHEMA, version="0", revisions=[])
         else:
             if len(raw) > MAX_BYTES:
                 raise ValueError("fee schedule capacity")
-            doc = json.loads(raw, object_pairs_hook=_object)
-            if type(doc) is not dict or set(doc) != set(self.document) or doc["schema"] != self.document["schema"]:
-                raise ValueError("fee schedule schema")
-            if type(doc["revisions"]) is not list or uint_text(doc["version"]) != len(doc["revisions"]):
-                raise ValueError("fee schedule version")
-            for rows in doc["revisions"]:
-                self._validate_rows(rows)
-            self.document = doc
+            self._document = self._decode(raw)
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _decode(raw):
+        # Each reader opens the file independently. Only byte-identical
+        # contents share validation, and save copies before editing.
+        doc = json.loads(raw, object_pairs_hook=_object)
+        if type(doc) is not dict or set(doc) != {"schema", "version", "revisions"} or doc["schema"] != SCHEMA:
+            raise ValueError("fee schedule schema")
+        if type(doc["revisions"]) is not list or uint_text(doc["version"]) != len(doc["revisions"]):
+            raise ValueError("fee schedule version")
+        for rows in doc["revisions"]:
+            FeeSchedules._validate_rows(rows)
+        return doc
 
     @staticmethod
     def _validate_rows(rows):
@@ -65,15 +73,21 @@ class FeeSchedules:
         if len({key[:3] for key in keys}) != len(keys):
             raise ValueError("ambiguous fee asset")
 
+    @property
+    def version(self):
+        with self.lock:
+            return self._document["version"]
+
     def view(self):
         with self.lock:
-            return dict(version=self.document["version"], rows=copy.deepcopy(self.document["revisions"][-1] if self.document["revisions"] else []))
+            revisions = self._document["revisions"]
+            return dict(version=self._document["version"], rows=copy.deepcopy(revisions[-1] if revisions else []))
 
     def save(self, request):
         with self.lock:
             if type(request) is not dict or set(request) != {"expected_version", "rows"}:
                 raise ValueError("fee schedule request fields")
-            if request["expected_version"] != self.document["version"]:
+            if request["expected_version"] != self._document["version"]:
                 raise ValueError("fee schedule version conflict")
             self._validate_rows(request["rows"])
             def rates(rows):
@@ -82,22 +96,22 @@ class FeeSchedules:
 
             if rates(self.view()["rows"]) == rates(request["rows"]):
                 return self.view()
-            doc = copy.deepcopy(self.document)
+            doc = copy.deepcopy(self._document)
             doc["revisions"].append(copy.deepcopy(request["rows"]))
             doc["version"] = str(len(doc["revisions"]))
             atomic_json(self.path, doc, MAX_BYTES)
-            self.document = doc
+            self._document = doc
             return self.view()
 
     def rule(self, observation, *, version=None):
         with self.lock:
-            version = self.document["version"] if version is None else version
+            version = self._document["version"] if version is None else version
             if version == "0":
                 raise ValueError("fees_missing_leg:" + ":".join(map(str, observation.identity)))
             index = uint_text(version, minimum=1)
-            if index > len(self.document["revisions"]):
+            if index > len(self._document["revisions"]):
                 raise ValueError("unknown fee version")
-            row = next((r for r in self.document["revisions"][index-1]
+            row = next((r for r in self._document["revisions"][index-1]
                         if (r["venue"], r["account"], r["product"]) ==
                         (str(observation.venue), str(observation.account), observation.kind)), None)
             if row is None:
@@ -110,7 +124,7 @@ class FeeSchedules:
 
     def require_current(self, version):
         with self.lock:
-            if version != self.document["version"]:
+            if version != self._document["version"]:
                 raise ValueError("fees_version_changed")
 
     def opening_snapshot(self):
@@ -125,7 +139,7 @@ class FeeSchedules:
             raise ValueError("fees_version_missing")
         with self.lock:
             self.require_current(version)
-            rows = self.document["revisions"][-1]
+            rows = self._document["revisions"][-1]
         scopes = {(row["venue"], row["account"], row["product"]) for row in rows}
         for (venue, account, instrument), product in legs:
             if (str(venue), str(account), product) not in scopes:

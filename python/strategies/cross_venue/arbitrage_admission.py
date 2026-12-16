@@ -437,7 +437,7 @@ class Admission:
             e.integer(minimum)
         try:
             snapshot = self.fees.opening_snapshot() if self.fees is not None else None
-            version = snapshot.view()["version"] if snapshot is not None else None
+            version = snapshot.version if snapshot is not None else None
             fees = tuple(snapshot.rule(o, version=version) for o in legs) if snapshot is not None else (None, None)
         except ValueError as error:
             signal.invalidate()
