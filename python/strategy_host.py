@@ -47,12 +47,23 @@ class RecoveryNeeded(RuntimeError):
         self.last_cursor = last_cursor
 
 
+def _crc32c_table():
+    entries = []
+    for value in range(256):
+        crc = value
+        for _ in range(8):
+            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+        entries.append(crc)
+    return tuple(entries)
+
+
+_CRC32C_TABLE = _crc32c_table()
+
+
 def crc32c(data):
     crc = 0xFFFFFFFF
     for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
+        crc = (crc >> 8) ^ _CRC32C_TABLE[(crc ^ byte) & 0xFF]
     return crc ^ 0xFFFFFFFF
 
 
