@@ -271,15 +271,28 @@ class GridSampler:
             raise Rejected("event_order")
 
     def observe(self, leg, payload, *, cursor, admitted_at_ns, healthy, continuous):
-        self._check_event(admitted_at_ns, cursor)
-        if type(leg) is not int or leg not in (0, 1):
-            raise Rejected("leg")
-        if type(healthy) is not bool or type(continuous) is not bool or type(payload) is not bytes:
+        self._check_observation(leg, cursor, admitted_at_ns, healthy, continuous)
+        if type(payload) is not bytes:
             raise Rejected("canonical_input")
         try:
             book = decode_depth_snapshot(payload)
         except RecoveryNeeded as error:
             raise Rejected("invalid_depth") from error
+        self._apply_book(leg, book, cursor, admitted_at_ns, healthy, continuous)
+
+    def observe_decoded(self, leg, book, *, cursor, admitted_at_ns, healthy, continuous):
+        """Observe a book already validated by the canonical depth codec."""
+        self._check_observation(leg, cursor, admitted_at_ns, healthy, continuous)
+        self._apply_book(leg, book, cursor, admitted_at_ns, healthy, continuous)
+
+    def _check_observation(self, leg, cursor, admitted_at_ns, healthy, continuous):
+        self._check_event(admitted_at_ns, cursor)
+        if type(leg) is not int or leg not in (0, 1):
+            raise Rejected("leg")
+        if type(healthy) is not bool or type(continuous) is not bool:
+            raise Rejected("canonical_input")
+
+    def _apply_book(self, leg, book, cursor, admitted_at_ns, healthy, continuous):
         rule = self.rules[leg]
         if book["instrument"] != rule.instrument or book["rules_version"] != rule.version:
             raise Rejected("rules_scope")

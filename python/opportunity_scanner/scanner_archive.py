@@ -15,7 +15,7 @@ MODULES = (arbitrage_baseline, arbitrage_economics, arbitrage_evaluation,
 TYPES = {module.__name__.rsplit(".", 1)[-1] + "." + name: cls for module in MODULES for name, cls in vars(module).items()
          if isinstance(cls, type) and is_dataclass(cls) and cls.__module__ == module.__name__}
 MAX_BYTES = 16 * 1024 * 1024
-OPTIONAL_PLAN_FIELDS = {"fee_version", "entry_base", "buy_notional_atoms"}
+OPTIONAL_PLAN_FIELDS = {"fee_version", "entry_base", "buy_notional_atoms", "entry_orders"}
 
 
 def freeze(value):

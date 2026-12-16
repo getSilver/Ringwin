@@ -293,7 +293,7 @@ def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capa
             return
         side = "buy" if (index == 0) == (route.direction == 1) else "sell"
         maker = route.mode == ("maker_first" if index == 0 else "maker_second")
-        book = scanner.decode_depth_snapshot(o.book)
+        book = o.depth
         if not 0 <= at_ns - book["visible_at_ns"] < max_age_ns:
             return
         min_notional = max(rule.min_notional_atoms, minimum_notionals[index])

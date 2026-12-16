@@ -5,6 +5,7 @@ own balances nor grant trading authority. No floats or implicit decimal contexts
 """
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from types import MappingProxyType
 from typing import Optional, Tuple
 
 MAX_INTEGER = (1 << 127) - 1
@@ -351,7 +352,7 @@ def sweep(book, rules, side, lots, limit_ticks, *, now_ns, max_age_ns):
     integer(max_age_ns)
     if not rules.valid_from_ns <= now_ns < rules.valid_until_ns:
         raise ValueError("expired InstrumentRules")
-    if not isinstance(book, dict) or set(book) - {"sequence_kind", "capture_epoch"} != {
+    if not isinstance(book, (dict, MappingProxyType)) or set(book) - {"sequence_kind", "capture_epoch"} != {
             "instrument", "rules_version", "sequence", "visible_at_ns",
             "bids", "asks", "bids_truncated", "asks_truncated"}:
         raise ValueError("invalid canonical depth")

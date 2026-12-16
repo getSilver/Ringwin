@@ -3,9 +3,10 @@
 Canonical depth uses the existing Host codec. No whitelist, reservation, intent
 or execution capability is accepted by this module.
 """
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, replace
 from fractions import Fraction
 from itertools import combinations
+from types import MappingProxyType
 from typing import Optional
 import hashlib
 import json
@@ -77,7 +78,7 @@ class Scope:
             return False
         if observation.book is None:
             return True  # Keep pending routes visible until depth can be checked.
-        book = decode_depth_snapshot(observation.book)
+        book = observation.depth
         if any(lots is None for side in ("bids", "asks") for _, lots in book[side]):
             return False
         depth = min(e.exact(sum(observation.rules.notional(ticks, lots)
@@ -107,8 +108,9 @@ class Observation:
     market_source: Optional[tuple] = None  # Actual environment, endpoint, input kind.
     market_error: Optional[str] = None
     registered_assets: Optional[tuple] = None  # Core (identity, scale) for exposure and quote.
+    _decoded: InitVar[Optional[dict]] = None  # Internal reuse of the decode of these same bytes.
 
-    def __post_init__(self):
+    def __post_init__(self, _decoded):
         for identity in (self.venue, self.account):
             if type(identity) is not int or not 0 < identity < 1 << 128:
                 raise b.Rejected("observation_identity")
@@ -129,15 +131,24 @@ class Observation:
                     for x in self.registered_assets)):
             raise b.Rejected("observation_registered_assets")
         if self.book is None:
+            object.__setattr__(self, "_depth", None)
             return
         if type(self.book) is not bytes:
             raise b.Rejected("observation_depth")
         try:
-            book = decode_depth_snapshot(self.book)
+            book = decode_depth_snapshot(self.book) if _decoded is None else _decoded
         except RecoveryNeeded as error:
             raise b.Rejected("observation_depth") from error
         if (book["instrument"], book["rules_version"]) != (self.rules.instrument, self.rules.version):
             raise b.Rejected("observation_rules")
+        object.__setattr__(self, "_depth", book)
+
+    @property
+    def depth(self):
+        return None if self._depth is None else MappingProxyType(self._depth)
+
+    def with_market_status(self, *, continuous, market_error):
+        return replace(self, continuous=continuous, market_error=market_error, _decoded=self._depth)
 
     @property
     def identity(self):
@@ -159,6 +170,7 @@ class Plan:
     fee_version: Optional[str] = None
     entry_base: Optional[Fraction] = None
     buy_notional_atoms: Optional[Fraction] = None
+    entry_orders: Optional[tuple] = None
 
     def require_fees(self, fees):
         if self.fee_version is None and fees is None:
@@ -333,7 +345,7 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
         quantities[quantity] = plan
     evaluation_details = evaluation_details and not legacy
     rows = []
-    books_by_identity = {x.identity: decode_depth_snapshot(x.book) for x in observations
+    books_by_identity = {x.identity: x.depth for x in observations
                          if x.identity in selected_identities and x.book is not None}
     for pair, legs in active_pairs.items():
         a, z = legs

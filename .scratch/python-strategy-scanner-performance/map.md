@@ -33,7 +33,6 @@ Status: open
 
 ## Frontier
 
-- [04 让行情更新与多档采样复用盘口](issues/04-book-sampling.md)
 - [05 通用资金准入直接评估单个计划](issues/05-single-plan.md)
 
 ## Decisions so far
@@ -41,6 +40,7 @@ Status: open
 - 已保存[离线基线](baseline-report.md)，并固定[复测窗口与波动判据](baseline-method.md)。
 - [02](issues/02-model-inputs.md) 已完成模型输入复用与逐候选精确数量查重，并记录离线行为对照及冷加载、稳态和替换成本。
 - [03](issues/03-fee-revisions.md) 已完成费率历史校验复用，记录了离线加载成本、决策对照，以及 Host 拒绝旧费率后重新使用原意图序号的证据。
+- [04](issues/04-book-sampling.md) 已记录盘口复用、网格采样和失效回放。解码量下降，整体延迟目标仍待 [08](issues/08-verify-performance.md) 复测。
 - 完整模型、Trial IOC、通用资金准入和离线 Shadow 分开计量，扫描器单独报告覆盖率与耗时。
 - 共享计算逻辑。每个 StrategyInstance 仍按当前行情、资金与授权独立决策。
 - 与[扫描历史配对批准](../scanner-history-approval/map.md)和[长日志恢复优化](../shadow-simulation/strategy-host-replay-optimization.md)分别跟踪。

@@ -12,8 +12,8 @@ from opportunity_scanner.fee_schedules import FeeSchedules
 from opportunity_scanner.scanner_evaluation import EvaluationInputs, system_evaluation_clock_id
 from strategies.cross_venue import arbitrage_baseline as baseline
 from strategies.cross_venue import arbitrage_evaluation as evaluation
-from strategies.cross_venue.arbitrage_cycle import excess_lots, ioc_has_liquidity
-from strategies.cross_venue.arbitrage_economics import InstrumentRules
+from strategies.cross_venue.arbitrage_cycle import excess_lots
+from strategies.cross_venue.arbitrage_economics import InstrumentRules, sweep
 from strategy_api import ExactLimitPrice, FeeCheckedIntentGroup, IntentGroup, OrderIntent, OrderQuery
 from strategy_host import decode_book_health, decode_depth_snapshot
 from strategy_package import identity
@@ -93,25 +93,34 @@ class LiveIOC:
         self.inputs.books.clear()
 
     def on_event(self, event):
-        if event.event_type == 7:
-            book = decode_depth_snapshot(event.payload_bytes)
-            leg = self.legs.get(book["instrument"])
-            if leg is not None:
-                if book["rules_version"] == leg.rules.version:
-                    self.books[leg.rules.instrument] = event.payload_bytes
-                else:
-                    self.books.pop(leg.rules.instrument, None)
-        elif event.event_type == 10:
-            health = decode_book_health(event.payload_bytes)
-            leg = self.legs.get(health["instrument"])
-            if leg is not None and (not health["depth_available"] or health["rules_version"] != leg.rules.version):
-                self.books.pop(leg.rules.instrument, None)
-        self.inputs.remember_observations(self.observations())
+        self.update_market(event)
         return ()
 
+    def update_market(self, event):
+        if event.event_type == 7:
+            book = decode_depth_snapshot(event.payload_bytes)
+            instrument = book["instrument"]
+            leg = self.legs.get(instrument)
+            if leg is None:
+                return None
+            if book["rules_version"] == leg.rules.version:
+                self.books[instrument] = replace(leg, book=event.payload_bytes, continuous=True, _decoded=book)
+            else:
+                self.books.pop(instrument, None)
+        elif event.event_type == 10:
+            health = decode_book_health(event.payload_bytes)
+            instrument = health["instrument"]
+            leg = self.legs.get(instrument)
+            if leg is None or (health["depth_available"] and health["rules_version"] == leg.rules.version):
+                return None
+            self.books.pop(instrument, None)
+        else:
+            return None
+        self.inputs.remember_observations(self.observations())
+        return instrument
+
     def observations(self):
-        return tuple(replace(leg, book=self.books[instrument], continuous=True)
-                     for instrument, leg in self.legs.items() if instrument in self.books)
+        return tuple(self.books[instrument] for instrument in self.legs if instrument in self.books)
 
     def wait(self, reason):
         if reason != self.reason:
@@ -182,16 +191,16 @@ class LiveIOC:
         residual = False
         for index, ((instrument, leg), position, base) in enumerate(zip(self.legs.items(), positions, exposure)):
             rules = leg.rules
-            payload = self.books.get(instrument)
+            observation = self.books.get(instrument)
             lots = base // rules.base_atoms_per_lot
             if base and lots < rules.min_lots:
                 residual = True
-            if payload is None or lots < rules.min_lots or position["rules_version"] != rules.version:
+            if observation is None or lots < rules.min_lots or position["rules_version"] != rules.version:
                 continue
             side = "sell" if (index == 0) == (self.key[1] == 1) else "buy"
             if (leg.kind == "linear" and (position["position_lots"] > 0) != (side == "sell")):
                 continue
-            book = decode_depth_snapshot(payload)
+            book = observation.depth
             levels = book["bids"] if side == "sell" else book["asks"]
             if not levels:
                 continue
@@ -202,7 +211,7 @@ class LiveIOC:
                 residual = True
                 continue
             try:
-                if not ioc_has_liquidity(payload, rules, side, lots, limit, now_ns=at, max_age_ns=self.max_age):
+                if not sweep(book, rules, side, lots, limit, now_ns=at, max_age_ns=self.max_age).filled_lots:
                     continue
             except ValueError:
                 continue
@@ -217,7 +226,7 @@ class LiveIOC:
         return (members[0] if len(members) == 1 else IntentGroup(tuple(members)),), residual
 
     def on_event_with_route_funds(self, event, funds):
-        self.on_event(event)
+        instrument = self.update_market(event)
         if self.opening is not None:
             receipt = funds.opening_receipt(self.opening)
             if receipt.status == "reserved" and self.hold_ns is not None:
@@ -226,7 +235,7 @@ class LiveIOC:
                 return self.wait("opening_" + receipt.status)
             self.opening = None
         if event.event_type == 7:
-            if decode_depth_snapshot(event.payload_bytes)["instrument"] not in self.legs:
+            if instrument is None:
                 return ()
         elif event.event_type != 9:
             return ()
@@ -258,7 +267,7 @@ class LiveIOC:
         plans, failures, _ = self.inputs.build(
             observations, at_ns=at, max_age_ns=self.max_age, max_skew_ns=self.max_skew,
             bindings={}, pairs=(pair,), candidate_key=self.key,
-            live_funds=dict(zip(pair, (leg.available_atoms for leg in route.legs))))
+            live_funds=dict(zip(pair, (leg.available_atoms for leg in route.legs))), remember=False)
         if not plans:
             reason = failures.get(candidate_id(*self.key), "evaluation_pair_missing")
             return self.wait(reason["reason"] if isinstance(reason, dict) else reason)
@@ -287,8 +296,7 @@ class LiveIOC:
             if selected is None or rank > selected[0]:
                 age = min(self.max_age, plan.policy.max_book_age_ns)
                 valid_until = min(plan.valid_until_ns, plan.policy.deadline_ns,
-                                  *(decode_depth_snapshot(book)["visible_at_ns"] + age
-                                    for book in self.books.values()))
+                                  *(leg.depth["visible_at_ns"] + age for leg in observations))
                 selected = rank, FeeCheckedIntentGroup(members, plan.fee_version), valid_until
         if selected is None:
             return self.wait(reason)

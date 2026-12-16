@@ -139,37 +139,50 @@ class EvaluationInputs:
             if not q or q[-1].book != o.book:
                 q.append(o)
 
-    def _point(self, legs, policy, at_ns, max_skew_ns):
-        grid = at_ns // b.SECOND * b.SECOND
+    def _sample_point(self, legs, grid, version, max_age_ns, max_skew_ns):
         chosen = []
         for leg in legs:
-            available = [o for o in self.books.get(leg.identity, ())
-                         if s.decode_depth_snapshot(o.book)["visible_at_ns"] <= grid]
-            if not available:
+            books = (o.depth for o in reversed(self.books.get(leg.identity, ())))
+            book = next((book for book in books if book["visible_at_ns"] <= grid), None)
+            if book is None:
                 raise b.Rejected("model_warming")
-            chosen.append(available[-1])
-        sampler = b.GridSampler(legs[0].rules, legs[1].rules, version=policy.version,
-            max_age_ns=policy.max_book_age_ns, max_skew_ns=max_skew_ns)
-        for cursor, index in enumerate(sorted((0, 1), key=lambda i:
-                s.decode_depth_snapshot(chosen[i].book)["visible_at_ns"]), 1):
-            o = chosen[index]
-            sampler.observe(index, o.book, cursor=cursor,
-                admitted_at_ns=s.decode_depth_snapshot(o.book)["visible_at_ns"], healthy=True, continuous=True)
+            chosen.append(book)
+        sampler = b.GridSampler(legs[0].rules, legs[1].rules, version=version,
+            max_age_ns=max_age_ns, max_skew_ns=max_skew_ns)
+        for cursor, index in enumerate(sorted((0, 1), key=lambda i: chosen[i]["visible_at_ns"]), 1):
+            book = chosen[index]
+            sampler.observe_decoded(index, book, cursor=cursor,
+                admitted_at_ns=book["visible_at_ns"], healthy=True, continuous=True)
         point = sampler.sample(grid, cursor=3)
         if point.value is None or point.break_before:
             raise b.Rejected("model_warming:"+point.reason)
         return point
 
+    def _point(self, pair, legs, policy, at_ns, max_skew_ns, points):
+        grid = at_ns // b.SECOND * b.SECOND
+        conditions = grid, policy.version, policy.max_book_age_ns, max_skew_ns
+        key = pair, conditions
+        if key not in points:
+            try:
+                points[key] = self._sample_point(legs, *conditions)
+            except b.Rejected as error:
+                points[key] = str(error)
+        point = points[key]
+        if isinstance(point, str):
+            raise b.Rejected(point)
+        return point
+
     def build(self, observations, *, at_ns, max_age_ns, max_skew_ns, bindings, pairs=None,
-              candidate_key=None, live_funds=None):
+              candidate_key=None, live_funds=None, remember=True):
         """Return plans AND concrete per-candidate admission failures for one cutoff."""
-        self.remember_observations(observations)
+        if remember:
+            self.remember_observations(observations)
         pairs = s.compatible_pairs(observations, selected_pairs=pairs)
         keys = [key for pair, legs in pairs.items() for key in s.pair_keys(pair, legs)
                 if candidate_key is None or key == candidate_key]
         if len(keys) > 256:
             raise b.Rejected("scan_candidate_capacity")
-        failures, plans, versions = {}, [], {}
+        failures, plans, versions, points = {}, [], {}, {}
         fee_version = self.fees.version if self.fees is not None else None
         fee_rules, fee_errors = {}, {}
         if fee_version is not None:
@@ -207,7 +220,7 @@ class EvaluationInputs:
                             min(available, historical) for available, historical in
                             zip((live_funds[leg] for leg in key[0]), case["funds_available"], strict=True)))
                     plan = self._plan(case, pairs[key[0]], at_ns, max_age_ns, max_skew_ns, bindings,
-                                      doc["valid_until_ns"], fee_rules.get(key[0]))
+                                      doc["valid_until_ns"], fee_rules.get(key[0]), points)
                     if live_funds is not None:
                         plan = replace(plan, entry_orders=tuple(zip(case["target_lots"], case["entry_limits"])))
                     if fee_version is not None:
@@ -245,6 +258,7 @@ class EvaluationInputs:
                               entry_limits, minimum_notionals, case_for_quantity, case_until_ns, occupancy_ns):
         indexed = {o.identity: o for o in observations}
         route = next((route for route in funds.routes if route.identity == route_identity), None)
+        points = {}
 
         def build_option(base, lots, fills, fees, version):
             case = case_for_quantity(base, lots, fills)
@@ -259,13 +273,14 @@ class EvaluationInputs:
             account_atoms = {}
             plan = self._plan(case, legs, facts.at_ns, selection.config.max_book_age_ns,
                               selection.config.max_leg_skew_ns, {}, case_until_ns,
-                              fees if version is not None else None, account_atoms=account_atoms)
+                              fees if version is not None else None, points, account_atoms=account_atoms)
             return admission.Option(replace(plan, fee_version=version), lots, tuple(account_atoms.items()),
                                     occupancy_ns, approval.execution_hash)
 
         return build_option
 
-    def _plan(self, case, legs, at, max_age, max_skew, bindings, package_end, current_fees, *, account_atoms=None):
+    def _plan(self, case, legs, at, max_age, max_skew, bindings, package_end, current_fees, points, *,
+              account_atoms=None):
         components = {"policy": v.Policy, "estimator": v.Estimator, "calibration": p.Calibration,
                       "simulation_error": p.SimulationError, "limits": v.Limits, "bounds": v.RebaseBounds}
         for name, cls in components.items():
@@ -300,7 +315,7 @@ class EvaluationInputs:
             raise b.Rejected("calibration_expired")
         if any(not o.continuous for o in legs):
             raise b.Rejected("data_gap")
-        books = tuple(s.decode_depth_snapshot(o.book) for o in legs)
+        books = tuple(o.depth for o in legs)
         if any(not 0 <= at-book["visible_at_ns"] < min(max_age, old.max_book_age_ns) for book in books):
             raise b.Rejected("stale_data")
         if abs(books[0]["visible_at_ns"]-books[1]["visible_at_ns"]) > max_skew:
@@ -321,7 +336,7 @@ class EvaluationInputs:
         shift = at-old.at_ns
         policy = replace(old, at_ns=at, prediction_end_ns=old.prediction_end_ns+shift,
             risk_deadline_ns=old.risk_deadline_ns+shift, reference_exit_ns=old.reference_exit_ns+shift)
-        point = self._point(legs, policy, at, max_skew)
+        point = self._point(pair, legs, policy, at, max_skew, points)
         if point.grid_ns < estimator.training_end_ns:
             raise b.Rejected("model_warming:training_grid")
         v._validate_scenarios(case["scenarios"])

@@ -513,7 +513,7 @@ class ScannerConsole:
             selected = self._selected()
             self.source.acquire(self.session, selected)
             fresh = {x.identity for x in observations if x.book is not None and x.continuous and
-                     at_ns - self.max_age_ns < scanner.decode_depth_snapshot(x.book)["visible_at_ns"] <= at_ns}
+                     at_ns - self.max_age_ns < x.depth["visible_at_ns"] <= at_ns}
             self.warming.intersection_update(selected)
             self.warming.difference_update(fresh if fresh_ids is None else fresh_ids)
             try:

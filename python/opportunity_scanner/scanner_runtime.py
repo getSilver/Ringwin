@@ -23,7 +23,7 @@ from urllib.parse import urlsplit
 
 from strategies.cross_venue import arbitrage_economics as economics
 from strategies.cross_venue.arbitrage_fx_archive import read_fx_sample
-from opportunity_scanner.arbitrage_scanner import Observation, compatible_pairs, decode_depth_snapshot
+from opportunity_scanner.arbitrage_scanner import Observation, compatible_pairs
 from opportunity_scanner.scanner_console import CanonicalSource, CatalogueEntry, ScannerConsole
 from opportunity_scanner.scanner_config import atomic_json, _object
 from opportunity_scanner.scanner_history import History
@@ -931,6 +931,7 @@ class ScannerRuntime:
             if pending and pending[0] is generation:
                 worker = None  # The in-flight job owns the worker until it returns.
             self.observations.pop(identity, None)
+            self.evaluation.books.pop(identity, None)
             self.evidence.pop(identity, None)
             self.failures.pop(identity, None)
         if worker:
@@ -1186,14 +1187,13 @@ class ScannerRuntime:
                     for alias, observation in self.observations.items():
                         if (alias != identity and alias not in self.stream_markets
                                 and observation.continuous and self._book_source(alias) == source):
-                            self.observations[alias] = replace(observation, continuous=False)
+                            self._invalidate_book(alias)
                             invalidated = True
                 old = self.observations.get(identity)
                 if old and old.continuous and (error is not None or result is not None and not result["healthy"]):
                     invalidated = True
                 if error is not None:
-                    if old:
-                        self.observations[identity] = replace(old, continuous=False)
+                    self._invalidate_book(identity)
                     self.failures[identity] = (str(error) or type(error).__name__)[:2048]
                     if stage == "warm":
                         self.dispatch += 1
@@ -1216,17 +1216,19 @@ class ScannerRuntime:
 
     def _record_book(self, identity, worker, result, depth, *, endpoint=None, source_expires_ns=None):
         row = self.bindings[identity]
+        if not result["healthy"]:
+            self._invalidate_book(identity)
         if depth is not None:
             previous = self.observations.get(identity)
-            if (previous and result["healthy"] and (previous.book == depth or
+            current = self._observation(identity, endpoint=endpoint)
+            if previous and previous.rules != current.rules:
+                self.evaluation.books.pop(identity, None)
+            if (previous and previous.continuous and result["healthy"] and previous.rules == current.rules
+                    and (previous.book == depth or
                     self.evidence[identity]["raw_sha256"] == result["raw_sha256"])):
                 # Preserve the canonical time and archive evidence of duplicate snapshots.
-                self.failures.pop(identity, None)
                 return
-            self.observations[identity] = replace(self._observation(identity, endpoint=endpoint),
-                book=depth, continuous=result["healthy"])
-        elif not result["healthy"] and identity in self.observations:
-            self.observations[identity] = replace(self.observations[identity], continuous=False)
+            self.observations[identity] = replace(current, book=depth, continuous=result["healthy"])
         captured_environment = worker[2]["environment"]
         self.evidence[identity] = dict(result, venue=str(row["venue"]), instrument=row["instrument"],
             raw_path=worker[3], requested_environment=captured_environment,
@@ -1239,9 +1241,10 @@ class ScannerRuntime:
         self.failures.pop(identity, None)
 
     def _invalidate_book(self, identity):
+        self.evaluation.books.pop(identity, None)
         old = self.observations.get(identity)
-        if old is not None:
-            self.observations[identity] = replace(old, continuous=False)
+        if old is not None and old.continuous:
+            self.observations[identity] = old.with_market_status(continuous=False, market_error=old.market_error)
 
     def _stream_result(self, market, result=None, *, error=None, source_expires_ns=None):
         self._stream_results({market: (market.worker, result, error, source_expires_ns)})
@@ -1348,7 +1351,7 @@ class ScannerRuntime:
     def _book_issue(self, identities, now):
         if any(i not in self.observations or not self._book_healthy(i, now) for i in identities):
             return "data_gap"
-        times = [decode_depth_snapshot(self.observations[i].book)["visible_at_ns"] for i in identities]
+        times = [self.observations[i].depth["visible_at_ns"] for i in identities]
         if not all(0 <= now - at < self.console.max_age_ns for at in times):
             return "expired"
         if abs(times[0] - times[1]) > self.console.max_skew_ns:
@@ -1530,7 +1533,7 @@ class ScannerRuntime:
             self._sync_depth_streams(focus)
             ranks = {pair: rank for rank, pair in enumerate(focus)}
             wide = len(self.paired_markets) > ACTIVE_BOOKS
-            times = {i: decode_depth_snapshot(o.book)["visible_at_ns"] for i, o in self.observations.items()
+            times = {i: o.depth["visible_at_ns"] for i, o in self.observations.items()
                      if self._book_healthy(i, now)}
             route_uses = {}
             for pair in self.coverage_routes:
@@ -1551,8 +1554,8 @@ class ScannerRuntime:
                        if pair in self.attempted
                        and all(self.workers.get(i) is not None and i not in self.pending
                                and i in self.observations and self.observations[i].continuous for i in pair)
-                       and abs(decode_depth_snapshot(self.observations[pair[0]].book)["visible_at_ns"]
-                               - decode_depth_snapshot(self.observations[pair[1]].book)["visible_at_ns"]) > console.max_skew_ns}
+                       and abs(self.observations[pair[0]].depth["visible_at_ns"]
+                               - self.observations[pair[1]].depth["visible_at_ns"]) > console.max_skew_ns}
             routes = [pair for pair, sampled in self.coverage_routes.items()
                       if not wide or pair in self.round_remaining or sampled is None
                       or now-sampled >= console.max_age_ns//2
@@ -1647,7 +1650,7 @@ class ScannerRuntime:
     def _coverage(self, now, signals, focus, *, advance=False):
         selected = self.coverage_key[2] if self.coverage_key else ()
         routes = self.coverage_routes
-        times = {i: decode_depth_snapshot(o.book)["visible_at_ns"] for i, o in self.observations.items()}
+        times = {i: o.depth["visible_at_ns"] for i, o in self.observations.items()}
         counts = dict(pending=0, pending_depth=0, fresh=0, expired=0, unevaluable=0)
         depth_modes = dict(stream=0, mixed=0, polling=0, missing_depth=0)
         recent = []
@@ -1740,21 +1743,21 @@ class ScannerRuntime:
                     observations = []
                     for identity in sorted(ids):
                         observation = self.observations.get(identity) or self._observation(identity)
-                        observations.append(replace(observation,
+                        observations.append(observation.with_market_status(
                             continuous=observation.continuous and self._source_book_fresh(identity, at_ns),
                             market_error=self.failures.get(identity)))
                     selected_observations = tuple(observations)
                     fresh_ids = (selected_ids - self.paired_markets - self.diagnostic_markets) | {
                         i for i, o in self.observations.items() if o.continuous and self._source_book_fresh(i, at_ns) and
-                        0 <= at_ns-decode_depth_snapshot(o.book)["visible_at_ns"] < self.console.max_age_ns}
+                        0 <= at_ns-o.depth["visible_at_ns"] < self.console.max_age_ns}
                     # Archive only evidence for pairs represented by the snapshot.
                     evidence = {str(i): self.evidence[i] for i in sorted(ids) if i in self.evidence}
                     for i in ids:
                         evidence.setdefault(str(i), dict(asset_basis=self._asset_basis(self.bindings[i])))
-                plans, failures, versions = self.evaluation.build(
-                    tuple(o for o in selected_observations if o.book is not None), at_ns=at_ns,
-                    max_age_ns=self.console.max_age_ns, max_skew_ns=self.console.max_skew_ns,
-                    bindings=self.bindings, pairs=pairs)
+                    plans, failures, versions = self.evaluation.build(
+                        tuple(o for o in selected_observations if o.book is not None), at_ns=at_ns,
+                        max_age_ns=self.console.max_age_ns, max_skew_ns=self.console.max_skew_ns,
+                        bindings=self.bindings, pairs=pairs)
                 plans = tuple(replace(plan, valid_until_ns=min(plan.valid_until_ns, *(
                     evidence[str(identity)].get("source_expires_ns", plan.valid_until_ns)
                     for identity in plan.pair))) for plan in plans)
@@ -1801,7 +1804,7 @@ class ScannerRuntime:
             evidence = [self.evidence[i] for i in visible if i in self.evidence]
             failures = {str(k): v for k, v in self.failures.items()}
         for identity, o, source_expires_ns in books:
-            book = decode_depth_snapshot(o.book)
+            book = o.depth
             ratio = lambda value: [str(value.numerator), str(value.denominator)]
             scale = scales[o.rules.base_asset]
             now = self.clock()
