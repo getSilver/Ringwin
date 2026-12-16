@@ -1,0 +1,54 @@
+# Python 跨 Venue 策略与机会扫描器性能优化
+
+Status: open
+
+## Destination
+
+缩短 StrategyHost 从收到行情到返回策略决策的时间，让扫描器与策略共享同一套候选评估规则，保留各自的选择范围、证据和权限。
+
+## Definition of done
+
+同一批输入下，策略输出、拒绝原因、有效期和扫描结果保持一致。以可复核的前后对照证明重复工作减少、目标路径稳态延迟改善，且扫描覆盖与时效没有倒退。具体口径见[规格验收条件](issues/01-strategy-scanner-performance.md#acceptance-criteria)。
+
+## Rules
+
+- 先留基线，分阶段交付，每阶段独立记录行为与性能证据。只认领当前 Frontier。
+- 遵守 ADR 0007、0012、0017。扫描结果不授予交易权限，TradingShard 保留权威状态和准入决定。
+- 复用现有离线入口，不新增单元测试或测试用例。证据按实际覆盖的分支和运行环境记录。
+
+## Route
+
+[原规格](issues/01-strategy-scanner-performance.md)保留为验收依据。任务独立编号，按各票的直接依赖推进。
+
+1. [01 固定策略决策与扫描发布基线](issues/01-baseline.md)
+2. [02 让完整 IOC 和扫描器复用已发布的模型输入](issues/02-model-inputs.md)
+3. [03 让开仓评估复用费率并保留提交复核](issues/03-fee-revisions.md)
+4. [04 让行情更新与多档采样复用盘口](issues/04-book-sampling.md)
+5. [05 通用资金准入直接评估单个计划](issues/05-single-plan.md)
+6. [06 统一完整 IOC 与扫描器的合格数量排序](issues/06-ioc-ranking.md)
+7. [07 离线 Shadow 同帧复用逐数量评估](issues/07-shadow-frame.md)
+8. [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
+
+执行顺序为固定基线 → 复用评估输入、费率和盘口 → 分离候选评估与展示、消除同帧重复评估 → 复测并判断剩余瓶颈。
+
+## Frontier
+
+- [02 让完整 IOC 和扫描器复用已发布的模型输入](issues/02-model-inputs.md)
+- [03 让开仓评估复用费率并保留提交复核](issues/03-fee-revisions.md)
+- [04 让行情更新与多档采样复用盘口](issues/04-book-sampling.md)
+- [05 通用资金准入直接评估单个计划](issues/05-single-plan.md)
+
+## Decisions so far
+
+- 已保存[离线基线](baseline-report.md)，并固定[复测窗口与波动判据](baseline-method.md)。
+- 完整模型、Trial IOC、通用资金准入和离线 Shadow 分开计量，扫描器单独报告覆盖率与耗时。
+- 共享计算逻辑。每个 StrategyInstance 仍按当前行情、资金与授权独立决策。
+- 与[扫描历史配对批准](../scanner-history-approval/map.md)和[长日志恢复优化](../shadow-simulation/strategy-host-replay-optimization.md)分别跟踪。
+
+## Not yet specified
+
+常驻 Host、较大模型和多数量负载的收益待复测。尚未承诺固定提速比例。
+
+## Out of scope
+
+修改交易规则、授权、协议或恢复算法，迁移 Zig，部署及运行资格认定。
