@@ -11,7 +11,6 @@ from opportunity_scanner.arbitrage_scanner import Observation, candidate_id
 from opportunity_scanner.fee_schedules import FeeSchedules
 from opportunity_scanner.scanner_evaluation import EvaluationInputs, system_evaluation_clock_id
 from strategies.cross_venue import arbitrage_baseline as baseline
-from strategies.cross_venue import arbitrage_evaluation as evaluation
 from strategies.cross_venue.arbitrage_cycle import excess_lots
 from strategies.cross_venue.arbitrage_economics import InstrumentRules, sweep
 from strategy_api import ExactLimitPrice, FeeCheckedIntentGroup, IntentGroup, OrderIntent, OrderQuery
@@ -275,8 +274,7 @@ class LiveIOC:
         reason = "route_funds_insufficient"
         for plan in plans:
             try:
-                result = evaluation.evaluate(plan.scenarios, plan.policy, plan.estimator, plan.calibration,
-                                             plan.simulation_error, plan.limits)
+                result = plan.evaluate_economics()
             except (ValueError, OverflowError, ZeroDivisionError) as error:
                 reason = str(error)
                 continue
@@ -292,8 +290,8 @@ class LiveIOC:
                        for leg, fee in zip(observations, fees)}
             if any(member.limit_price is None for member in members) or not route.affords(members, charges):
                 continue
-            rank = (result.plan_atoms, -plan.occupied_atoms, -plan.policy.original_base)
-            if selected is None or rank > selected[0]:
+            rank = plan.quantity_rank(result.plan_atoms)
+            if selected is None or rank < selected[0]:
                 age = min(self.max_age, plan.policy.max_book_age_ns)
                 valid_until = min(plan.valid_until_ns, plan.policy.deadline_ns,
                                   *(leg.depth["visible_at_ns"] + age for leg in observations))

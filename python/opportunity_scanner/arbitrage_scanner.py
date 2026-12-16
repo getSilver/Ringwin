@@ -223,6 +223,14 @@ class Plan:
     def key(self):
         return self.pair, self.policy.direction, self.policy.mode, self.maker_leg
 
+    def evaluate_economics(self):
+        return v.evaluate(self.scenarios, self.policy, self.estimator, self.calibration,
+                          self.simulation_error, self.limits)
+
+    def quantity_rank(self, profit_atoms):
+        """Ascending selection key within a candidate."""
+        return -profit_atoms, self.occupied_atoms, e.exact(self.policy.original_base)
+
 
 def _ratio(value):
     return None if value is None else [str(e.exact(value).numerator), str(e.exact(value).denominator)]
@@ -357,8 +365,7 @@ def _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, le
     outcome = None
     if not reason:
         try:
-            outcome = v.evaluate(plan.scenarios, policy, plan.estimator, plan.calibration,
-                                 plan.simulation_error, plan.limits)
+            outcome = plan.evaluate_economics()
             reason = outcome.reason
         except (ValueError, OverflowError, ZeroDivisionError) as error:
             reason = str(error)[:256]
@@ -465,9 +472,8 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
             evaluated = [_evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, legacy)
                          for plan in options.values()]
             # Qualified quantities first; then actual-plan profit, lower occupancy, lower quantity.
-            evaluated.sort(key=lambda x: (not x.qualified,
-                -(x.outcome.plan_atoms if x.outcome is not None and x.outcome.plan_atoms is not None else -e.MAX_INTEGER),
-                x.plan.occupied_atoms, e.exact(x.plan.policy.original_base)))
+            evaluated.sort(key=lambda x: (not x.qualified, *x.plan.quantity_rank(
+                x.outcome.plan_atoms if x.outcome is not None and x.outcome.plan_atoms is not None else -e.MAX_INTEGER)))
             candidate = candidate_id(*key)
             failure = plan_failures.get(candidate, "missing_evidence")
             failure_leg = None

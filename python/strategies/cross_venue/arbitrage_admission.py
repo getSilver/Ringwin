@@ -582,8 +582,8 @@ class Admission:
                     continue
                 evaluated.append((option, evaluation))
             if evaluated:
-                option, evaluation = min(evaluated, key=lambda x: (-x[1].outcome.plan_atoms,
-                    x[0].plan.occupied_atoms, x[0].plan.policy.original_base, x[0].lots))
+                option, evaluation = min(evaluated, key=lambda x: (
+                    *x[0].plan.quantity_rank(x[1].outcome.plan_atoms), x[0].lots))
                 score = e.exact(Fraction(evaluation.outcome.plan_atoms, e.integer(option.plan.occupied_atoms*
                     max(option.occupancy_ns, cfg.time_floor_ns), 1)))
                 qualified.append((option, evaluation, score))

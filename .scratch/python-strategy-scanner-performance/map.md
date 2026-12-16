@@ -33,7 +33,6 @@ Status: open
 
 ## Frontier
 
-- [06 统一完整 IOC 与扫描器的合格数量排序](issues/06-ioc-ranking.md)
 - [07 离线 Shadow 同帧复用逐数量评估](issues/07-shadow-frame.md)
 
 ## Decisions so far
@@ -43,6 +42,7 @@ Status: open
 - [03](issues/03-fee-revisions.md) 已完成费率历史校验复用，记录了离线加载成本、决策对照，以及 Host 拒绝旧费率后重新使用原意图序号的证据。
 - [04](issues/04-book-sampling.md) 已记录盘口复用、网格采样和失效回放。解码量下降，整体延迟目标仍待 [08](issues/08-verify-performance.md) 复测。
 - [05](issues/05-single-plan.md) 已让通用资金准入直接使用有类型的经济评估结果，并记录逐帧对照、历史读回和发布成本。
+- [06](issues/06-ioc-ranking.md) 已共享单计划经济评估与候选内数量排序，并记录完整 IOC 逐游标输出、有效期、扫描发布及 Trial 的独立路径证据。
 - 完整模型、Trial IOC、通用资金准入和离线 Shadow 分开计量，扫描器单独报告覆盖率与耗时。
 - 共享计算逻辑。每个 StrategyInstance 仍按当前行情、资金与授权独立决策。
 - 与[扫描历史配对批准](../scanner-history-approval/map.md)和[长日志恢复优化](../shadow-simulation/strategy-host-replay-optimization.md)分别跟踪。
