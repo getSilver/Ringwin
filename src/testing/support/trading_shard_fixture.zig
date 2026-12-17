@@ -18,14 +18,14 @@ const risk_lease_total: i64 = 10_000_000_000;
 const fixture_utc_base: u64 = 1_767_225_600_000_000_000;
 const fixture_monotonic_base: u64 = 1_000_000_000;
 pub const happy_order_quantity: i64 = 100;
-// StateDigestV16 / SemanticAuthorityDigestV4 / journal53 / state57 / canonical20 / registry51; recaptured after economic and stable replay assertions.
-pub const expected_happy_digest = "a36a373c715e57c54826e1683c0e4ccaafbe02444b60f57c634c769e0782fbbd";
+// StateDigestV16 / SemanticAuthorityDigestV4 / journal54 / state58 / canonical20 / registry52; recaptured after economic and stable replay assertions.
+pub const expected_happy_digest = "9dbddf26bc3d8a72307f2eb456fe9664322423021771bda344d11c74157b70d0";
 const expected_trajectory_digests = [_][]const u8{
     expected_happy_digest,
-    "ad7779496ec4acb803d617757b5327a6837a8d408e17dc28b230b0642d142c01",
-    "4898a31df52c869786702039b9291f256ff02d7145c50c0ee026b9711d98333d",
-    "d71142e2f4559c2916bb9006fac79c2cc25107f4c758267add7d998367c9f2d5",
-    "f680cd7466d87034faccbeb648ad0263179e4617a673e9f41fe916892a2d06a0",
+    "8456a48ee9686de7cd8ea71245857d3985926a30da17fff9fa708a866f1dc104",
+    "4de41abbc73db7e271ce939a1cb77033c86bed4bdf6aef4a6efc48c0ae83bec6",
+    "5e8f16a90f52ee100ecdadac8ae8351394738c1be1f39ff93d28754d4cfff065",
+    "a306ec28e76e4f5980a04588c5ac7bec1eeef9397d7fd24be2d1b0d0a22304ae",
 };
 pub const order_limit_price: i64 = 50_100_000_000;
 
