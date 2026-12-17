@@ -1544,13 +1544,7 @@ pub const LinuxFileAdapter = struct {
             self.gate = .closed;
             return emptyRecovery(self.gate);
         };
-        const resident = findStream(&self.streams, identity, false) catch null;
-        const stream = resident orelse self.loadStream(io, identity, false) catch {
-            self.gate = .closed;
-            return emptyRecovery(self.gate);
-        };
-        // A cold load already scanned the exact physical bytes.
-        if (resident != null) _ = verifyJournal(stream) catch {
+        const stream = self.loadStream(io, identity, false) catch {
             self.gate = .closed;
             return emptyRecovery(self.gate);
         };
@@ -1730,6 +1724,7 @@ pub const LinuxFileAdapter = struct {
             if (last <= barrier) break;
             try self.verifyArchiveIndex(io, identity, index - 1, root);
             total = try std.math.add(usize, total, receipt.latest_byte_len);
+            if (total > byte_budget) return error.ReplayByteBudgetExceeded;
             try descriptors.append(allocator, receipt);
             root = receipt.previous_root;
             last = receipt.latest_first_sequence - 1;
