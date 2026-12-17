@@ -131,9 +131,9 @@ pub fn replayCommittedAfter(store: durable.Store, io: std.Io, stream: durable.St
         consumer: ReplayConsumer,
         after: u64,
         next_sequence: u64,
-        fn segment(ptr: *anyopaque, bytes: []const u8) !void {
+        fn segment(ptr: *anyopaque, segment_reader: journal.Reader) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            var reader = try journal.Reader.init(bytes);
+            var reader = segment_reader;
             while (true) switch (try reader.next()) {
                 .end => break,
                 .record => |entry| {
@@ -169,7 +169,7 @@ pub fn replayCommittedAfter(store: durable.Store, io: std.Io, stream: durable.St
     else if (store.supportsSegmentReplay())
         try store.replaySegments(io, stream, .{ .ptr = &walker, .consume_fn = Walker.segment })
     else
-        try Walker.segment(&walker, recovered.tail);
+        try Walker.segment(&walker, try journal.Reader.init(recovered.tail));
     if (walker.next_sequence != try std.math.add(u64, recovered.last_sequence, 1)) return error.InvalidRawIngress;
 }
 

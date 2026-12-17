@@ -1205,9 +1205,9 @@ pub const RecoverySweep = struct {
             sweep: *RecoverySweep,
             allocator: std.mem.Allocator,
 
-            fn segment(ptr: *anyopaque, bytes: []const u8) !void {
+            fn segment(ptr: *anyopaque, segment_reader: journal.Reader) !void {
                 const index: *@This() = @ptrCast(@alignCast(ptr));
-                var reader = try journal.Reader.init(bytes);
+                var reader = segment_reader;
                 while (true) switch (try reader.next()) {
                     .end => return,
                     .record => |record| {

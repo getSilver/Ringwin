@@ -92,12 +92,12 @@ pub const CommittedInputs = struct {
         return result;
     }
 
-    fn segment(ptr: *anyopaque, bytes: []const u8) !void {
+    fn segment(ptr: *anyopaque, segment_reader: journal.Reader) !void {
         const self: *CommittedInputs = @ptrCast(@alignCast(ptr));
-        var reader = try journal.Reader.init(bytes);
+        var reader = segment_reader;
         while (true) switch (try reader.next()) {
             .end => |status| {
-                if (status != .clean and reader.offset != bytes.len) return error.PrivateRecoveryHistoryUnavailable;
+                if (status != .clean and reader.offset != reader.bytes.len) return error.PrivateRecoveryHistoryUnavailable;
                 break;
             },
             .record => |record| {
@@ -201,9 +201,9 @@ pub fn checkpointPrivate(owner: *decision_writer.Owner, implementation: *okx.Okx
     const Continuity = struct {
         stream: u128,
         next: u64,
-        fn consume(ptr: *anyopaque, bytes: []const u8) !void {
+        fn consume(ptr: *anyopaque, segment_reader: journal.Reader) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            var inputs = try journal.Reader.init(bytes);
+            var inputs = segment_reader;
             while (true) switch (try inputs.next()) {
                 .end => break,
                 .record => |record| {

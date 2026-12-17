@@ -164,9 +164,9 @@ const OrderEvidence = struct {
     strategy_book: ?BookEvidence = null,
     receipts: std.ArrayList(Receipt) = .empty,
 
-    fn consume(context: *anyopaque, bytes: []const u8) !void {
+    fn consume(context: *anyopaque, segment_reader: journal.Reader) !void {
         const self: *OrderEvidence = @ptrCast(@alignCast(context));
-        var reader = try journal.Reader.init(bytes);
+        var reader = segment_reader;
         while (true) {
             const record = switch (try reader.next()) {
                 .end => return,
@@ -218,9 +218,9 @@ const OrderEvidence = struct {
         }
     }
 
-    fn marketEvidence(context: *anyopaque, bytes: []const u8) !void {
+    fn marketEvidence(context: *anyopaque, segment_reader: journal.Reader) !void {
         const self: *OrderEvidence = @ptrCast(@alignCast(context));
-        var reader = try journal.Reader.init(bytes);
+        var reader = segment_reader;
         while (true) {
             const record = switch (try reader.next()) {
                 .end => return,

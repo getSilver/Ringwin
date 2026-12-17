@@ -185,13 +185,13 @@ pub const Replay = struct {
     observe: ?*const fn (*anyopaque, *const trading.TradingShard, trading.CanonicalEvent) anyerror!void = null,
     context: *anyopaque = undefined,
 
-    pub fn segment(context: *anyopaque, bytes: []const u8) !void {
+    pub fn segment(context: *anyopaque, segment_reader: trading.journal.Reader) !void {
         const self: *Replay = @ptrCast(@alignCast(context));
-        var reader = try trading.journal.Reader.init(bytes);
+        var reader = segment_reader;
         while (true) {
             const record = switch (try reader.next()) {
                 .end => {
-                    if (reader.offset != bytes.len) return error.NativeRecoveryLogUnavailable;
+                    if (reader.offset != reader.bytes.len) return error.NativeRecoveryLogUnavailable;
                     return;
                 },
                 .record => |record| record,

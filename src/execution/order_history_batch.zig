@@ -201,7 +201,7 @@ test "order history batch releases only the ordered difference across interleave
         } else try testTerminal(shard, 2, 10);
     }
     try shard.trace.append(.recovery_completed, 1);
-    shard.checkpoint = try shard.checkpointReceipt(906, 1, history.hash("interleaved retained archive"));
+    shard.checkpoint = try shard.checkpointReceipt(906, 1, @import("../persistence/physical_checksum.zig").hash("interleaved retained archive"));
     const origin: history.Origin = .{ .stream = .{ .domain = .decision_log, .id = 906 }, .account = 9 };
     const builder = try build(shard, 2, origin);
     const view = try builder.batch(null, 20, 1);
@@ -291,7 +291,7 @@ fn testPlace(shard: *trading.TradingShard, count: u8, stream_id: u64) !void {
     for (shard.oms.emitted(), 0..) |command, index| dispatch.items[index] = .{ .command_id = command.command_id, .state = .submitted };
     try shard.oms.applyDispatch(dispatch);
     try shard.trace.append(.recovery_completed, 1);
-    shard.checkpoint = try shard.checkpointReceipt(stream_id, 1, history.hash("synthetic retained archive"));
+    shard.checkpoint = try shard.checkpointReceipt(stream_id, 1, @import("../persistence/physical_checksum.zig").hash("synthetic retained archive"));
 }
 
 test "order history batch owns relocated records and archives every released semantic identity" {

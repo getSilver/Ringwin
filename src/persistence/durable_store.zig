@@ -18,6 +18,10 @@ const HistoryHeads = struct {
     entries: [8]HistoryHead = @splat(.{}),
 };
 
+const physical_checksum = @import("physical_checksum.zig");
+pub const Checksum = physical_checksum.Value;
+pub const physicalChecksum = physical_checksum.hash;
+
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Crc32c = std.hash.crc.Crc32Iscsi;
 
@@ -32,12 +36,13 @@ pub const max_manifest_entries = 32;
 
 const manifest_magic: u32 = 0x544e414d; // MANT
 const snapshot_magic: u32 = 0x504e5352; // RSNP
-const format_schema: u16 = 1;
-const manifest_schema: u16 = 3;
+const format_schema: u16 = 2;
+const manifest_schema: u16 = 4;
 const manifest_header_len = 16;
-const manifest_entry_len = 256;
-const archive_page_len = 160;
-const snapshot_header_len = 96;
+const manifest_entry_len = 128;
+const archive_descriptor_magic = "Ringwin.SealedArchiveDescriptor.V2";
+const archive_page_len = 72 + archive_descriptor_magic.len;
+const snapshot_header_len = 56;
 
 const FileName = struct {
     bytes: [160]u8 = undefined,
@@ -97,10 +102,11 @@ pub const Recovery = struct {
     committed_barrier: u64,
     last_sequence: u64,
     segment_index: u32,
-    segment_digest: [Sha256.digest_length]u8,
-    archive_root: [32]u8 = @splat(0),
+    segment_digest: Checksum,
+    archive_root: Checksum = @splat(0),
     archived_barrier: u64 = 0,
     active_segment: []const u8 = &.{},
+    committed_active_segment: []const u8 = &.{},
     segment_sealed: bool = false,
     snapshot_barrier: u64 = 0,
     tail_segments: [3][]const u8 = .{ &.{}, &.{}, &.{} },
@@ -113,12 +119,12 @@ pub const ArchiveReceipt = struct {
     covered_first: u64 = 1,
     covered_last: u64,
     segment_count: u64,
-    ordered_root: [32]u8,
+    ordered_root: Checksum,
     latest_first_sequence: u64,
     latest_last_sequence: u64,
     latest_byte_len: u32,
-    latest_payload_digest: [32]u8,
-    previous_root: [32]u8,
+    latest_payload_digest: Checksum,
+    previous_root: Checksum,
 };
 
 pub const Store = struct {
@@ -134,7 +140,7 @@ pub const Store = struct {
         recover: *const fn (*anyopaque, std.Io, StreamIdentity) anyerror!Recovery,
         gate: *const fn (*anyopaque) GateState,
         archive_receipt: ?*const fn (*anyopaque, std.Io, StreamIdentity) anyerror!ArchiveReceipt = null,
-        verify_archive_receipt: ?*const fn (*anyopaque, std.Io, StreamIdentity, u64, [32]u8) anyerror!bool = null,
+        verify_archive_receipt: ?*const fn (*anyopaque, std.Io, StreamIdentity, u64, Checksum) anyerror!bool = null,
         open_replay: ?*const fn (*anyopaque, std.Io, std.mem.Allocator, StreamIdentity, u64, u64, usize) anyerror!ReplayCursor = null,
         replay_segments_after: ?*const fn (*anyopaque, std.Io, StreamIdentity, u64, usize, SegmentConsumer) anyerror!void = null,
         replay_segments: ?*const fn (*anyopaque, std.Io, StreamIdentity, SegmentConsumer) anyerror!void = null,
@@ -187,7 +193,7 @@ pub const Store = struct {
         return query(self.context, io, stream);
     }
 
-    pub fn verifyArchiveReceipt(self: Store, io: std.Io, stream: StreamIdentity, barrier: u64, root: [32]u8) !bool {
+    pub fn verifyArchiveReceipt(self: Store, io: std.Io, stream: StreamIdentity, barrier: u64, root: Checksum) !bool {
         const query = self.vtable.verify_archive_receipt orelse return error.ArchiveReceiptUnavailable;
         return query(self.context, io, stream, barrier, root);
     }
@@ -242,29 +248,21 @@ pub const ReplayCursor = struct {
         if (self.index != 0) {
             self.index -= 1;
             const receipt = self.descriptors.items[self.index];
-            const bytes = try readArchivePayload(self.adapter.dir, io, receipt, self.buffer);
+            const reader = try readArchivePayload(self.adapter.dir, io, receipt, self.buffer);
             self.payload_reads += 1;
-            return try journal.Reader.init(bytes);
+            return reader;
         }
         const file = self.tail orelse return null;
         self.tail = null;
         defer file.close(io);
         const len = try file.readPositionalAll(io, self.buffer, 0);
         const bytes = self.buffer[0..len];
-        if (len != self.entry.byte_len or !std.mem.eql(u8, &digest(bytes), &self.entry.digest))
+        if (len != self.entry.byte_len or !std.mem.eql(u8, &physicalChecksum(bytes), &self.entry.digest))
             return error.ArchiveRootConflict;
-        const prefix = try committedJournalPrefix(bytes, self.entry.committed_barrier);
-        var verifier = try journal.Reader.init(prefix);
-        if (verifier.next_sequence != try std.math.add(u64, self.entry.archived_barrier, 1))
-            return error.ArchiveRootConflict;
-        while (true) switch (try verifier.next()) {
-            .record => |record| try requireCurrentJournalSchema(record),
-            .end => break,
-        };
-        if (verifier.last_sequence != self.entry.committed_barrier or verifier.offset != prefix.len)
-            return error.ArchiveRootConflict;
+        const prefix = bytes[0..self.entry.committed.len];
+        const reader = try verifyRecords(prefix, try std.math.add(u64, self.entry.archived_barrier, 1), self.entry.committed_barrier, false);
         self.payload_reads += 1;
-        return try journal.Reader.init(prefix);
+        return reader;
     }
 };
 
@@ -285,11 +283,16 @@ pub const HostCheckpointFiles = struct {
 
 pub const SegmentConsumer = struct {
     ptr: *anyopaque,
-    consume_fn: *const fn (*anyopaque, []const u8) anyerror!void,
+    consume_fn: *const fn (*anyopaque, journal.Reader) anyerror!void,
 
-    pub fn consume(self: SegmentConsumer, bytes: []const u8) !void {
-        return self.consume_fn(self.ptr, bytes);
+    pub fn consume(self: SegmentConsumer, reader: journal.Reader) !void {
+        return self.consume_fn(self.ptr, reader);
     }
+};
+
+const Prefix = struct {
+    len: u32 = 0,
+    checksum: Checksum = @splat(0),
 };
 
 const Stream = struct {
@@ -298,6 +301,57 @@ const Stream = struct {
     segment_index: u32 = 0,
     committed_barrier: u64 = 0,
     journal: journal.Journal = journal.Journal.init(),
+    hasher: physical_checksum.Hasher = .init(0),
+    // Commit can select an earlier record while an advisory suffix is present.
+    prefixes: [max_segment_bytes / journal.record_header_size]Prefix = undefined,
+    written: Prefix = .{},
+    header: Prefix = .{},
+
+    fn start(self: *Stream, sequence: u64) void {
+        self.journal = journal.Journal.initAt(sequence);
+        self.hasher = .init(0);
+        self.extend(0);
+        self.header = self.written;
+    }
+
+    fn extend(self: *Stream, offset: usize) void {
+        self.hashThrough(self.journal.bytes(), offset);
+    }
+
+    fn hashThrough(self: *Stream, bytes: []const u8, offset: usize) void {
+        self.hasher.update(bytes[offset..]);
+        self.written = .{ .len = @intCast(bytes.len), .checksum = physical_checksum.encode(self.hasher.final()) };
+    }
+
+    fn append(self: *Stream, record: journal.Record) !void {
+        const offset = self.journal.len;
+        try self.journal.append(record);
+        self.extend(offset);
+        self.prefixes[self.journal.records - 1] = self.written;
+    }
+
+    fn seal(self: *Stream) !void {
+        const offset = self.journal.len;
+        try self.journal.seal();
+        self.extend(offset);
+    }
+
+    fn committedPrefix(self: *const Stream) Prefix {
+        if (self.committed_barrier == self.journal.last_sequence) return self.written;
+        const first = firstSequence(self);
+        if (self.committed_barrier < first) return self.header;
+        return self.prefixes[self.committed_barrier - first];
+    }
+
+    fn describe(self: *const Stream, entry: *ManifestEntry) void {
+        entry.records = @intCast(self.journal.records);
+        entry.first_sequence = firstSequence(self);
+        entry.last_sequence = self.journal.last_sequence;
+        entry.committed_barrier = self.committed_barrier;
+        entry.byte_len = self.written.len;
+        entry.digest = self.written.checksum;
+        entry.committed = self.committedPrefix();
+    }
 };
 
 const ManifestEntry = struct {
@@ -309,13 +363,14 @@ const ManifestEntry = struct {
     last_sequence: u64 = 0,
     committed_barrier: u64 = 0,
     byte_len: u32 = 0,
-    digest: [Sha256.digest_length]u8 = @splat(0),
-    archive_root: [32]u8 = @splat(0),
+    digest: Checksum = @splat(0),
+    archive_root: Checksum = @splat(0),
     archived_barrier: u64 = 0,
     snapshot_barrier: u64 = 0,
-    snapshot_digest: [32]u8 = @splat(0),
+    snapshot_digest: Checksum = @splat(0),
     previous_snapshot_barrier: u64 = 0,
-    previous_snapshot_digest: [32]u8 = @splat(0),
+    previous_snapshot_digest: Checksum = @splat(0),
+    committed: Prefix = .{},
 };
 
 // A descriptor page is immutable and content-addressed. Its root covers the
@@ -330,82 +385,99 @@ fn encodeEntry(entry: ManifestEntry, encoded: []u8) void {
     put(u64, encoded, 32, entry.last_sequence);
     put(u64, encoded, 40, entry.committed_barrier);
     put(u32, encoded, 48, entry.byte_len);
-    @memcpy(encoded[52..84], &entry.digest);
+    @memcpy(encoded[52..60], &entry.digest);
     if (encoded.len >= manifest_entry_len) {
-        @memcpy(encoded[96..128], &entry.archive_root);
-        put(u64, encoded, 128, entry.archived_barrier);
-        put(u64, encoded, 136, entry.snapshot_barrier);
-        @memcpy(encoded[144..176], &entry.snapshot_digest);
-        put(u64, encoded, 176, entry.previous_snapshot_barrier);
-        @memcpy(encoded[184..216], &entry.previous_snapshot_digest);
+        @memcpy(encoded[64..72], &entry.archive_root);
+        put(u64, encoded, 72, entry.archived_barrier);
+        put(u64, encoded, 80, entry.snapshot_barrier);
+        @memcpy(encoded[88..96], &entry.snapshot_digest);
+        put(u64, encoded, 96, entry.previous_snapshot_barrier);
+        @memcpy(encoded[104..112], &entry.previous_snapshot_digest);
+        put(u32, encoded, 112, entry.committed.len);
+        @memcpy(encoded[120..128], &entry.committed.checksum);
     }
 }
 
 fn decodeEntry(encoded: []const u8) !ManifestEntry {
     if (encoded[0] > @intFromEnum(StreamDomain.control)) return error.UnknownStreamDomain;
     var entry: ManifestEntry = .{ .used = true, .identity = .{ .domain = @enumFromInt(encoded[0]), .id = get(u64, encoded, 8) }, .segment_index = get(u32, encoded, 16), .records = get(u32, encoded, 20), .first_sequence = get(u64, encoded, 24), .last_sequence = get(u64, encoded, 32), .committed_barrier = get(u64, encoded, 40), .byte_len = get(u32, encoded, 48) };
-    @memcpy(&entry.digest, encoded[52..84]);
+    @memcpy(&entry.digest, encoded[52..60]);
     if (encoded.len >= manifest_entry_len) {
-        @memcpy(&entry.archive_root, encoded[96..128]);
-        entry.archived_barrier = get(u64, encoded, 128);
-        entry.snapshot_barrier = get(u64, encoded, 136);
-        @memcpy(&entry.snapshot_digest, encoded[144..176]);
-        entry.previous_snapshot_barrier = get(u64, encoded, 176);
-        @memcpy(&entry.previous_snapshot_digest, encoded[184..216]);
+        @memcpy(&entry.archive_root, encoded[64..72]);
+        entry.archived_barrier = get(u64, encoded, 72);
+        entry.snapshot_barrier = get(u64, encoded, 80);
+        @memcpy(&entry.snapshot_digest, encoded[88..96]);
+        entry.previous_snapshot_barrier = get(u64, encoded, 96);
+        @memcpy(&entry.previous_snapshot_digest, encoded[104..112]);
+        entry.committed.len = get(u32, encoded, 112);
+        @memcpy(&entry.committed.checksum, encoded[120..128]);
     }
     if (entry.byte_len > max_segment_bytes or entry.committed_barrier > entry.last_sequence or entry.records > max_segment_bytes / journal.record_header_size) return error.InvalidManifest;
     if (entry.records == 0) {
         if (entry.first_sequence != try std.math.add(u64, entry.last_sequence, 1)) return error.InvalidManifest;
     } else if (entry.first_sequence == 0 or entry.last_sequence < entry.first_sequence or entry.last_sequence - entry.first_sequence + 1 != entry.records) return error.InvalidManifest;
+    if (encoded.len >= manifest_entry_len and (entry.committed.len < journal.segment_header_size or
+        entry.committed.len > entry.byte_len or
+        ((entry.committed_barrier == entry.last_sequence) != (entry.committed.len == entry.byte_len)))) return error.InvalidManifest;
     if (encoded.len >= manifest_entry_len and (entry.snapshot_barrier > entry.last_sequence or entry.previous_snapshot_barrier > entry.snapshot_barrier or entry.archived_barrier > entry.last_sequence)) return error.InvalidManifest;
     return entry;
 }
 
 fn archivePage(entry: ManifestEntry) [archive_page_len]u8 {
     var bytes: [archive_page_len]u8 = @splat(0);
-    encodeEntry(entry, bytes[0..96]);
-    @memcpy(bytes[96..128], &entry.archive_root);
-    @memcpy(bytes[128..160], &digest("Ringwin.SealedArchiveDescriptor.V1"));
+    encodeEntry(entry, bytes[0..64]);
+    @memcpy(bytes[64..72], &entry.archive_root);
+    @memcpy(bytes[72..], archive_descriptor_magic);
     return bytes;
 }
 
-fn receiptFromPage(bytes: []const u8, root: [32]u8) !ArchiveReceipt {
-    if (bytes.len != archive_page_len or !std.mem.eql(u8, &digest(bytes), &root) or !std.mem.eql(u8, bytes[128..160], &digest("Ringwin.SealedArchiveDescriptor.V1"))) return error.ArchiveRootConflict;
-    const entry = try decodeEntry(bytes[0..96]);
+fn receiptFromPage(bytes: []const u8, root: Checksum) !ArchiveReceipt {
+    if (std.mem.allEqual(u8, &root, 0) or bytes.len != archive_page_len or
+        !std.mem.eql(u8, &physicalChecksum(bytes), &root) or !std.mem.eql(u8, bytes[72..], archive_descriptor_magic))
+        return error.ArchiveRootConflict;
+    return decodeArchivePage(bytes, root);
+}
+
+fn decodeArchivePage(bytes: []const u8, root: Checksum) !ArchiveReceipt {
+    const entry = try decodeEntry(bytes[0..64]);
     if (entry.records == 0 or entry.first_sequence == 0 or entry.last_sequence < entry.first_sequence or entry.last_sequence != entry.committed_barrier or entry.byte_len > max_segment_bytes) return error.InvalidArchiveDescriptor;
-    var previous: [32]u8 = undefined;
-    @memcpy(&previous, bytes[96..128]);
+    var previous: Checksum = undefined;
+    @memcpy(&previous, bytes[64..72]);
     return .{ .stream = entry.identity, .covered_last = entry.last_sequence, .segment_count = @as(u64, entry.segment_index) + 1, .ordered_root = root, .latest_first_sequence = entry.first_sequence, .latest_last_sequence = entry.last_sequence, .latest_byte_len = entry.byte_len, .latest_payload_digest = entry.digest, .previous_root = previous };
 }
 
-fn readArchivePayload(dir: std.Io.Dir, io: std.Io, receipt: ArchiveReceipt, storage: []u8) ![]const u8 {
+fn readArchivePayload(dir: std.Io.Dir, io: std.Io, receipt: ArchiveReceipt, storage: []u8) !journal.Reader {
     const index = std.math.cast(u32, receipt.segment_count - 1) orelse return error.ArchiveRootConflict;
     const name = try segmentName(receipt.stream, index);
     const len = try readInto(dir, io, name.slice(), storage);
     const bytes = storage[0..len];
-    if (len != receipt.latest_byte_len or !std.mem.eql(u8, &digest(bytes), &receipt.latest_payload_digest))
+    if (len != receipt.latest_byte_len or !std.mem.eql(u8, &physicalChecksum(bytes), &receipt.latest_payload_digest))
         return error.ArchiveRootConflict;
-    try verifySegmentMetadata(bytes, receipt);
-    return bytes;
+    return verifySegmentMetadata(bytes, receipt);
 }
 
 fn requireCurrentJournalSchema(record: journal.Record) !void {
     if (record.schema_version != production_contract.journal_schema_version) return error.UnsupportedJournalSchema;
 }
 
-fn verifySegmentMetadata(bytes: []const u8, receipt: ArchiveReceipt) !void {
+fn verifySegmentMetadata(bytes: []const u8, receipt: ArchiveReceipt) !journal.Reader {
+    return verifyRecords(bytes, receipt.latest_first_sequence, receipt.latest_last_sequence, true);
+}
+
+fn verifyRecords(bytes: []const u8, first: u64, last: u64, sealed: bool) !journal.Reader {
     var reader = try journal.Reader.init(bytes);
-    if (reader.next_sequence != receipt.latest_first_sequence) return error.ArchiveRootConflict;
+    if (reader.next_sequence != first) return error.ArchiveRootConflict;
     while (true) switch (try reader.next()) {
         .record => |record| try requireCurrentJournalSchema(record),
         .end => |status| {
-            if (status != .clean or reader.last_sequence != receipt.latest_last_sequence or reader.records != receipt.latest_last_sequence - receipt.latest_first_sequence + 1) return error.ArchiveRootConflict;
-            return;
+            if ((sealed and status != .clean) or reader.last_sequence != last or reader.offset != bytes.len)
+                return error.ArchiveRootConflict;
+            return reader.rewindVerified();
         },
     };
 }
 
-const MemoryArchive = struct { page: [archive_page_len]u8, payload: []u8 };
+const MemoryArchive = struct { root: Checksum, page: [archive_page_len]u8, payload: []u8 };
 
 fn sameStream(a: StreamIdentity, b: StreamIdentity) bool {
     return a.domain == b.domain and a.id == b.id;
@@ -469,7 +541,8 @@ fn findStream(streams: *[max_streams]Stream, identity: StreamIdentity, create: b
     if (!create) return error.StreamNotFound;
     if (slotCapacityReached(used, max_streams)) return error.StreamCapacity;
     for (streams) |*stream| if (!stream.used) {
-        stream.* = .{ .used = true, .identity = identity, .journal = journal.Journal.init() };
+        stream.* = .{ .used = true, .identity = identity };
+        stream.start(1);
         return stream;
     };
     return error.StreamCapacity;
@@ -514,9 +587,8 @@ pub fn committedJournalPrefix(bytes: []const u8, committed_barrier: u64) ![]cons
 }
 
 fn recoveryWithTails(stream: *const Stream, entry: ManifestEntry, snapshot: []const u8, barrier: u64, archived: [2][]const u8, archived_count: u8, gate: GateState) !Recovery {
-    _ = try verifyJournal(stream);
     if (snapshot.len == 0 or (archived_count == 0 and !snapshotTailIsContinuous(stream, barrier))) return error.SnapshotObjectUnavailable;
-    const committed_active = try committedJournalPrefix(stream.journal.bytes(), stream.committed_barrier);
+    const committed_active = stream.journal.bytes()[0..stream.committedPrefix().len];
     const tail = if (barrier == stream.committed_barrier or stream.journal.records == 0) &.{} else committed_active;
     var tails: [3][]const u8 = .{ &.{}, &.{}, &.{} };
     for (0..archived_count) |index| tails[index] = archived[archived_count - index - 1];
@@ -525,7 +597,7 @@ fn recoveryWithTails(stream: *const Stream, entry: ManifestEntry, snapshot: []co
         tails[count] = tail;
         count += 1;
     }
-    return .{ .status = .ready, .snapshot = snapshot, .tail = tail, .committed_barrier = stream.committed_barrier, .last_sequence = stream.journal.last_sequence, .segment_index = stream.segment_index, .segment_digest = digest(stream.journal.bytes()), .archive_root = entry.archive_root, .archived_barrier = entry.archived_barrier, .active_segment = stream.journal.bytes(), .segment_sealed = stream.journal.sealed, .snapshot_barrier = barrier, .tail_segments = tails, .tail_count = count, .gate = gate };
+    return .{ .status = .ready, .snapshot = snapshot, .tail = tail, .committed_barrier = stream.committed_barrier, .last_sequence = stream.journal.last_sequence, .segment_index = stream.segment_index, .segment_digest = stream.written.checksum, .archive_root = entry.archive_root, .archived_barrier = entry.archived_barrier, .active_segment = stream.journal.bytes(), .committed_active_segment = committed_active, .segment_sealed = stream.journal.sealed, .snapshot_barrier = barrier, .tail_segments = tails, .tail_count = count, .gate = gate };
 }
 
 fn firstSequence(stream: *const Stream) u64 {
@@ -537,15 +609,18 @@ fn snapshotTailIsContinuous(stream: *const Stream, barrier: u64) bool {
 }
 
 fn virginJournalRecovery(stream: *const Stream, entry: ManifestEntry, gate: GateState) !Recovery {
-    _ = try verifyJournal(stream);
-    try verifyManifestPrefix(stream.journal.bytes(), entry);
-    if (entry.snapshot_barrier != 0 or entry.previous_snapshot_barrier != 0 or entry.archived_barrier != 0 or !std.mem.eql(u8, &entry.archive_root, &@as([32]u8, @splat(0))) or !std.mem.eql(u8, &entry.snapshot_digest, &@as([32]u8, @splat(0))) or !std.mem.eql(u8, &entry.previous_snapshot_digest, &@as([32]u8, @splat(0))) or entry.segment_index != 0 or entry.committed_barrier != stream.committed_barrier) return error.ManifestConflict;
+    if (entry.snapshot_barrier != 0 or entry.previous_snapshot_barrier != 0 or entry.archived_barrier != 0 or !std.mem.eql(u8, &entry.archive_root, &@as(Checksum, @splat(0))) or !std.mem.eql(u8, &entry.snapshot_digest, &@as(Checksum, @splat(0))) or !std.mem.eql(u8, &entry.previous_snapshot_digest, &@as(Checksum, @splat(0))) or entry.segment_index != 0 or entry.committed_barrier != stream.committed_barrier) return error.ManifestConflict;
     const tail = stream.journal.bytes();
-    return .{ .status = .recovery_only, .snapshot = &.{}, .tail = tail, .committed_barrier = stream.committed_barrier, .last_sequence = stream.journal.last_sequence, .segment_index = stream.segment_index, .segment_digest = digest(tail), .active_segment = tail, .segment_sealed = stream.journal.sealed, .tail_segments = .{ tail, &.{}, &.{} }, .tail_count = 1, .gate = gate };
+    return .{ .status = .recovery_only, .snapshot = &.{}, .tail = tail, .committed_barrier = stream.committed_barrier, .last_sequence = stream.journal.last_sequence, .segment_index = stream.segment_index, .segment_digest = stream.written.checksum, .active_segment = tail, .committed_active_segment = tail[0..stream.committedPrefix().len], .segment_sealed = stream.journal.sealed, .tail_segments = .{ tail, &.{}, &.{} }, .tail_count = 1, .gate = gate };
+}
+
+fn recoverMemoryVirgin(stream: *const Stream, entry: ManifestEntry, gate: GateState) !Recovery {
+    try verifyManifestPrefix(stream.journal.bytes(), entry);
+    return virginJournalRecovery(stream, entry, gate);
 }
 
 fn verifyManifestPrefix(bytes: []const u8, entry: ManifestEntry) !void {
-    if (bytes.len < entry.byte_len or !std.mem.eql(u8, &entry.digest, &digest(bytes[0..entry.byte_len]))) return error.ManifestConflict;
+    if (bytes.len < entry.byte_len or !std.mem.eql(u8, &entry.digest, &physicalChecksum(bytes[0..entry.byte_len]))) return error.ManifestConflict;
     var reader = try journal.Reader.init(bytes[0..entry.byte_len]);
     if (reader.next_sequence != entry.first_sequence) return error.ManifestConflict;
     while (true) switch (try reader.next()) {
@@ -643,17 +718,12 @@ pub const MemoryAdapter = struct {
         }
         const stream = try findStream(&self.streams, request.stream, true);
         if (stream.journal.last_sequence == std.math.maxInt(u64)) return error.SequenceExhausted;
-        stream.journal.append(request.record) catch |err| {
+        stream.append(request.record) catch |err| {
             self.gate = .closed;
             return err;
         };
         const entry = try findManifest(&self.manifest, request.stream, stream.segment_index, true);
-        entry.records = @intCast(stream.journal.records);
-        entry.first_sequence = stream.journal.last_sequence - stream.journal.records + 1;
-        entry.last_sequence = stream.journal.last_sequence;
-        entry.committed_barrier = stream.committed_barrier;
-        entry.byte_len = @intCast(stream.journal.bytes().len);
-        entry.digest = digest(stream.journal.bytes());
+        stream.describe(entry);
     }
 
     fn commitImpl(context: *anyopaque, _: std.Io, identity: StreamIdentity, barrier: u64) anyerror!void {
@@ -668,7 +738,7 @@ pub const MemoryAdapter = struct {
         }
         stream.committed_barrier = barrier;
         const entry = try findManifest(&self.manifest, identity, stream.segment_index, true);
-        entry.committed_barrier = barrier;
+        stream.describe(entry);
     }
 
     fn sealImpl(context: *anyopaque, _: std.Io, identity: StreamIdentity) anyerror!void {
@@ -677,13 +747,12 @@ pub const MemoryAdapter = struct {
         if (self.gate != .open) return error.DurableStoreClosed;
         try self.fail(.seal);
         const stream = try findStream(&self.streams, identity, false);
-        stream.journal.seal() catch |err| {
+        stream.seal() catch |err| {
             self.gate = .closed;
             return err;
         };
         const entry = try findManifest(&self.manifest, identity, stream.segment_index, true);
-        entry.byte_len = @intCast(stream.journal.bytes().len);
-        entry.digest = digest(stream.journal.bytes());
+        stream.describe(entry);
     }
 
     fn rotateImpl(context: *anyopaque, _: std.Io, identity: StreamIdentity) anyerror!void {
@@ -705,7 +774,9 @@ pub const MemoryAdapter = struct {
         const next_sequence = try std.math.add(u64, stream.journal.last_sequence, 1);
         const entry = try findManifest(&self.manifest, identity, stream.segment_index, false);
         const page = archivePage(entry.*);
-        _ = try receiptFromPage(&page, digest(&page));
+        const root = physicalChecksum(&page);
+        if (std.mem.allEqual(u8, &root, 0)) return error.ArchiveRootConflict;
+        _ = try decodeArchivePage(&page, root);
         const bytes = stream.journal.bytes();
         const used = try std.math.add(usize, self.archive_bytes, self.history_objects.items.len);
         if (used > self.archive_quota or bytes.len > self.archive_quota - used) {
@@ -715,20 +786,16 @@ pub const MemoryAdapter = struct {
         const owned = try self.allocator.dupe(u8, bytes);
         var transferred = false;
         errdefer if (!transferred) self.allocator.free(owned);
-        try self.archive.append(self.allocator, .{ .page = page, .payload = owned });
+        try self.archive.append(self.allocator, .{ .root = root, .page = page, .payload = owned });
         transferred = true;
         self.archive_bytes += bytes.len;
-        entry.archive_root = digest(&page);
+        entry.archive_root = root;
         entry.archived_barrier = stream.journal.last_sequence;
         entry.segment_index = next_index;
-        entry.records = 0;
-        entry.first_sequence = next_sequence;
-        entry.last_sequence = stream.journal.last_sequence;
         stream.segment_index = next_index;
-        stream.journal = journal.Journal.initAt(next_sequence);
+        stream.start(next_sequence);
         stream.committed_barrier = entry.archived_barrier;
-        entry.byte_len = @intCast(stream.journal.bytes().len);
-        entry.digest = digest(stream.journal.bytes());
+        stream.describe(entry);
         try self.fail(.reclaim);
     }
 
@@ -750,9 +817,9 @@ pub const MemoryAdapter = struct {
         const entry = try findManifest(&self.manifest, identity, stream.segment_index, false);
         if (barrier != stream.committed_barrier) return error.SnapshotBarrierNotCommitted;
         if (entry.snapshot_barrier == barrier) {
-            if (!std.mem.eql(u8, &entry.snapshot_digest, &digest(bytes))) return error.SnapshotIdentityConflict;
+            if (!std.mem.eql(u8, &entry.snapshot_digest, &physicalChecksum(bytes))) return error.SnapshotIdentityConflict;
             const index = streamIndex(&self.streams, stream);
-            if (!std.mem.eql(u8, &digest(snapshotCacheView(&self.snapshots[index], &self.large_snapshots[index], self.snapshot_lens[index])), &entry.snapshot_digest)) return error.SnapshotObjectUnavailable;
+            if (!std.mem.eql(u8, &physicalChecksum(snapshotCacheView(&self.snapshots[index], &self.large_snapshots[index], self.snapshot_lens[index])), &entry.snapshot_digest)) return error.SnapshotObjectUnavailable;
             return;
         }
         const index = streamIndex(&self.streams, stream);
@@ -771,7 +838,7 @@ pub const MemoryAdapter = struct {
         }
         if (entry.snapshot_barrier != 0) {
             const current = snapshotCacheView(&self.snapshots[index], &self.large_snapshots[index], self.snapshot_lens[index]);
-            if (current.len != 0 and std.mem.eql(u8, &digest(current), &entry.snapshot_digest)) {
+            if (current.len != 0 and std.mem.eql(u8, &physicalChecksum(current), &entry.snapshot_digest)) {
                 entry.previous_snapshot_barrier = entry.snapshot_barrier;
                 entry.previous_snapshot_digest = entry.snapshot_digest;
                 if (current.len > inline_snapshot_bytes) {
@@ -787,12 +854,12 @@ pub const MemoryAdapter = struct {
                 }
             } else {
                 const previous = snapshotCacheView(&self.previous_snapshots[index], &self.large_previous_snapshots[index], self.previous_snapshot_lens[index]);
-                if (entry.previous_snapshot_barrier == 0 or previous.len == 0 or !std.mem.eql(u8, &digest(previous), &entry.previous_snapshot_digest))
+                if (entry.previous_snapshot_barrier == 0 or previous.len == 0 or !std.mem.eql(u8, &physicalChecksum(previous), &entry.previous_snapshot_digest))
                     return error.SnapshotObjectUnavailable;
             }
         }
         entry.snapshot_barrier = barrier;
-        entry.snapshot_digest = digest(input);
+        entry.snapshot_digest = physicalChecksum(input);
         try snapshotCachePut(&self.snapshots[index], &self.large_snapshots[index], self.allocator, input);
         self.snapshot_lens[index] = input.len;
         self.snapshot_barriers[index] = barrier;
@@ -809,52 +876,36 @@ pub const MemoryAdapter = struct {
                 self.gate = .closed;
                 return emptyRecovery(self.gate);
             }
-            return virginJournalRecovery(stream, entry.*, self.gate) catch {
+            return recoverMemoryVirgin(stream, entry.*, self.gate) catch {
                 self.gate = .closed;
                 return emptyRecovery(self.gate);
             };
-        }
-        if (stream.segment_index != 0) {
-            var found = false;
-            for (self.archive.items) |item| if (std.mem.eql(u8, &digest(&item.page), &entry.archive_root)) {
-                const receipt = try receiptFromPage(&item.page, entry.archive_root);
-                if (!sameStream(receipt.stream, identity) or !std.mem.eql(u8, &digest(item.payload), &receipt.latest_payload_digest) or receipt.segment_count != stream.segment_index or receipt.covered_last != entry.archived_barrier) {
-                    self.gate = .closed;
-                    return emptyRecovery(self.gate);
-                }
-                verifySegmentMetadata(item.payload, receipt) catch {
-                    self.gate = .closed;
-                    return emptyRecovery(self.gate);
-                };
-                found = true;
-            };
-            if (!found) {
-                self.gate = .closed;
-                return emptyRecovery(self.gate);
-            }
         }
         var snapshot = snapshotCacheView(&self.snapshots[index], &self.large_snapshots[index], self.snapshot_lens[index]);
         var barrier = self.snapshot_barriers[index];
-        if (snapshot.len == 0 or !std.mem.eql(u8, &digest(snapshot), &entry.snapshot_digest)) {
+        if (snapshot.len == 0 or !std.mem.eql(u8, &physicalChecksum(snapshot), &entry.snapshot_digest)) {
             snapshot = snapshotCacheView(&self.previous_snapshots[index], &self.large_previous_snapshots[index], self.previous_snapshot_lens[index]);
             barrier = entry.previous_snapshot_barrier;
-            if (snapshot.len == 0 or !std.mem.eql(u8, &digest(snapshot), &entry.previous_snapshot_digest)) {
+            if (snapshot.len == 0 or !std.mem.eql(u8, &physicalChecksum(snapshot), &entry.previous_snapshot_digest)) {
                 self.gate = .closed;
                 return emptyRecovery(self.gate);
             }
         }
         var archives: [2][]const u8 = .{ &.{}, &.{} };
         var count: u8 = 0;
+        if (stream.segment_index != 0 and snapshotTailIsContinuous(stream, barrier)) {
+            _ = archiveReceiptImpl(context, undefined, identity) catch return emptyRecovery(self.gate);
+        }
         if (!snapshotTailIsContinuous(stream, barrier)) {
             var root = entry.archive_root;
             var end_sequence = firstSequence(stream) - 1;
             while (end_sequence > barrier) {
                 if (count == archives.len) return error.RecoveryTailBudgetExceeded;
-                const item = try self.archiveItem(identity, root);
+                const item = try self.archiveItem(root);
                 const receipt = try receiptFromPage(&item.page, root);
-                if (receipt.segment_count != stream.segment_index - count or receipt.covered_last != end_sequence or receipt.latest_first_sequence <= barrier or
-                    !std.mem.eql(u8, &digest(item.payload), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
-                try verifySegmentMetadata(item.payload, receipt);
+                if (!sameStream(receipt.stream, identity) or receipt.segment_count != stream.segment_index - count or receipt.covered_last != end_sequence or receipt.latest_first_sequence <= barrier or
+                    !std.mem.eql(u8, &physicalChecksum(item.payload), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
+                _ = try verifySegmentMetadata(item.payload, receipt);
                 archives[count] = item.payload;
                 count += 1;
                 end_sequence = receipt.latest_first_sequence - 1;
@@ -862,6 +913,10 @@ pub const MemoryAdapter = struct {
             }
             if (end_sequence != barrier) return error.ArchiveRootConflict;
         }
+        _ = verifyJournal(stream) catch {
+            self.gate = .closed;
+            return emptyRecovery(self.gate);
+        };
         return recoveryWithTails(stream, entry.*, snapshot, barrier, archives, count, self.gate) catch {
             self.gate = .closed;
             return emptyRecovery(self.gate);
@@ -873,16 +928,12 @@ pub const MemoryAdapter = struct {
     }
 
     // shortcut: old roots use a quota-bounded scan; production opens pages by content name.
-    fn archiveItem(self: *MemoryAdapter, identity: StreamIdentity, root: [32]u8) !*const MemoryArchive {
+    fn archiveItem(self: *MemoryAdapter, root: Checksum) !*const MemoryArchive {
         var index = self.archive.items.len;
         while (index != 0) {
             index -= 1;
             const item = &self.archive.items[index];
-            if (std.mem.eql(u8, &digest(&item.page), &root)) {
-                const receipt = try receiptFromPage(&item.page, root);
-                if (!sameStream(receipt.stream, identity)) return error.ArchiveRootConflict;
-                return item;
-            }
+            if (std.mem.eql(u8, &item.root, &root)) return item;
         }
         return error.ArchiveRootConflict;
     }
@@ -893,14 +944,14 @@ pub const MemoryAdapter = struct {
         const stream = try findStream(&self.streams, identity, false);
         const entry = try findManifest(&self.manifest, identity, stream.segment_index, false);
         if (stream.segment_index == 0) return error.ArchiveReceiptUnavailable;
-        const item = try self.archiveItem(identity, entry.archive_root);
+        const item = try self.archiveItem(entry.archive_root);
         const receipt = try receiptFromPage(&item.page, entry.archive_root);
-        if (receipt.segment_count != stream.segment_index or receipt.covered_last != entry.archived_barrier or !std.mem.eql(u8, &digest(item.payload), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
-        try verifySegmentMetadata(item.payload, receipt);
+        if (!sameStream(receipt.stream, identity) or receipt.segment_count != stream.segment_index or receipt.covered_last != entry.archived_barrier or !std.mem.eql(u8, &physicalChecksum(item.payload), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
+        _ = try verifySegmentMetadata(item.payload, receipt);
         return receipt;
     }
 
-    fn verifyArchiveReceiptImpl(context: *anyopaque, _: std.Io, identity: StreamIdentity, barrier: u64, root: [32]u8) anyerror!bool {
+    fn verifyArchiveReceiptImpl(context: *anyopaque, _: std.Io, identity: StreamIdentity, barrier: u64, root: Checksum) anyerror!bool {
         const self: *MemoryAdapter = @ptrCast(@alignCast(context));
         errdefer self.gate = .closed;
         const stream = try findStream(&self.streams, identity, false);
@@ -909,19 +960,20 @@ pub const MemoryAdapter = struct {
         var expected_count: u64 = stream.segment_index;
         var expected_barrier = entry.archived_barrier;
         while (expected_count != 0) : (expected_count -= 1) {
-            const item = try self.archiveItem(identity, cursor);
+            const item = try self.archiveItem(cursor);
             const receipt = try receiptFromPage(&item.page, cursor);
+            if (!sameStream(receipt.stream, identity)) return error.ArchiveRootConflict;
             if (receipt.segment_count != expected_count or receipt.covered_last != expected_barrier) return error.ArchiveRootConflict;
             if (receipt.covered_last == barrier) {
-                if (!std.mem.eql(u8, &digest(item.payload), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
-                try verifySegmentMetadata(item.payload, receipt);
+                if (!std.mem.eql(u8, &physicalChecksum(item.payload), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
+                _ = try verifySegmentMetadata(item.payload, receipt);
                 return std.mem.eql(u8, &cursor, &root);
             }
             if (receipt.covered_last < barrier) return false;
             cursor = receipt.previous_root;
             expected_barrier = receipt.latest_first_sequence - 1;
         }
-        if (expected_barrier != 0 or !std.mem.eql(u8, &cursor, &@as([32]u8, @splat(0)))) return error.ArchiveRootConflict;
+        if (expected_barrier != 0 or !std.mem.eql(u8, &cursor, &@as(Checksum, @splat(0)))) return error.ArchiveRootConflict;
         return false;
     }
 
@@ -941,7 +993,7 @@ pub const MemoryAdapter = struct {
         const active = try findManifest(&self.manifest, identity, stream.segment_index, false);
         var total: usize = 0;
         for (self.archive.items) |item| {
-            const receipt = try receiptFromPage(&item.page, digest(&item.page));
+            const receipt = try receiptFromPage(&item.page, item.root);
             if (sameStream(receipt.stream, identity) and receipt.covered_last > barrier) total = try std.math.add(usize, total, item.payload.len);
         }
         const include_active = stream.journal.records != 0 and stream.journal.last_sequence > barrier;
@@ -950,18 +1002,18 @@ pub const MemoryAdapter = struct {
             total = try std.math.add(usize, total, stream.journal.bytes().len);
         }
         if (total > byte_budget) return error.ReplayByteBudgetExceeded;
-        var previous: [32]u8 = @splat(0);
+        var previous: Checksum = @splat(0);
         var previous_barrier: u64 = 0;
         var count: u64 = 0;
         for (self.archive.items) |item| {
-            const root = digest(&item.page);
+            const root = item.root;
             const receipt = try receiptFromPage(&item.page, root);
             if (!sameStream(receipt.stream, identity)) continue;
             if (!std.mem.eql(u8, &previous, &receipt.previous_root) or receipt.segment_count != count + 1 or receipt.latest_first_sequence != try std.math.add(u64, previous_barrier, 1)) return error.ArchiveRootConflict;
             if (receipt.covered_last > barrier) {
-                if (!std.mem.eql(u8, &digest(item.payload), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
-                try verifySegmentMetadata(item.payload, receipt);
-                consumer.consume(item.payload) catch |err| {
+                if (!std.mem.eql(u8, &physicalChecksum(item.payload), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
+                const reader = try verifySegmentMetadata(item.payload, receipt);
+                consumer.consume(reader) catch |err| {
                     consumer_failed = true;
                     return err;
                 };
@@ -972,8 +1024,8 @@ pub const MemoryAdapter = struct {
         }
         if (count != stream.segment_index or !std.mem.eql(u8, &previous, &active.archive_root)) return error.ArchiveRootConflict;
         if (include_active) {
-            _ = try verifyJournal(stream);
-            consumer.consume(stream.journal.bytes()) catch |err| {
+            const reader = try verifyRecords(stream.journal.bytes(), firstSequence(stream), stream.committed_barrier, stream.journal.sealed);
+            consumer.consume(reader) catch |err| {
                 consumer_failed = true;
                 return err;
             };
@@ -1234,17 +1286,17 @@ pub const LinuxFileAdapter = struct {
             }
             const name = try segmentName(identity, entry.segment_index);
             const length = try readInto(self.dir, io, name.slice(), &self.scratch);
-            try verifyManifestPrefix(self.scratch[0..length], entry);
             stream.segment_index = entry.segment_index;
             stream.committed_barrier = entry.committed_barrier;
             // The manifest authenticates its prefix; a later physical suffix is
             // still evidence and must reach Owner quarantine without promotion.
-            try rebuildJournal(stream, self.scratch[0..if (pinned) entry.byte_len else length]);
+            if (length < entry.byte_len) return error.ManifestConflict;
+            try rebuildJournal(stream, self.scratch[0..if (pinned) entry.byte_len else length], entry);
         }
         return stream;
     }
 
-    fn readArchive(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, root: [32]u8) !ArchiveReceipt {
+    fn readArchive(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, root: Checksum) !ArchiveReceipt {
         const name = try archiveName(root);
         var page: [archive_page_len]u8 = undefined;
         const len = try readInto(self.dir, io, name.slice(), &page);
@@ -1271,7 +1323,7 @@ pub const LinuxFileAdapter = struct {
             return err;
         };
         if (stream.journal.last_sequence == std.math.maxInt(u64)) return error.SequenceExhausted;
-        stream.journal.append(request.record) catch |err| {
+        stream.append(request.record) catch |err| {
             self.gate = .closed;
             return err;
         };
@@ -1310,7 +1362,7 @@ pub const LinuxFileAdapter = struct {
             self.gate = .closed;
             return err;
         };
-        stream.journal.seal() catch |err| {
+        stream.seal() catch |err| {
             self.gate = .closed;
             return err;
         };
@@ -1342,25 +1394,25 @@ pub const LinuxFileAdapter = struct {
         const next_sequence = try std.math.add(u64, stream.journal.last_sequence, 1);
         // A recovered seal can extend the manifest prefix without adding records.
         var archived_entry = entry.*;
-        archived_entry.byte_len = @intCast(stream.journal.bytes().len);
-        archived_entry.digest = digest(stream.journal.bytes());
+        stream.describe(&archived_entry);
         const page = archivePage(archived_entry);
-        _ = try receiptFromPage(&page, digest(&page));
-        const page_name = try archiveName(digest(&page));
+        const root = physicalChecksum(&page);
+        if (std.mem.allEqual(u8, &root, 0)) return error.ArchiveRootConflict;
+        _ = try decodeArchivePage(&page, root);
+        const page_name = try archiveName(root);
         writeAtomicFile(self.dir, io, page_name.slice(), &page, true) catch |err| {
             self.gate = .closed;
             return err;
         };
         try self.failAt(.archive_sync);
         const forward = try archiveIndexName(identity, stream.segment_index);
-        const root = digest(&page);
         try writeAtomicFile(self.dir, io, forward.slice(), &root, true);
         const old_entry = entry.*;
-        entry.archive_root = digest(&page);
+        entry.archive_root = root;
         entry.archived_barrier = stream.journal.last_sequence;
         entry.segment_index = next_index;
         stream.segment_index = next_index;
-        stream.journal = journal.Journal.initAt(next_sequence);
+        stream.start(next_sequence);
         self.persistSegment(io, stream) catch |err| {
             entry.* = old_entry;
             self.gate = .closed;
@@ -1390,7 +1442,7 @@ pub const LinuxFileAdapter = struct {
         const entry = try findManifest(&self.manifest, identity, stream.segment_index, false);
         if (barrier != stream.committed_barrier) return error.SnapshotBarrierNotCommitted;
         if (entry.snapshot_barrier == barrier) {
-            if (!std.mem.eql(u8, &entry.snapshot_digest, &digest(bytes))) return error.SnapshotIdentityConflict;
+            if (!std.mem.eql(u8, &entry.snapshot_digest, &physicalChecksum(bytes))) return error.SnapshotIdentityConflict;
             if (!try self.loadSnapshotObject(io, identity, streamIndex(&self.streams, stream), barrier, entry.snapshot_digest)) return error.SnapshotObjectUnavailable;
             return;
         }
@@ -1402,10 +1454,9 @@ pub const LinuxFileAdapter = struct {
         put(u64, &header, 16, identity.id);
         put(u64, &header, 24, barrier);
         put(u32, &header, 32, @intCast(bytes.len));
-        put(u32, &header, 36, Crc32c.hash(bytes));
-        const snapshot_digest = digest(bytes);
-        @memcpy(header[40..72], &snapshot_digest);
-        put(u32, &header, 72, Crc32c.hash(header[0..72]));
+        const snapshot_digest = physicalChecksum(bytes);
+        @memcpy(header[40..48], &snapshot_digest);
+        put(u32, &header, 48, Crc32c.hash(header[0..48]));
         const name = try snapshotObjectName(identity, barrier, snapshot_digest);
         var temp_name: [176]u8 = undefined;
         const temp = try std.fmt.bufPrint(&temp_name, "{s}.tmp", .{name.slice()});
@@ -1446,7 +1497,7 @@ pub const LinuxFileAdapter = struct {
         self.snapshot_barriers[index] = barrier;
         try self.failAt(.reclaim);
         const obsolete_barriers = [_]u64{ old_entry.snapshot_barrier, old_entry.previous_snapshot_barrier };
-        const obsolete_digests = [_][32]u8{ old_entry.snapshot_digest, old_entry.previous_snapshot_digest };
+        const obsolete_digests = [_]Checksum{ old_entry.snapshot_digest, old_entry.previous_snapshot_digest };
         for (obsolete_barriers, obsolete_digests) |old_barrier, old_digest| {
             if (old_barrier == 0 or old_barrier == barrier or old_barrier == entry.previous_snapshot_barrier) continue;
             const obsolete = try snapshotObjectName(identity, old_barrier, old_digest);
@@ -1484,16 +1535,6 @@ pub const LinuxFileAdapter = struct {
             self.gate = .closed;
             return emptyRecovery(self.gate);
         };
-        if (entry.segment_index != 0) {
-            const receipt = self.readArchive(io, identity, entry.archive_root) catch {
-                self.gate = .closed;
-                return emptyRecovery(self.gate);
-            };
-            self.verifyArchivePayload(io, receipt) catch {
-                self.gate = .closed;
-                return emptyRecovery(self.gate);
-            };
-        }
         var snapshot_ok = self.loadSnapshot(io, identity, stream, index) catch false;
         if (!snapshot_ok and entry.previous_snapshot_barrier != 0)
             snapshot_ok = self.loadSnapshotObject(io, identity, index, entry.previous_snapshot_barrier, entry.previous_snapshot_digest) catch false;
@@ -1504,6 +1545,16 @@ pub const LinuxFileAdapter = struct {
         const barrier = self.snapshot_barriers[index];
         var archives: [2][]const u8 = .{ &.{}, &.{} };
         var count: u8 = 0;
+        if (entry.segment_index != 0 and snapshotTailIsContinuous(stream, barrier)) {
+            const receipt = self.readArchive(io, identity, entry.archive_root) catch {
+                self.gate = .closed;
+                return emptyRecovery(self.gate);
+            };
+            self.verifyArchivePayload(io, receipt) catch {
+                self.gate = .closed;
+                return emptyRecovery(self.gate);
+            };
+        }
         if (!snapshotTailIsContinuous(stream, barrier)) {
             var root = entry.archive_root;
             var end_sequence = firstSequence(stream) - 1;
@@ -1514,7 +1565,6 @@ pub const LinuxFileAdapter = struct {
                     return error.ArchiveRootConflict;
                 try self.verifyArchivePayload(io, receipt);
                 const bytes = self.scratch[0..receipt.latest_byte_len];
-                try verifySegmentMetadata(bytes, receipt);
                 @memcpy(self.fallback_archives[count][0..bytes.len], bytes);
                 archives[count] = self.fallback_archives[count][0..bytes.len];
                 count += 1;
@@ -1544,7 +1594,7 @@ pub const LinuxFileAdapter = struct {
         return receipt;
     }
 
-    fn verifyArchiveReceiptImpl(context: *anyopaque, io: std.Io, identity: StreamIdentity, barrier: u64, root: [32]u8) anyerror!bool {
+    fn verifyArchiveReceiptImpl(context: *anyopaque, io: std.Io, identity: StreamIdentity, barrier: u64, root: Checksum) anyerror!bool {
         const self: *LinuxFileAdapter = @ptrCast(@alignCast(context));
         errdefer self.gate = .closed;
         const stream = try self.loadStream(io, identity, false);
@@ -1588,7 +1638,7 @@ pub const LinuxFileAdapter = struct {
         while (last > after and count != 0) : (count -= 1) {
             const receipt = try self.readArchive(io, identity, root);
             const index = try archiveIndexName(identity, count - 1);
-            var indexed_root: [32]u8 = undefined;
+            var indexed_root: Checksum = undefined;
             if (try readInto(self.dir, io, index.slice(), &indexed_root) != root.len or
                 !std.mem.eql(u8, &indexed_root, &root) or receipt.segment_count != count or receipt.covered_last != last)
                 return error.ArchiveRootConflict;
@@ -1603,7 +1653,7 @@ pub const LinuxFileAdapter = struct {
             root = receipt.previous_root;
             last = receipt.latest_first_sequence - 1;
         }
-        if (count == 0 and (last != 0 or !std.mem.eql(u8, &root, &@as([32]u8, @splat(0)))))
+        if (count == 0 and (last != 0 or !std.mem.eql(u8, &root, &@as(Checksum, @splat(0)))))
             return error.ArchiveRootConflict;
         var tail: ?std.Io.File = null;
         errdefer if (tail) |file| file.close(io);
@@ -1663,29 +1713,27 @@ pub const LinuxFileAdapter = struct {
         }
         if (!std.mem.eql(u8, &previous, &active.archive_root)) return error.ArchiveRootConflict;
         const include_active = stream.journal.records != 0 and stream.journal.last_sequence > barrier;
+        const active_bytes = stream.journal.bytes();
         if (include_active) {
             if (stream.journal.last_sequence != stream.committed_barrier) return error.UncommittedReplaySegment;
-            total = try std.math.add(usize, total, stream.journal.bytes().len);
+            total = try std.math.add(usize, total, active_bytes.len);
         }
         if (total > byte_budget) return error.ReplayByteBudgetExceeded;
         for (first_index..stream.segment_index) |index| {
             const receipt = try self.readArchiveIndex(io, identity, @intCast(index));
-            try self.verifyArchivePayload(io, receipt);
-            const bytes = self.scratch[0..receipt.latest_byte_len];
-            // A private replay callback can write another stream through this
-            // same Store, whose loadStream uses the ordinary read scratch.
-            @memcpy(self.replay_scratch[0..bytes.len], bytes);
-            consumer.consume(self.replay_scratch[0..bytes.len]) catch |err| {
+            // Keep the validated bytes live if the consumer writes another stream.
+            const reader = try readArchivePayload(self.dir, io, receipt, &self.replay_scratch);
+            consumer.consume(reader) catch |err| {
                 consumer_failed = true;
                 return err;
             };
         }
         if (include_active) {
             if (firstSequence(stream) != try std.math.add(u64, previous_barrier, 1)) return error.ArchiveRootConflict;
-            _ = try verifyJournal(stream);
-            const bytes = stream.journal.bytes();
-            @memcpy(self.replay_scratch[0..bytes.len], bytes);
-            consumer.consume(self.replay_scratch[0..bytes.len]) catch |err| {
+            const bytes = self.replay_scratch[0..active_bytes.len];
+            @memcpy(bytes, active_bytes);
+            const reader = try verifyRecords(bytes, firstSequence(stream), stream.committed_barrier, stream.journal.sealed);
+            consumer.consume(reader) catch |err| {
                 consumer_failed = true;
                 return err;
             };
@@ -1694,7 +1742,7 @@ pub const LinuxFileAdapter = struct {
 
     fn readArchiveIndex(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, index: u32) !ArchiveReceipt {
         const forward = try archiveIndexName(identity, index);
-        var root: [32]u8 = undefined;
+        var root: Checksum = undefined;
         if (try readInto(self.dir, io, forward.slice(), &root) != root.len) return error.ArchiveRootConflict;
         const receipt = try self.readArchive(io, identity, root);
         if (receipt.segment_count != @as(u64, index) + 1) return error.ArchiveRootConflict;
@@ -1880,12 +1928,7 @@ pub const LinuxFileAdapter = struct {
         // durable before publishing the manifest that authenticates it.
         try writeAtomicFile(self.dir, io, name.slice(), stream.journal.bytes(), true);
         const entry = try findManifest(&self.manifest, identity, stream.segment_index, true);
-        entry.records = @intCast(stream.journal.records);
-        entry.first_sequence = if (stream.journal.records == 0) stream.journal.last_sequence + 1 else stream.journal.last_sequence - stream.journal.records + 1;
-        entry.last_sequence = stream.journal.last_sequence;
-        entry.committed_barrier = stream.committed_barrier;
-        entry.byte_len = @intCast(stream.journal.bytes().len);
-        entry.digest = digest(stream.journal.bytes());
+        stream.describe(entry);
         try self.writeManifest(io);
     }
 
@@ -1930,17 +1973,17 @@ pub const LinuxFileAdapter = struct {
         return self.loadSnapshotObject(io, identity, index, entry.snapshot_barrier, entry.snapshot_digest);
     }
 
-    fn loadSnapshotObject(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, index: usize, barrier: u64, expected_digest: [32]u8) !bool {
+    fn loadSnapshotObject(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, index: usize, barrier: u64, expected_digest: Checksum) !bool {
         const name = try snapshotObjectName(identity, barrier, expected_digest);
         var bytes: [snapshot_header_len + max_snapshot_bytes]u8 = undefined;
         const len = readInto(self.dir, io, name.slice(), &bytes) catch |err| switch (err) {
             error.FileNotFound => return false,
             else => return err,
         };
-        if (len < snapshot_header_len or get(u32, &bytes, 0) != snapshot_magic or get(u16, &bytes, 4) != format_schema or get(u16, &bytes, 6) != snapshot_header_len or bytes[8] > @intFromEnum(StreamDomain.control) or @as(StreamDomain, @enumFromInt(bytes[8])) != identity.domain or get(u64, &bytes, 16) != identity.id or get(u64, &bytes, 24) == 0 or get(u32, &bytes, 32) != len - snapshot_header_len or get(u32, &bytes, 36) != Crc32c.hash(bytes[snapshot_header_len..len]) or get(u32, &bytes, 72) != Crc32c.hash(bytes[0..72])) return false;
+        if (len < snapshot_header_len or get(u32, &bytes, 0) != snapshot_magic or get(u16, &bytes, 4) != format_schema or get(u16, &bytes, 6) != snapshot_header_len or bytes[8] > @intFromEnum(StreamDomain.control) or @as(StreamDomain, @enumFromInt(bytes[8])) != identity.domain or get(u64, &bytes, 16) != identity.id or get(u64, &bytes, 24) == 0 or get(u32, &bytes, 32) != len - snapshot_header_len or get(u32, &bytes, 36) != 0 or get(u32, &bytes, 48) != Crc32c.hash(bytes[0..48])) return false;
         const payload = bytes[snapshot_header_len..len];
-        const expected = digest(payload);
-        if (!std.mem.eql(u8, &expected, bytes[40..72]) or !std.mem.eql(u8, &expected, &expected_digest) or get(u64, &bytes, 24) != barrier) return false;
+        const expected = physicalChecksum(payload);
+        if (!std.mem.eql(u8, &expected, bytes[40..48]) or !std.mem.eql(u8, &expected, &expected_digest) or get(u64, &bytes, 24) != barrier) return false;
         try snapshotCachePut(&self.snapshots[index], &self.large_snapshots[index], std.heap.page_allocator, payload);
         self.snapshot_lens[index] = payload.len;
         self.snapshot_barriers[index] = get(u64, &bytes, 24);
@@ -1964,34 +2007,59 @@ fn archiveIndexName(identity: StreamIdentity, index: u32) !FileName {
     return result;
 }
 
-fn archiveName(root: [32]u8) !FileName {
+fn archiveName(root: Checksum) !FileName {
     var result: FileName = .{};
     result.len = (try std.fmt.bufPrint(&result.bytes, "archive-{s}.bin", .{std.fmt.bytesToHex(root, .lower)})).len;
     return result;
 }
 
-fn snapshotObjectName(identity: StreamIdentity, barrier: u64, root: [32]u8) !FileName {
+fn snapshotObjectName(identity: StreamIdentity, barrier: u64, root: Checksum) !FileName {
     var result: FileName = .{};
     result.len = (try std.fmt.bufPrint(&result.bytes, "snapshot-{d}-{d}-{d}-{s}.bin", .{ @intFromEnum(identity.domain), identity.id, barrier, std.fmt.bytesToHex(root, .lower) })).len;
     return result;
 }
 
-fn rebuildJournal(stream: *Stream, bytes: []const u8) !void {
+fn rebuildJournal(stream: *Stream, bytes: []const u8, entry: ManifestEntry) !void {
     var reader = try journal.Reader.init(bytes);
-    stream.journal = journal.Journal.initAt(reader.next_sequence);
-    while (true) switch (try reader.next()) {
-        .record => |record| {
-            try requireCurrentJournalSchema(record);
-            try stream.journal.append(record);
-        },
-        .end => |status| {
-            if (status == .clean) try stream.journal.seal();
-            break;
-        },
-    };
-    if (reader.offset != bytes.len) return error.InvalidPhysicalTail;
-    @memcpy(stream.journal.storage[0..bytes.len], bytes);
-    stream.journal.len = bytes.len;
+    if (reader.next_sequence != entry.first_sequence) return error.ManifestConflict;
+    stream.hasher = .init(0);
+    stream.hashThrough(bytes[0..reader.offset], 0);
+    stream.header = stream.written;
+    var manifest_verified = false;
+    var committed_verified = entry.committed.len == reader.offset and
+        std.mem.eql(u8, &entry.committed.checksum, &stream.written.checksum) and
+        entry.committed_barrier == reader.last_sequence;
+    while (true) {
+        if (reader.offset == entry.byte_len and stream.written.len == reader.offset) {
+            if (reader.records != entry.records or reader.last_sequence != entry.last_sequence or
+                !std.mem.eql(u8, &stream.written.checksum, &entry.digest)) return error.ManifestConflict;
+            manifest_verified = true;
+        }
+        const next = try reader.next();
+        if (next == .record) try requireCurrentJournalSchema(next.record);
+        if (reader.offset == entry.committed.len or reader.offset == entry.byte_len or
+            reader.last_sequence > entry.committed_barrier or next == .end)
+        {
+            if (reader.offset != stream.written.len) stream.hashThrough(bytes[0..reader.offset], stream.written.len);
+        }
+        if (reader.offset == entry.committed.len and reader.last_sequence == entry.committed_barrier and
+            std.mem.eql(u8, &entry.committed.checksum, &stream.written.checksum)) committed_verified = true;
+        switch (next) {
+            .record => |record| {
+                if (record.sequence >= entry.committed_barrier) stream.prefixes[reader.records - 1] = stream.written;
+            },
+            .end => |status| {
+                if (reader.offset != bytes.len) return error.InvalidPhysicalTail;
+                if (!manifest_verified and (reader.offset != entry.byte_len or reader.records != entry.records or
+                    reader.last_sequence != entry.last_sequence or !std.mem.eql(u8, &stream.written.checksum, &entry.digest)))
+                    return error.ManifestConflict;
+                if (!committed_verified) return error.ManifestConflict;
+                stream.journal = .{ .len = bytes.len, .records = reader.records, .last_sequence = reader.last_sequence, .sealed = status == .clean };
+                @memcpy(stream.journal.storage[0..bytes.len], bytes);
+                return;
+            },
+        }
+    }
 }
 
 fn readInto(dir: std.Io.Dir, io: std.Io, name: []const u8, destination: []u8) !usize {
@@ -2697,9 +2765,9 @@ test "memory journal rotation counts retained business history in the shared arc
 
 const CountSegments = struct {
     records: u64 = 0,
-    fn consume(ptr: *anyopaque, bytes: []const u8) !void {
+    fn consume(ptr: *anyopaque, segment_reader: journal.Reader) !void {
         const self: *CountSegments = @ptrCast(@alignCast(ptr));
-        var reader = try journal.Reader.init(bytes);
+        var reader = segment_reader;
         while (true) switch (try reader.next()) {
             .record => |record| {
                 try std.testing.expectEqual(self.records + 1, record.sequence);
@@ -2717,7 +2785,7 @@ test "checkpoint store local file 100 rotations retain audit and two snapshot ge
     const stream: StreamIdentity = .{ .domain = .decision_log, .id = 900 };
     var adapter: LinuxFileAdapter = .{ .dir = temp.dir };
     const store = adapter.interface();
-    var first_root: [32]u8 = undefined;
+    var first_root: Checksum = undefined;
     for (1..101) |sequence| {
         try appendCheckpointRecord(store, io, stream, sequence);
         try store.commit(io, stream, sequence);
@@ -2772,7 +2840,7 @@ test "checkpoint store shared seven streams reclaim active metadata and replay m
         used += 1;
     };
     try std.testing.expectEqual(@as(usize, 7), used);
-    std.debug.print("store_layout: stream_cache={d}, memory_adapter={d}, file_adapter={d}, manifest_bound={d}, archived_descriptor={d}, snapshot_bound={d}\n", .{ @sizeOf(Stream), @sizeOf(MemoryAdapter), @sizeOf(LinuxFileAdapter), manifest_header_len + max_manifest_entries * manifest_entry_len, archive_page_len + 32, max_snapshot_bytes });
+    std.debug.print("store_layout: stream_cache={d}, memory_adapter={d}, file_adapter={d}, manifest_bound={d}, archived_descriptor={d}, snapshot_bound={d}\n", .{ @sizeOf(Stream), @sizeOf(MemoryAdapter), @sizeOf(LinuxFileAdapter), manifest_header_len + max_manifest_entries * manifest_entry_len, archive_page_len + @sizeOf(Checksum), max_snapshot_bytes });
     try std.testing.expect(@sizeOf(Stream) < 256 * 1024);
     try std.testing.expect(manifest_header_len + max_manifest_entries * manifest_entry_len < 16 * 1024 * 1024);
     for (0..7) |id| {
@@ -2866,7 +2934,7 @@ test "advisory append preserves committed multi stream manifest roots at publica
         defer file.deinit();
         const store = file.interface();
         const streams = [_]StreamIdentity{ .{ .domain = .decision_log, .id = 906 }, .{ .domain = .raw_ingress, .id = 907 } };
-        var roots: [2][32]u8 = undefined;
+        var roots: [2]Checksum = undefined;
         for (streams, 0..) |stream, index| {
             try appendCheckpointRecord(store, io, stream, 1);
             try store.commit(io, stream, 1);
@@ -3020,7 +3088,7 @@ test "checkpoint store snapshot reclaim commits references before obsolete objec
             try store.rotate(io, stream);
         }
     }
-    const first_name = try snapshotObjectName(stream, 1, digest(&.{1}));
+    const first_name = try snapshotObjectName(stream, 1, physicalChecksum(&.{1}));
     var old_file = try temp.dir.openFile(io, first_name.slice(), .{});
     old_file.close(io);
     var reopened: LinuxFileAdapter = .{ .dir = temp.dir };
@@ -3029,7 +3097,7 @@ test "checkpoint store snapshot reclaim commits references before obsolete objec
     try std.testing.expectEqual(@as(u64, 3), recovered.snapshot_barrier);
     const entry = try findManifest(&reopened.manifest, stream, recovered.segment_index, false);
     try std.testing.expectEqual(@as(u64, 2), entry.previous_snapshot_barrier);
-    const latest_name = try snapshotObjectName(stream, 3, digest(&.{3}));
+    const latest_name = try snapshotObjectName(stream, 3, physicalChecksum(&.{3}));
     try writeFile(temp.dir, io, latest_name.slice(), &.{0}, true);
     var fallback: LinuxFileAdapter = .{ .dir = temp.dir };
     recovered = try fallback.interface().recover(io, stream);
@@ -3077,7 +3145,7 @@ fn checkVirginCommittedRecovery(store: Store, io: std.Io, stream: StreamIdentity
     try std.testing.expectEqual(@as(u64, 2), recovered.last_sequence);
     try std.testing.expectEqual(@as(usize, 0), recovered.snapshot.len);
     var count: CountSegments = .{};
-    try CountSegments.consume(&count, recovered.tail);
+    try CountSegments.consume(&count, try journal.Reader.init(recovered.tail));
     try std.testing.expectEqual(@as(u64, 2), count.records);
     try appendCheckpointRecord(store, io, stream, 3);
 }
@@ -3104,9 +3172,9 @@ const ReentrantSegmentCheck = struct {
     store: Store,
     io: std.Io,
     other_stream: StreamIdentity,
-    fn consume(ptr: *anyopaque, bytes: []const u8) !void {
+    fn consume(ptr: *anyopaque, segment_reader: journal.Reader) !void {
         const self: *ReentrantSegmentCheck = @ptrCast(@alignCast(ptr));
-        var reader = try journal.Reader.init(bytes);
+        var reader = segment_reader;
         try std.testing.expectEqual(@as(u64, 1), (try reader.next()).record.sequence);
         try appendCheckpointRecord(self.store, self.io, self.other_stream, 4);
         try std.testing.expectEqual(@as(u64, 2), (try reader.next()).record.sequence);
@@ -3204,7 +3272,7 @@ test "checkpoint store rejects unknown journal schema despite valid frame manife
     const resident = try findStream(&memory.streams, stream, false);
     replaceCurrentRecordSchema(resident);
     const entry = try findManifest(&memory.manifest, stream, 1, false);
-    entry.digest = digest(resident.journal.bytes());
+    entry.digest = physicalChecksum(resident.journal.bytes());
     const unknown = try memory.interface().recover(undefined, stream);
     try std.testing.expectEqual(RecoveryStatus.recovery_only, unknown.status);
     try std.testing.expectEqual(GateState.closed, unknown.gate);
@@ -3240,7 +3308,7 @@ test "checkpoint store publishes after fallback while preserving two valid gener
             try store.rotate(store_io, stream);
         }
         if (adapter_index == 0) memory.snapshots[0][0] ^= 1 else {
-            const name = try snapshotObjectName(stream, 2, digest(&.{2}));
+            const name = try snapshotObjectName(stream, 2, physicalChecksum(&.{2}));
             try writeFile(temp.dir, io, name.slice(), &.{0}, true);
         }
         try std.testing.expectEqual(@as(u64, 1), (try store.recover(store_io, stream)).snapshot_barrier);
@@ -3252,7 +3320,7 @@ test "checkpoint store publishes after fallback while preserving two valid gener
         try appendCheckpointRecord(store, store_io, stream, 4);
         try store.commit(store_io, stream, 4);
         if (adapter_index == 0) memory.snapshots[0][0] ^= 1 else {
-            const name = try snapshotObjectName(stream, 3, digest(&.{3}));
+            const name = try snapshotObjectName(stream, 3, physicalChecksum(&.{3}));
             try writeFile(temp.dir, io, name.slice(), &.{0}, true);
         }
         const fallback = try store.recover(store_io, stream);
@@ -3260,7 +3328,7 @@ test "checkpoint store publishes after fallback while preserving two valid gener
         try std.testing.expectEqual(@as(u64, 1), fallback.snapshot_barrier);
         try std.testing.expectEqual(@as(u8, 3), fallback.tail_count);
         var count: CountSegments = .{ .records = 1 };
-        for (fallback.tail_segments[0..fallback.tail_count]) |segment| try CountSegments.consume(&count, segment);
+        for (fallback.tail_segments[0..fallback.tail_count]) |segment| try CountSegments.consume(&count, try journal.Reader.init(segment));
         try std.testing.expectEqual(@as(u64, 4), count.records);
     }
 }
@@ -3426,7 +3494,7 @@ test "physical crash suffix file boundaries reject damage and retain seal rotati
             .partial, .corrupt, .after_footer, .prefix_damage, .gap => try writeFile(temp.dir, io, name.slice(), file.scratch[0..len], true),
             else => {},
         }
-        const segment_before = digest(file.scratch[0..len]);
+        const segment_before = physicalChecksum(file.scratch[0..len]);
         const manifest_len = try readInto(temp.dir, io, "manifest.bin", &file.scratch);
         const manifest_before = digest(file.scratch[0..manifest_len]);
         const reopened = try allocator.create(LinuxFileAdapter);
@@ -3451,7 +3519,7 @@ test "physical crash suffix file boundaries reject damage and retain seal rotati
         }
         const after_len = try readInto(temp.dir, io, name.slice(), &file.scratch);
         try std.testing.expectEqual(len, after_len);
-        try std.testing.expectEqualSlices(u8, &segment_before, &digest(file.scratch[0..after_len]));
+        try std.testing.expectEqualSlices(u8, &segment_before, &physicalChecksum(file.scratch[0..after_len]));
         const after_manifest_len = try readInto(temp.dir, io, "manifest.bin", &file.scratch);
         try std.testing.expectEqualSlices(u8, &manifest_before, &digest(file.scratch[0..after_manifest_len]));
         if (case == .seal_publish) {

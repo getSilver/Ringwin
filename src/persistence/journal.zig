@@ -159,6 +159,7 @@ pub const Reader = struct {
     last_sequence: u64 = 0,
     next_sequence: u64,
     done: bool = false,
+    verified: bool = false,
 
     pub fn init(bytes: []const u8) !Reader {
         if (bytes.len < segment_header_len) return error.TruncatedSegmentHeader;
@@ -174,6 +175,18 @@ pub const Reader = struct {
             .bytes = bytes,
             .next_sequence = first_sequence,
             .last_sequence = first_sequence - 1,
+        };
+    }
+
+    /// Reuse a complete scan over the same immutable bytes.
+    pub fn rewindVerified(self: Reader) Reader {
+        std.debug.assert(self.done and self.offset == self.bytes.len);
+        const first_sequence = get(u64, self.bytes, 24);
+        return .{
+            .bytes = self.bytes,
+            .next_sequence = first_sequence,
+            .last_sequence = first_sequence - 1,
+            .verified = true,
         };
     }
 
@@ -194,7 +207,7 @@ pub const Reader = struct {
             if (get(u32, footer, 4) != footer_len or
                 get(u64, footer, 8) != self.records or
                 get(u64, footer, 16) != self.last_sequence or
-                get(u32, footer, 28) != Crc32c.hash(footer[0..28]))
+                (!self.verified and get(u32, footer, 28) != Crc32c.hash(footer[0..28])))
                 return error.InvalidFooter;
             self.offset += footer_len;
             self.done = true;
@@ -214,14 +227,14 @@ pub const Reader = struct {
             self.done = true;
             return .{ .end = .truncated_tail };
         }
-        if (get(u32, header, 68) != Crc32c.hash(header[0..68]))
+        if (!self.verified and get(u32, header, 68) != Crc32c.hash(header[0..68]))
             return error.InvalidHeaderChecksum;
 
         const sequence = get(u64, header, 16);
         if (sequence != self.next_sequence) return error.SequenceGap;
         const encoded = self.bytes[self.offset..][0..encoded_len];
         const payload = encoded[record_header_len..];
-        if (get(u32, header, 64) != Crc32c.hash(payload))
+        if (!self.verified and get(u32, header, 64) != Crc32c.hash(payload))
             return error.InvalidPayloadChecksum;
 
         const record: Record = .{

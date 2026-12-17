@@ -3045,7 +3045,7 @@ test "Gateway economic history binds committed adjacent roots without retiring d
     const allocator = std.testing.allocator;
     const shard = try gatewaySelectionHeapFixture();
     defer allocator.destroy(shard);
-    shard.checkpoint = try shard.checkpointReceipt(981, 1, history.hash("gateway checkpoint"));
+    shard.checkpoint = try shard.checkpointReceipt(981, 1, @import("../persistence/physical_checksum.zig").hash("gateway checkpoint"));
     const memory = try allocator.create(durable.MemoryAdapter);
     defer allocator.destroy(memory);
     memory.* = .initWithAllocator(allocator);

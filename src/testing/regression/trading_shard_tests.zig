@@ -296,7 +296,6 @@ test "checkpoint maintenance carries ordered inputs and live authority through o
     const command = run.shard.oms.emitted()[0];
     const snapshot_storage = try allocator.alloc(u8, @import("../../persistence/durable_store.zig").max_snapshot_bytes);
     defer allocator.free(snapshot_storage);
-    var archive_root: [32]u8 = @splat(0);
     var max_snapshot_bytes: usize = 0;
     var max_pins: usize = 0;
     for (0..100) |round| {
@@ -305,7 +304,7 @@ test "checkpoint maintenance carries ordered inputs and live authority through o
         const barrier = run.shard.authoritativeBarrier();
         const snapshot = try run.shard.snapshot(&run.decision_journal, barrier, snapshot_storage);
         max_snapshot_bytes = @max(max_snapshot_bytes, snapshot.len);
-        std.crypto.hash.sha2.Sha256.hash(run.decision_journal.bytes(), &archive_root, .{});
+        const archive_root = @import("../../persistence/physical_checksum.zig").hash(run.decision_journal.bytes());
         const receipt = try run.shard.checkpointReceipt(1, round + 1, archive_root);
         if (round == 0) {
             const before = run.shard.canonicalStateDigest();

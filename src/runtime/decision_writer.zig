@@ -60,14 +60,14 @@ pub const max_order_query_handoff_bytes = @max(
 );
 
 pub const PrivateRecoveryBoundary = struct {
-    schema: u16 = 1,
+    schema: u16 = 2,
     decision_stream: u64,
     decision_barrier: u64,
     core_digest: [32]u8,
     raw_stream: durable.StreamIdentity,
     raw_sequence: u64,
     raw_digest: [32]u8,
-    raw_archive_root: [32]u8,
+    raw_archive_root: durable.Checksum,
     adapter_session: u64,
     canonical_stream: u128,
     canonical_sequence: u64,
@@ -80,10 +80,10 @@ pub const PrivateCheckpointView = struct {
     seed: []const u8 = &.{},
 };
 
-const private_bundle_magic = "RWPRV001";
+const private_bundle_magic = "RWPRV002";
 
 fn validatePrivateBoundary(boundary: PrivateRecoveryBoundary) !void {
-    if (boundary.schema != 1 or boundary.decision_stream == 0 or boundary.decision_barrier == 0 or
+    if (boundary.schema != 2 or boundary.decision_stream == 0 or boundary.decision_barrier == 0 or
         boundary.raw_stream.domain != .raw_ingress or boundary.raw_stream.id == 0 or boundary.raw_sequence == 0 or
         boundary.adapter_session == 0 or boundary.canonical_stream == 0 or boundary.canonical_sequence == 0 or
         boundary.canonical_stream != @as(u128, boundary.adapter_session) or boundary.canonical_sequence == std.math.maxInt(u64) or boundary.raw_sequence == std.math.maxInt(u64) or
@@ -92,6 +92,7 @@ fn validatePrivateBoundary(boundary: PrivateRecoveryBoundary) !void {
 }
 
 pub fn privateCheckpointView(encoded: []const u8) !PrivateCheckpointView {
+    if (std.mem.startsWith(u8, encoded, "RWPRV001")) return error.InvalidPrivateResumeCheckpoint;
     if (!std.mem.startsWith(u8, encoded, private_bundle_magic)) return .{ .core_snapshot = encoded };
     if (encoded.len < 20) return error.InvalidPrivateResumeCheckpoint;
     const metadata_len = std.mem.readInt(u32, encoded[8..12], .little);
@@ -328,8 +329,8 @@ pub const Owner = struct {
         recovered_shard.recovery_admission_pending = true;
         const next_sequence = std.math.add(u64, recovered.committed_barrier, 1) catch return error.DecisionLogUnavailable;
         var recovered_journal = journal.Journal.initAt(next_sequence);
-        const physical_active = if (recovered.active_segment.len != 0) recovered.active_segment else recovered.tail;
-        const active_segment = if (physical_active.len != 0) durable.committedJournalPrefix(physical_active, recovered.committed_barrier) catch return error.DecisionLogUnavailable else physical_active;
+        const physical_active = recovered.active_segment;
+        const active_segment = recovered.committed_active_segment;
         if (active_segment.len != 0) {
             var reader = journal.Reader.init(active_segment) catch return error.DecisionLogUnavailable;
             recovered_journal = journal.Journal.initAt(reader.next_sequence);
@@ -982,7 +983,7 @@ pub const Owner = struct {
         errdefer self.closeAdmission();
         try validatePrivateBoundary(boundary);
         if (!self.ready or self.closed or self.checkpoint_pending or seed.len == 0 or seed.len > self.private_resume.len or
-            boundary.schema != 1 or boundary.decision_stream != self.stream.id or
+            boundary.schema != 2 or boundary.decision_stream != self.stream.id or
             boundary.decision_barrier != self.shard.authoritativeBarrier() or
             !std.mem.eql(u8, &boundary.core_digest, &self.shard.canonicalStateDigest()))
             return error.PrivateRecoveryBoundaryUnavailable;
@@ -1069,8 +1070,7 @@ pub const Owner = struct {
         }
         try self.store.rotate(self.io, self.stream);
         const archive = try self.store.archiveReceipt(self.io, self.stream);
-        var payload_digest: [32]u8 = undefined;
-        std.crypto.hash.sha2.Sha256.hash(sealed.bytes(), &payload_digest, .{});
+        const payload_digest = durable.physicalChecksum(sealed.bytes());
         if (!std.meta.eql(archive.stream, self.stream) or archive.covered_first != 1 or archive.covered_last != barrier or
             archive.segment_count != generation or archive.latest_first_sequence != barrier - sealed.records + 1 or
             archive.latest_last_sequence != barrier or archive.latest_byte_len != sealed.bytes().len or
@@ -1434,15 +1434,15 @@ pub const Owner = struct {
             barrier: u64,
             digest: ?[32]u8 = null,
 
-            fn segment(context: *anyopaque, bytes: []const u8) !void {
+            fn segment(context: *anyopaque, segment_reader: journal.Reader) !void {
                 const search: *@This() = @ptrCast(@alignCast(context));
-                var reader = try journal.Reader.init(bytes);
+                var reader = segment_reader;
                 while (true) {
                     switch (try reader.next()) {
                         .end => return,
                         .record => |record| if (record.sequence == search.barrier) {
                             var result: [32]u8 = undefined;
-                            std.crypto.hash.sha2.Sha256.hash(bytes[0..reader.offset], &result, .{});
+                            std.crypto.hash.sha2.Sha256.hash(reader.bytes[0..reader.offset], &result, .{});
                             search.digest = result;
                             return error.CommittedRecordFound;
                         },
@@ -1491,9 +1491,9 @@ pub const Owner = struct {
             buffer: []u8,
             result: ?journal.Record = null,
 
-            fn segment(context: *anyopaque, bytes: []const u8) !void {
+            fn segment(context: *anyopaque, segment_reader: journal.Reader) !void {
                 const search: *@This() = @ptrCast(@alignCast(context));
-                var reader = try journal.Reader.init(bytes);
+                var reader = segment_reader;
                 while (true) switch (try reader.next()) {
                     .end => return,
                     .record => |record| {
@@ -1525,9 +1525,9 @@ pub const Owner = struct {
 const CommittedLiquidity = struct {
     books: [2]?LiveBook = @splat(null),
 
-    fn consume(context: *anyopaque, bytes: []const u8) !void {
+    fn consume(context: *anyopaque, segment_reader: journal.Reader) !void {
         const self: *CommittedLiquidity = @ptrCast(@alignCast(context));
-        var reader = try journal.Reader.init(bytes);
+        var reader = segment_reader;
         while (true) {
             const record = switch (try reader.next()) {
                 .end => return,

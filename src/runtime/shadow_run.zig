@@ -244,10 +244,10 @@ const OpeningEvidence = struct {
     opened: u8 = 0,
     funded: u8 = 0,
 
-    fn consume(context: *anyopaque, bytes: []const u8) !void {
+    fn consume(context: *anyopaque, segment_reader: journal.Reader) !void {
         const evidence: *OpeningEvidence = @ptrCast(@alignCast(context));
         const expected: u8 = (@as(u8, 1) << @intCast(evidence.run.accounts.len)) - 1;
-        var reader = try journal.Reader.init(bytes);
+        var reader = segment_reader;
         while (true) switch (try reader.next()) {
             .end => return,
             .record => |record| {

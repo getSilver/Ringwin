@@ -105,7 +105,7 @@ pub const ShardReport = struct {
     ledger_digest: [64]u8,
     ownership_digest: [64]u8,
     mapping_digest: [64]u8,
-    history_root: [64]u8,
+    history_root: [16]u8,
     history_generation: u64,
     reservation_atoms: i128,
     cash_atoms: i128,

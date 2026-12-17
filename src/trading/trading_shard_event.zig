@@ -157,7 +157,7 @@ pub const CheckpointReceipt = struct {
     previous_checkpoint_root: [32]u8,
     snapshot_digest: [32]u8,
     pinned_fact_root: [32]u8,
-    archive_root: [32]u8,
+    archive_root: @import("../persistence/physical_checksum.zig").Value,
     checkpoint_root: [32]u8,
 };
 

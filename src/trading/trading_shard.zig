@@ -1418,7 +1418,7 @@ pub const TradingShard = struct {
     pub fn checkpointArchiveBarrier(self: *const TradingShard) u64 {
         return if (self.checkpoint) |receipt| receipt.barrier else 0;
     }
-    pub fn checkpointArchiveRoot(self: *const TradingShard) [32]u8 {
+    pub fn checkpointArchiveRoot(self: *const TradingShard) @import("../persistence/physical_checksum.zig").Value {
         return if (self.checkpoint) |receipt| receipt.archive_root else @splat(0);
     }
 
@@ -1515,7 +1515,7 @@ pub const TradingShard = struct {
         target.pinned_root = target.pinnedDigest();
     }
 
-    pub fn checkpointReceipt(self: *const TradingShard, stream: u64, generation: u64, archive_root: [32]u8) !CheckpointReceipt {
+    pub fn checkpointReceipt(self: *const TradingShard, stream: u64, generation: u64, archive_root: @import("../persistence/physical_checksum.zig").Value) !CheckpointReceipt {
         try self.trace.validate();
         if (stream == 0 or self.trace.len == 0 or std.mem.allEqual(u8, &archive_root, 0) or
             generation != try std.math.add(u64, self.checkpointGeneration(), 1) or

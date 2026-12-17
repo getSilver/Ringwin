@@ -787,9 +787,9 @@ const Delivery = struct {
     suppress: bool,
     activation: ?lifecycle.Activation,
 
-    fn segment(context: *anyopaque, bytes: []const u8) !void {
+    fn segment(context: *anyopaque, segment_reader: journal.Reader) !void {
         const self: *Delivery = @ptrCast(@alignCast(context));
-        var reader = try journal.Reader.init(bytes);
+        var reader = segment_reader;
         if (try self.read(&reader)) return error.HostBatchPrepared;
     }
 
