@@ -248,7 +248,7 @@ pub const ReplayCursor = struct {
         if (self.index != 0) {
             self.index -= 1;
             const receipt = self.descriptors.items[self.index];
-            const reader = try readArchivePayload(self.adapter.dir, io, receipt, self.buffer);
+            const reader = try readArchivePayload(self.adapter.dir, io, receipt, self.buffer, self.through);
             self.payload_reads += 1;
             return reader;
         }
@@ -260,7 +260,7 @@ pub const ReplayCursor = struct {
         if (len != self.entry.byte_len or !std.mem.eql(u8, &physicalChecksum(bytes), &self.entry.digest))
             return error.ArchiveRootConflict;
         const prefix = bytes[0..self.entry.committed.len];
-        const reader = try verifyRecords(prefix, try std.math.add(u64, self.entry.archived_barrier, 1), self.entry.committed_barrier, false);
+        const reader = try verifyRecords(prefix, try std.math.add(u64, self.entry.archived_barrier, 1), self.entry.committed_barrier, false, self.through);
         self.payload_reads += 1;
         return reader;
     }
@@ -446,14 +446,14 @@ fn decodeArchivePage(bytes: []const u8, root: Checksum) !ArchiveReceipt {
     return .{ .stream = entry.identity, .covered_last = entry.last_sequence, .segment_count = @as(u64, entry.segment_index) + 1, .ordered_root = root, .latest_first_sequence = entry.first_sequence, .latest_last_sequence = entry.last_sequence, .latest_byte_len = entry.byte_len, .latest_payload_digest = entry.digest, .previous_root = previous };
 }
 
-fn readArchivePayload(dir: std.Io.Dir, io: std.Io, receipt: ArchiveReceipt, storage: []u8) !journal.Reader {
+fn readArchivePayload(dir: std.Io.Dir, io: std.Io, receipt: ArchiveReceipt, storage: []u8, through: u64) !journal.Reader {
     const index = std.math.cast(u32, receipt.segment_count - 1) orelse return error.ArchiveRootConflict;
     const name = try segmentName(receipt.stream, index);
     const len = try readInto(dir, io, name.slice(), storage);
     const bytes = storage[0..len];
     if (len != receipt.latest_byte_len or !std.mem.eql(u8, &physicalChecksum(bytes), &receipt.latest_payload_digest))
         return error.ArchiveRootConflict;
-    return verifySegmentMetadata(bytes, receipt);
+    return verifyRecords(bytes, receipt.latest_first_sequence, receipt.latest_last_sequence, true, through);
 }
 
 fn requireCurrentJournalSchema(record: journal.Record) !void {
@@ -461,18 +461,24 @@ fn requireCurrentJournalSchema(record: journal.Record) !void {
 }
 
 fn verifySegmentMetadata(bytes: []const u8, receipt: ArchiveReceipt) !journal.Reader {
-    return verifyRecords(bytes, receipt.latest_first_sequence, receipt.latest_last_sequence, true);
+    return verifyRecords(bytes, receipt.latest_first_sequence, receipt.latest_last_sequence, true, receipt.latest_last_sequence);
 }
 
-fn verifyRecords(bytes: []const u8, first: u64, last: u64, sealed: bool) !journal.Reader {
+fn verifyRecords(bytes: []const u8, first: u64, last: u64, sealed: bool, through: u64) !journal.Reader {
     var reader = try journal.Reader.init(bytes);
     if (reader.next_sequence != first) return error.ArchiveRootConflict;
+    var prefix_len = bytes.len;
     while (true) switch (try reader.next()) {
-        .record => |record| try requireCurrentJournalSchema(record),
+        .record => |record| {
+            try requireCurrentJournalSchema(record);
+            if (record.sequence == through and through < last) prefix_len = reader.offset;
+        },
         .end => |status| {
             if ((sealed and status != .clean) or reader.last_sequence != last or reader.offset != bytes.len)
                 return error.ArchiveRootConflict;
-            return reader.rewindVerified();
+            var replay = reader.rewindVerified();
+            replay.bytes = bytes[0..prefix_len];
+            return replay;
         },
     };
 }
@@ -901,11 +907,24 @@ pub const MemoryAdapter = struct {
             var end_sequence = firstSequence(stream) - 1;
             while (end_sequence > barrier) {
                 if (count == archives.len) return error.RecoveryTailBudgetExceeded;
-                const item = try self.archiveItem(root);
-                const receipt = try receiptFromPage(&item.page, root);
+                const item = self.archiveItem(root) catch {
+                    self.gate = .closed;
+                    return emptyRecovery(self.gate);
+                };
+                const receipt = receiptFromPage(&item.page, root) catch {
+                    self.gate = .closed;
+                    return emptyRecovery(self.gate);
+                };
                 if (!sameStream(receipt.stream, identity) or receipt.segment_count != stream.segment_index - count or receipt.covered_last != end_sequence or receipt.latest_first_sequence <= barrier or
-                    !std.mem.eql(u8, &physicalChecksum(item.payload), &receipt.latest_payload_digest)) return error.ArchiveRootConflict;
-                _ = try verifySegmentMetadata(item.payload, receipt);
+                    !std.mem.eql(u8, &physicalChecksum(item.payload), &receipt.latest_payload_digest))
+                {
+                    self.gate = .closed;
+                    return emptyRecovery(self.gate);
+                }
+                _ = verifySegmentMetadata(item.payload, receipt) catch {
+                    self.gate = .closed;
+                    return emptyRecovery(self.gate);
+                };
                 archives[count] = item.payload;
                 count += 1;
                 end_sequence = receipt.latest_first_sequence - 1;
@@ -1024,7 +1043,7 @@ pub const MemoryAdapter = struct {
         }
         if (count != stream.segment_index or !std.mem.eql(u8, &previous, &active.archive_root)) return error.ArchiveRootConflict;
         if (include_active) {
-            const reader = try verifyRecords(stream.journal.bytes(), firstSequence(stream), stream.committed_barrier, stream.journal.sealed);
+            const reader = try verifyRecords(stream.journal.bytes(), firstSequence(stream), stream.committed_barrier, stream.journal.sealed, stream.committed_barrier);
             consumer.consume(reader) catch |err| {
                 consumer_failed = true;
                 return err;
@@ -1306,7 +1325,7 @@ pub const LinuxFileAdapter = struct {
     }
 
     fn verifyArchivePayload(self: *LinuxFileAdapter, io: std.Io, receipt: ArchiveReceipt) !void {
-        _ = try readArchivePayload(self.dir, io, receipt, &self.scratch);
+        _ = try readArchivePayload(self.dir, io, receipt, &self.scratch, receipt.latest_last_sequence);
     }
 
     fn appendImpl(context: *anyopaque, io: std.Io, request: Append) anyerror!void {
@@ -1525,7 +1544,13 @@ pub const LinuxFileAdapter = struct {
             self.gate = .closed;
             return emptyRecovery(self.gate);
         };
-        const stream = self.loadStream(io, identity, false) catch {
+        const resident = findStream(&self.streams, identity, false) catch null;
+        const stream = resident orelse self.loadStream(io, identity, false) catch {
+            self.gate = .closed;
+            return emptyRecovery(self.gate);
+        };
+        // A cold load already scanned the exact physical bytes.
+        if (resident != null) _ = verifyJournal(stream) catch {
             self.gate = .closed;
             return emptyRecovery(self.gate);
         };
@@ -1560,10 +1585,16 @@ pub const LinuxFileAdapter = struct {
             var end_sequence = firstSequence(stream) - 1;
             while (end_sequence > barrier) {
                 if (count == archives.len) return error.RecoveryTailBudgetExceeded;
-                const receipt = try self.readArchive(io, identity, root);
+                const receipt = self.readArchive(io, identity, root) catch {
+                    self.gate = .closed;
+                    return emptyRecovery(self.gate);
+                };
                 if (receipt.segment_count != stream.segment_index - count or receipt.covered_last != end_sequence or receipt.latest_first_sequence <= barrier)
                     return error.ArchiveRootConflict;
-                try self.verifyArchivePayload(io, receipt);
+                self.verifyArchivePayload(io, receipt) catch {
+                    self.gate = .closed;
+                    return emptyRecovery(self.gate);
+                };
                 const bytes = self.scratch[0..receipt.latest_byte_len];
                 @memcpy(self.fallback_archives[count][0..bytes.len], bytes);
                 archives[count] = self.fallback_archives[count][0..bytes.len];
@@ -1637,11 +1668,8 @@ pub const LinuxFileAdapter = struct {
         var bytes: usize = 0;
         while (last > after and count != 0) : (count -= 1) {
             const receipt = try self.readArchive(io, identity, root);
-            const index = try archiveIndexName(identity, count - 1);
-            var indexed_root: Checksum = undefined;
-            if (try readInto(self.dir, io, index.slice(), &indexed_root) != root.len or
-                !std.mem.eql(u8, &indexed_root, &root) or receipt.segment_count != count or receipt.covered_last != last)
-                return error.ArchiveRootConflict;
+            try self.verifyArchiveIndex(io, identity, count - 1, root);
+            if (receipt.segment_count != count or receipt.covered_last != last) return error.ArchiveRootConflict;
             descriptor_reads += 2;
             if (receipt.latest_first_sequence <= through) {
                 bytes = try std.math.add(usize, bytes, receipt.latest_byte_len);
@@ -1687,31 +1715,26 @@ pub const LinuxFileAdapter = struct {
         const stream = try self.loadStream(io, identity, false);
         if (barrier > stream.committed_barrier) return error.InvalidReplayBarrier;
         const active = try findManifest(&self.manifest, identity, stream.segment_index, false);
-        // Walk only the descriptor suffix; payloads before the requested horizon
-        // are never opened. A straddling first segment is delivered whole.
-        var prefix_root = active.archive_root;
-        var first_index = stream.segment_index;
-        var suffix_first: u64 = try std.math.add(u64, active.archived_barrier, 1);
-        while (first_index != 0) {
-            const receipt = try self.readArchive(io, identity, prefix_root);
-            if (receipt.segment_count != first_index or (try std.math.add(u64, receipt.covered_last, 1)) != suffix_first) return error.ArchiveRootConflict;
-            if (receipt.covered_last <= barrier) break;
-            first_index -= 1;
-            prefix_root = receipt.previous_root;
-            suffix_first = receipt.latest_first_sequence;
-        }
-        var previous = prefix_root;
-        var previous_barrier: u64 = suffix_first - 1;
+        // Keep the verified descriptor suffix so the consumer reads exactly
+        // the segments covered by preflight, in ascending sequence order.
+        const allocator = std.heap.page_allocator;
+        var descriptors: std.ArrayList(ArchiveReceipt) = .empty;
+        defer descriptors.deinit(allocator);
+        var root = active.archive_root;
+        var last = active.archived_barrier;
+        var index = stream.segment_index;
         var total: usize = 0;
-        // Preflight metadata and total byte budget before invoking any consumer.
-        for (first_index..stream.segment_index) |index| {
-            const receipt = try self.readArchiveIndex(io, identity, @intCast(index));
-            if (!std.mem.eql(u8, &receipt.previous_root, &previous) or receipt.latest_first_sequence != try std.math.add(u64, previous_barrier, 1)) return error.ArchiveRootConflict;
+        while (index != 0) : (index -= 1) {
+            const receipt = try self.readArchive(io, identity, root);
+            if (receipt.segment_count != index or receipt.covered_last != last) return error.ArchiveRootConflict;
+            if (last <= barrier) break;
+            try self.verifyArchiveIndex(io, identity, index - 1, root);
             total = try std.math.add(usize, total, receipt.latest_byte_len);
-            previous = receipt.ordered_root;
-            previous_barrier = receipt.covered_last;
+            try descriptors.append(allocator, receipt);
+            root = receipt.previous_root;
+            last = receipt.latest_first_sequence - 1;
         }
-        if (!std.mem.eql(u8, &previous, &active.archive_root)) return error.ArchiveRootConflict;
+        if (index == 0 and (last != 0 or !std.mem.allEqual(u8, &root, 0))) return error.ArchiveRootConflict;
         const include_active = stream.journal.records != 0 and stream.journal.last_sequence > barrier;
         const active_bytes = stream.journal.bytes();
         if (include_active) {
@@ -1719,20 +1742,22 @@ pub const LinuxFileAdapter = struct {
             total = try std.math.add(usize, total, active_bytes.len);
         }
         if (total > byte_budget) return error.ReplayByteBudgetExceeded;
-        for (first_index..stream.segment_index) |index| {
-            const receipt = try self.readArchiveIndex(io, identity, @intCast(index));
+        if (include_active and firstSequence(stream) != try std.math.add(u64, active.archived_barrier, 1)) return error.ArchiveRootConflict;
+        var position = descriptors.items.len;
+        while (position != 0) {
+            position -= 1;
+            const receipt = descriptors.items[position];
             // Keep the validated bytes live if the consumer writes another stream.
-            const reader = try readArchivePayload(self.dir, io, receipt, &self.replay_scratch);
+            const reader = try readArchivePayload(self.dir, io, receipt, &self.replay_scratch, receipt.latest_last_sequence);
             consumer.consume(reader) catch |err| {
                 consumer_failed = true;
                 return err;
             };
         }
         if (include_active) {
-            if (firstSequence(stream) != try std.math.add(u64, previous_barrier, 1)) return error.ArchiveRootConflict;
             const bytes = self.replay_scratch[0..active_bytes.len];
             @memcpy(bytes, active_bytes);
-            const reader = try verifyRecords(bytes, firstSequence(stream), stream.committed_barrier, stream.journal.sealed);
+            const reader = try verifyRecords(bytes, firstSequence(stream), stream.committed_barrier, stream.journal.sealed, stream.committed_barrier);
             consumer.consume(reader) catch |err| {
                 consumer_failed = true;
                 return err;
@@ -1740,13 +1765,11 @@ pub const LinuxFileAdapter = struct {
         }
     }
 
-    fn readArchiveIndex(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, index: u32) !ArchiveReceipt {
+    fn verifyArchiveIndex(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, index: u32, root: Checksum) !void {
         const forward = try archiveIndexName(identity, index);
-        var root: Checksum = undefined;
-        if (try readInto(self.dir, io, forward.slice(), &root) != root.len) return error.ArchiveRootConflict;
-        const receipt = try self.readArchive(io, identity, root);
-        if (receipt.segment_count != @as(u64, index) + 1) return error.ArchiveRootConflict;
-        return receipt;
+        var indexed_root: Checksum = undefined;
+        if (try readInto(self.dir, io, forward.slice(), &indexed_root) != indexed_root.len or
+            !std.mem.eql(u8, &indexed_root, &root)) return error.ArchiveRootConflict;
     }
 
     const HistoryObjects = struct {
@@ -3272,7 +3295,9 @@ test "checkpoint store rejects unknown journal schema despite valid frame manife
     const resident = try findStream(&memory.streams, stream, false);
     replaceCurrentRecordSchema(resident);
     const entry = try findManifest(&memory.manifest, stream, 1, false);
-    entry.digest = physicalChecksum(resident.journal.bytes());
+    resident.hasher = .init(0);
+    resident.extend(0);
+    resident.describe(entry);
     const unknown = try memory.interface().recover(undefined, stream);
     try std.testing.expectEqual(RecoveryStatus.recovery_only, unknown.status);
     try std.testing.expectEqual(GateState.closed, unknown.gate);
@@ -3282,6 +3307,8 @@ test "checkpoint store rejects unknown journal schema despite valid frame manife
     try prepareSchemaRecoveryFixture(file.interface(), std.testing.io, stream);
     const file_resident = try findStream(&file.streams, stream, false);
     replaceCurrentRecordSchema(file_resident);
+    file_resident.hasher = .init(0);
+    file_resident.extend(0);
     try file.persistSegment(std.testing.io, file_resident);
     const bad_file = try file.interface().recover(std.testing.io, stream);
     try std.testing.expectEqual(RecoveryStatus.recovery_only, bad_file.status);
