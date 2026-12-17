@@ -2,6 +2,8 @@
 
 [工单 09](issues/09-linux-trial-cpu.md) · [原比较口径](baseline-method.md) · [原 Linux 归因](full-ioc-tail-report.md) · [原始证据和复跑脚本](linux-trial-cpu-evidence.tar.gz)
 
+后续窗口的逐事件计数、Zig 热点及 CPU 3 复跑见[补充报告](linux-trial-events-report.md)。
+
 ## 环境与口径
 
 2026-12-17 在 Debian 13 KVM 主机 `vmi3835478` 运行。内核为 `6.12.38+deb13-cloud-amd64`，AMD EPYC 虚拟拓扑为单插槽、4 核、每核单线程。CPU 集合为 0–3，服务所在 cgroup 上层 `cpu.max` 为 `max 100000`。初始离线进程继承 0–3，之后按 3 秒 CPU 空闲采样选 CPU 0，平手取编号最小者。基线源为 `08b73d4616248897924f46b265b3684a009a90c2` 的本地 Python 工作树快照，含当时尚未提交的 Python 文件。归档保存了源码包和逐文件哈希。解释器为 CPython 3.13.5，SHA-256 为 `889c603f0d17cb54060951bcf4c4f9b8c9ebd9e52b392c70209bbb9755d797d9`。在线 Trial 使用的版本目录为 `68bd3b72`，Engine 和部署端 Python 文件的哈希另存。
