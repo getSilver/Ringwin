@@ -36,11 +36,11 @@ Status: open
 
 ## Frontier
 
-- [10 降低 Trial 竞争并测定单机实例容量](issues/10-linux-cpu-isolation.md)
 - [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
 
 ## Decisions so far
 
+- [10](issues/10-linux-cpu-isolation.md) 已完成[三组正式对照](linux-cpu-isolation-stability-report.md)。统一启用 CPU 2 空闲调度类活动后，六配置各取得五轮正式计时与一轮调度跟踪。独占降低完整 IOC 竞争，试验中的扫描和限额 Trial 仍有时效代价。
 - [10](issues/10-linux-cpu-isolation.md) 已完成[容量细分](linux-cpu-isolation-boundary-report.md)。25 帧/s/实例下五轮计时最大通过档为 20，21 超期，17 也曾失效。同时通过计时与跟踪的最高档为 18。正式窗口仍缺独占和限额合格轮次。
 - [10](issues/10-linux-cpu-isolation.md) 已补采[部署版运行态](linux-cpu-isolation-runtime-report.md)，验证隔离后的 Trial 容量与真实时钟过期阻断。正式快档三配置对照仍欠独占和限额合格轮次。
 - [10](issues/10-linux-cpu-isolation.md) 已归档[Linux CPU 隔离与容量诊断](linux-cpu-isolation-report.md)。正式窗口仅共享组完成五轮，冻结回放容量和服务链容量的证据范围见报告。
