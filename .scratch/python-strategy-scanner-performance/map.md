@@ -34,6 +34,7 @@ Status: open
 11. [11 在单次经济评估内复用场景盘口](issues/11-scenario-book-reuse.md)
 12. [12 复用不可变场景摘要与规则换算结果](issues/12-economic-invariants.md)
 13. [13 减少多数量深度计算与精确运算开销](issues/13-exact-multitier.md)
+14. [14 减少未变模型与费率发布的文件读取](issues/14-publication-reads.md)
 
 执行顺序为固定基线 → 复用评估输入、费率和盘口 → 分离候选评估与展示、消除同帧重复评估 → 复测并判断剩余瓶颈。
 
@@ -42,6 +43,8 @@ Status: open
 - [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
 
 ## Decisions so far
+
+- [14](issues/14-publication-reads.md) 已完成 [Linux 发布读取验收](publication-reads-report.md)。外部文件缺少可信发布身份，模型与费率继续完整读取，稳态复用解析结果。
 
 - [13](issues/13-exact-multitier.md) 已完成[多数量深度与精确运算验收](exact-multitier-report.md)。冻结单层和双层计划 CPU 较 12 分别下降 11.21% 和 14.08%，11–13 累计下降 37.42% 和 36.93%。
 
