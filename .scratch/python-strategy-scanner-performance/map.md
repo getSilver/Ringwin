@@ -38,6 +38,7 @@ Status: open
 ## Decisions so far
 
 - 已保存[离线基线](baseline-report.md)，并固定[复测窗口与波动判据](baseline-method.md)。
+- [09](issues/09-linux-trial-cpu.md) 已固定[正式 Linux 基线](linux-baseline-window-report.md)。复测沿用 CPU 2、90–105 ms 校准区间、冻结输入及五轮比较口径。
 - [02](issues/02-model-inputs.md) 已完成模型输入复用与逐候选精确数量查重，并记录离线行为对照及冷加载、稳态和替换成本。
 - [03](issues/03-fee-revisions.md) 已完成费率历史校验复用，记录了离线加载成本、决策对照，以及 Host 拒绝旧费率后重新使用原意图序号的证据。
 - [04](issues/04-book-sampling.md) 已记录盘口复用、网格采样和失效回放。解码量下降，整体延迟目标仍待 [08](issues/08-verify-performance.md) 复测。
