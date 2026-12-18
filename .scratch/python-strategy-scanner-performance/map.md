@@ -29,14 +29,19 @@ Status: open
 7. [07 离线 Shadow 同帧复用逐数量评估](issues/07-shadow-frame.md)
 8. [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
 
+9. [09 固定 Linux 基线并定位 Shadow Trial 的 CPU 消耗](issues/09-linux-trial-cpu.md)
+10. [10 降低 Trial 竞争并测定单机实例容量](issues/10-linux-cpu-isolation.md)
+
 执行顺序为固定基线 → 复用评估输入、费率和盘口 → 分离候选评估与展示、消除同帧重复评估 → 复测并判断剩余瓶颈。
 
 ## Frontier
 
+- [10 降低 Trial 竞争并测定单机实例容量](issues/10-linux-cpu-isolation.md)
 - [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
 
 ## Decisions so far
 
+- [10](issues/10-linux-cpu-isolation.md) 已归档[Linux CPU 隔离与容量诊断](linux-cpu-isolation-report.md)。正式窗口仅共享组完成五轮，冻结回放容量和服务链容量的证据范围见报告。
 - 已保存[离线基线](baseline-report.md)，并固定[复测窗口与波动判据](baseline-method.md)。
 - [09](issues/09-linux-trial-cpu.md) 已固定[正式 Linux 基线](linux-baseline-window-report.md)。复测沿用 CPU 2、90–105 ms 校准区间、冻结输入及五轮比较口径。
 - [02](issues/02-model-inputs.md) 已完成模型输入复用与逐候选精确数量查重，并记录离线行为对照及冷加载、稳态和替换成本。

@@ -278,17 +278,16 @@ def decode_depth_snapshot(payload):
     sides = []
     for side, count in enumerate(counts):
         levels = []
-        for i in range(8):
-            offset = 64 + (side * 8 + i) * 40
+        start = 64 + side * 320
+        end = start + count * 40
+        if payload[end:start + 320] != bytes((8 - count) * 40):
+            raise RecoveryNeeded(2)
+        for offset in range(start, end, 40):
             ticks = int.from_bytes(payload[offset:offset + 16], "little", signed=True)
             present = payload[offset + 16]
             lots = int.from_bytes(payload[offset + 24:offset + 40], "little", signed=True)
             if present > 1 or any(payload[offset + 17:offset + 24]) or (not present and lots):
                 raise RecoveryNeeded(2)
-            if i >= count:
-                if ticks or present:
-                    raise RecoveryNeeded(2)
-                continue
             if ticks <= 0 or (present and lots < 0):
                 raise RecoveryNeeded(2)
             if levels and (ticks >= levels[-1][0] if side == 0 else ticks <= levels[-1][0]):
