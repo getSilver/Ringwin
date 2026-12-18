@@ -41,6 +41,7 @@ Status: open
 
 ## Decisions so far
 
+- [10](issues/10-linux-cpu-isolation.md) 已补采[部署版运行态](linux-cpu-isolation-runtime-report.md)，验证隔离后的 Trial 容量与真实时钟过期阻断。正式快档三配置对照仍欠独占和限额合格轮次。
 - [10](issues/10-linux-cpu-isolation.md) 已归档[Linux CPU 隔离与容量诊断](linux-cpu-isolation-report.md)。正式窗口仅共享组完成五轮，冻结回放容量和服务链容量的证据范围见报告。
 - 已保存[离线基线](baseline-report.md)，并固定[复测窗口与波动判据](baseline-method.md)。
 - [09](issues/09-linux-trial-cpu.md) 已固定[正式 Linux 基线](linux-baseline-window-report.md)。复测沿用 CPU 2、90–105 ms 校准区间、冻结输入及五轮比较口径。
