@@ -5,6 +5,7 @@ own balances nor grant trading authority. No floats or implicit decimal contexts
 """
 from dataclasses import dataclass, replace
 from fractions import Fraction
+from functools import cached_property
 from types import MappingProxyType
 from typing import Optional, Tuple
 
@@ -164,15 +165,18 @@ class InstrumentRules:
     def exposure_asset(self):
         return self.base_asset if self.approved_base_pair is None else self.approved_base_pair[0]
 
+    @cached_property
+    def _quote_atoms_per_tick_lot(self):
+        return self.base_atoms_per_lot*self.tick_quote_atoms_per_base_atom
+
     def notional(self, ticks, lots):
-        return exact(integer(ticks, 1)*integer(lots)*self.base_atoms_per_lot
-                     * self.tick_quote_atoms_per_base_atom)
+        return exact(integer(ticks, 1)*integer(lots)*self._quote_atoms_per_tick_lot)
 
     @property
     def settlement_unit(self):
         return self.quote_unit if self.settlement is None else self.settlement[1:]
 
-    @property
+    @cached_property
     def settlement_factor(self):
         return (Fraction(1) if self.settlement is None else
                 Fraction(10**self.settlement[2], 10**self.quote_unit[1]))

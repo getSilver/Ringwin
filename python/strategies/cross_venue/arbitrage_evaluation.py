@@ -5,6 +5,7 @@ OMS or a second authoritative ledger. The module emits no trading commands.
 """
 from dataclasses import InitVar, dataclass, replace
 from fractions import Fraction
+from functools import cached_property
 import hashlib
 import math
 from types import MappingProxyType
@@ -566,6 +567,10 @@ class Scenario:
         for ref in self.exit_refs:
             p.reference(ref)
 
+    @cached_property
+    def _singleton_digest(self):
+        return b.fingerprint("joint_scenarios_v1", [_scenario_payload(self)])
+
 
 @dataclass(frozen=True)
 class RebaseBounds:
@@ -624,15 +629,15 @@ class Estimator:
                     raise b.Rejected("conditional_training_partition")
             seen.add(row.scope)
 
-    @property
+    @cached_property
     def model_hash(self):
         return self.forecast.content_hash
 
-    @property
+    @cached_property
     def content_hash(self):
         return b.fingerprint("conditional_estimator_v1", [self.simulation_hash, [r.calibration.content_hash for r in self.rows]])
 
-    @property
+    @cached_property
     def simulation_hash(self):
         return b.fingerprint("joint_residual_generator_v1", [self.model_hash, self.training_end_ns,
             [[r.scope, _scenarios_digest(r.scenarios),
@@ -792,9 +797,16 @@ def _validate_scenarios(scenarios):
             pair = current
 
 
+def _scenario_payload(scenario):
+    return [scenario.identity, _ratio(scenario.weight), _entry_payload(scenario.entry),
+        [_market_payload(m) for m in scenario.markets], list(scenario.exit_delays_ns),
+        list(scenario.exit_status), list(scenario.exit_refs)]
+
+
 def _scenarios_digest(scenarios):
-    return b.fingerprint("joint_scenarios_v1", [[x.identity, _ratio(x.weight), _entry_payload(x.entry),
-        [_market_payload(m) for m in x.markets], list(x.exit_delays_ns), list(x.exit_status), list(x.exit_refs)] for x in scenarios])
+    if len(scenarios) == 1:
+        return scenarios[0]._singleton_digest
+    return b.fingerprint("joint_scenarios_v1", [_scenario_payload(scenario) for scenario in scenarios])
 
 
 @dataclass(frozen=True)

@@ -38,10 +38,11 @@ Status: open
 
 ## Frontier
 
-- [12 复用不可变场景摘要与规则换算结果](issues/12-economic-invariants.md)
 - [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
 
 ## Decisions so far
+
+- [12](issues/12-economic-invariants.md) 已完成[经济评估复用验收](economic-invariants-report.md)。摘要与固定换算随不可变对象复用，冻结业务输出一致。完整 IOC 和扫描发布稳态 p95 较 11 分别下降 3.73% 和 2.92%。
 
 - [11](issues/11-scenario-book-reuse.md) 已完成[盘口复用验收](scenario-book-reuse-report.md)。单档、双档直接评估解码均下降 70%，冻结输入逐游标业务输出一致，缓存随评估释放。
 
