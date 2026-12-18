@@ -5,6 +5,7 @@ import json
 
 from strategies.cross_venue import arbitrage_baseline as b
 from strategies.cross_venue import arbitrage_economics as e
+from strategies.cross_venue import arbitrage_evaluation as v
 from strategies.cross_venue import arbitrage_probability as p
 from opportunity_scanner import arbitrage_scanner as scanner
 from strategies.cross_venue.arbitrage_signals import Signal, SignalPolicy
@@ -566,6 +567,7 @@ class Admission:
             if len(choices) > cfg.max_quantity_candidates:
                 raise b.Rejected("quantity_capacity")
             evaluated = []
+            decoded_books = v._DecodedBooks() if len(choices) > 1 else None
             for option in choices:
                 plan = option.plan
                 if any((x[1], x[2]) in facts.occupied for x in plan.pair):
@@ -578,7 +580,7 @@ class Admission:
                 books = tuple(observation for observation in observations if observation.identity in plan.pair)
                 evaluation = scanner.evaluate_plan(plan, books, at_ns=facts.at_ns,
                     max_age_ns=cfg.max_book_age_ns, max_skew_ns=cfg.max_leg_skew_ns,
-                    _frame_evaluations=_frame_evaluations)
+                    _frame_evaluations=_frame_evaluations, _decoded_books=decoded_books)
                 if not evaluation.qualified:
                     rejected.append((plan.policy.scope, evaluation.reason))
                     continue

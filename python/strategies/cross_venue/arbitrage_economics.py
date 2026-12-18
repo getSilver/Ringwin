@@ -3,6 +3,7 @@
 Inputs are admitted canonical facts, not venue messages. These functions neither
 own balances nor grant trading authority. No floats or implicit decimal contexts.
 """
+from bisect import bisect_right
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from functools import cached_property
@@ -18,7 +19,8 @@ def exact(value):
     """Bound rational inputs and every public result to the signed i128 domain."""
     if type(value) not in (int, Fraction):
         raise ValueError("expected integer atoms or Fraction")
-    value = Fraction(value)
+    if type(value) is int:
+        value = Fraction(value)
     if abs(value.numerator) > MAX_INTEGER or value.denominator > MAX_INTEGER:
         raise ValueError("economic capacity exceeded")
     return value
@@ -340,7 +342,50 @@ class Sweep:
     fills: Tuple[Tuple[int, int], ...]
 
 
-def sweep(book, rules, side, lots, limit_ticks, *, now_ns, max_age_ns):
+class _SweepDepth:
+    """Exact whole-level prefixes, extended only as far as a sweep consumes."""
+
+    def __init__(self, book, rules, side):
+        self.book, self.rules = book, rules
+        self.sign = 1 if side == "buy" else -1
+        self.levels = []
+        for ticks, size in book["asks" if side == "buy" else "bids"]:
+            if size is None:
+                break
+            if size:
+                self.levels.append((ticks, size))
+        self.prices = [self.sign*ticks for ticks, _ in self.levels]
+        self.lots = [0]
+        self.weighted = [0]
+        self.quote = [Fraction(0)]
+
+    def sweep(self, lots, limit_ticks):
+        end = bisect_right(self.prices, self.sign*limit_ticks)
+        while len(self.lots) <= end:
+            index = len(self.lots)-1
+            ticks, size = self.levels[index]
+            total = self.lots[-1]+size
+            if total > lots:
+                break
+            quote = exact(self.quote[-1]+self.rules.notional(ticks, size))
+            weighted = integer(self.weighted[-1]+ticks*size)
+            self.lots.append(total)
+            self.quote.append(quote)
+            self.weighted.append(weighted)
+        index = bisect_right(self.lots, lots, hi=min(end+1, len(self.lots)))-1
+        filled, weighted, quote = self.lots[index], self.weighted[index], self.quote[index]
+        fills = tuple(self.levels[:index])
+        if index < end and filled < lots:
+            ticks, _ = self.levels[index]
+            take = lots-filled
+            quote = exact(quote+self.rules.notional(ticks, take))
+            weighted = integer(weighted+ticks*take)
+            filled = lots
+            fills += ((ticks, take),)
+        return _sweep_result(self.rules, lots, filled, quote, weighted, fills)
+
+
+def sweep(book, rules, side, lots, limit_ticks, *, now_ns, max_age_ns, _depths=None):
     """Consume only proven depth, in the shape returned by decode_depth_snapshot.
 
     A partial IOC fill may be below order minima. None quantity stops the sweep;
@@ -356,6 +401,36 @@ def sweep(book, rules, side, lots, limit_ticks, *, now_ns, max_age_ns):
     integer(max_age_ns)
     if not rules.valid_from_ns <= now_ns < rules.valid_until_ns:
         raise ValueError("expired InstrumentRules")
+    depth = None
+    if _depths is not None:
+        # Each prefix retains its immutable book and rules for the life of the cache.
+        key = id(book), id(rules), side, now_ns, max_age_ns
+        depth = _depths.get(key)
+    if depth is None:
+        _validate_sweep_book(book, rules, now_ns, max_age_ns)
+    if rules.notional(limit_ticks, lots) < rules.min_notional_atoms:
+        raise ValueError("order below minimum notional")
+    if _depths is not None:
+        if depth is None:
+            depth = _depths[key] = _SweepDepth(book, rules, side)
+        return depth.sweep(lots, limit_ticks)
+    fills = []
+    remaining = lots
+    quote = Fraction(0)
+    weighted_ticks = 0
+    for ticks, size in book["asks" if side == "buy" else "bids"]:
+        if remaining == 0 or size is None or (ticks > limit_ticks if side == "buy" else ticks < limit_ticks):
+            break
+        take = min(remaining, size)
+        if take:
+            fills.append((ticks, take))
+            quote = exact(quote+rules.notional(ticks, take))
+            weighted_ticks = integer(weighted_ticks+ticks*take)
+            remaining -= take
+    return _sweep_result(rules, lots, lots-remaining, quote, weighted_ticks, tuple(fills))
+
+
+def _validate_sweep_book(book, rules, now_ns, max_age_ns):
     if not isinstance(book, (dict, MappingProxyType)) or set(book) - {"sequence_kind", "capture_epoch"} != {
             "instrument", "rules_version", "sequence", "visible_at_ns",
             "bids", "asks", "bids_truncated", "asks_truncated"}:
@@ -387,24 +462,11 @@ def sweep(book, rules, side, lots, limit_ticks, *, now_ns, max_age_ns):
             previous = price
     if book["bids"][0][0] >= book["asks"][0][0]:
         raise ValueError("crossed canonical depth")
-    if rules.notional(limit_ticks, lots) < rules.min_notional_atoms:
-        raise ValueError("order below minimum notional")
-    fills = []
-    remaining = lots
-    quote = Fraction(0)
-    weighted_ticks = 0
-    for ticks, size in book["asks" if side == "buy" else "bids"]:
-        if remaining == 0 or size is None or (ticks > limit_ticks if side == "buy" else ticks < limit_ticks):
-            break
-        take = min(remaining, size)
-        if take:
-            fills.append((ticks, take))
-            quote = exact(quote+rules.notional(ticks, take))
-            weighted_ticks = integer(weighted_ticks+ticks*take)
-            remaining -= take
-    filled = lots-remaining
-    return Sweep(filled, remaining, exact(filled*rules.base_atoms_per_lot), quote,
-                 exact(Fraction(weighted_ticks, filled)) if filled else Fraction(0), tuple(fills))
+
+
+def _sweep_result(rules, lots, filled, quote, weighted_ticks, fills):
+    return Sweep(filled, lots-filled, exact(filled*rules.base_atoms_per_lot), quote,
+                 exact(Fraction(weighted_ticks, filled)) if filled else Fraction(0), fills)
 
 
 @dataclass(frozen=True)
@@ -416,6 +478,14 @@ class FeeRule:
     maker_ppm: Fraction
     valid_from_ns: int
     valid_until_ns: int
+
+    @cached_property
+    def maker_rate(self):
+        return Fraction(self.maker_ppm, 1_000_000)
+
+    @cached_property
+    def taker_rate(self):
+        return Fraction(self.taker_ppm, 1_000_000)
 
     def __post_init__(self):
         for x in (self.instrument, self.rules_version, self.fee_asset):
@@ -461,7 +531,7 @@ def estimate_fee(rules, fee_rule, *, ticks, lots, role, now_ns,
             or role not in ("maker", "taker", "unknown")):
         raise ValueError("invalid fee scope, role or expiry")
     valuation = positive(quote_atoms_per_fee_atom)
-    rate = Fraction(fee_rule.maker_ppm if role == "maker" else fee_rule.taker_ppm, 1_000_000)
+    rate = fee_rule.maker_rate if role == "maker" else fee_rule.taker_rate
     if fee_rule.fee_asset == rules.base_asset:
         amount = ceil_atoms(exact(lots*rules.base_atoms_per_lot*rate))
     else:

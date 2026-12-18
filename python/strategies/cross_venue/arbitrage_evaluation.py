@@ -33,6 +33,7 @@ class _DecodedBooks:
 
     def __init__(self):
         self._books = {}
+        self.sweep_depths = {}
 
     def __getitem__(self, payload):
         book = self._books.get(payload)
@@ -343,7 +344,8 @@ def _close_leg(leg, market, index, policy, normal, decoded_books, usdc_assets=No
 
     def sweep_and_fee(requested):
         swept = e.sweep(book, leg.rules, side, requested, limit,
-                        now_ns=market.at_ns, max_age_ns=policy.max_book_age_ns)
+                        now_ns=market.at_ns, max_age_ns=policy.max_book_age_ns,
+                        _depths=decoded_books.sweep_depths)
         fees, available = [], market.fee_balances[index]
         for ticks, filled in swept.fills:
             valuation = leg.rules.fee_valuation(leg.exit_fee.fee_asset, ticks, market.fee_valuations[index])
@@ -821,11 +823,11 @@ class Limits:
 
 
 class _Work:
-    def __init__(self, limits):
+    def __init__(self, limits, decoded_books=None):
         if not isinstance(limits, Limits):
             raise b.Rejected("evaluation_limits")
         self.limits, self.steps, self.nested = limits, 0, 0
-        self.decoded_books = _DecodedBooks()
+        self.decoded_books = _DecodedBooks() if decoded_books is None else decoded_books
 
     def consume(self, count, scenarios=0, nested=0):
         if (scenarios > self.limits.max_scenarios or self.steps+count > self.limits.max_steps
@@ -1075,7 +1077,8 @@ def _expected(paths, buffers):
     return e.evaluate_cycle(mean, buffers).plan_atoms
 
 
-def evaluate(scenarios, policy, estimator, entry_calibration, simulation_error, limits, *, fixed_target=None):
+def evaluate(scenarios, policy, estimator, entry_calibration, simulation_error, limits, *,
+             fixed_target=None, _decoded_books=None):
     """Reference policy -> one target -> actual plan, on independent replay state.
 
     Only frozen estimator rows keyed by the current visible prefix reach the
@@ -1087,7 +1090,7 @@ def evaluate(scenarios, policy, estimator, entry_calibration, simulation_error, 
     if not isinstance(entry_calibration, p.Calibration) or not isinstance(simulation_error, p.SimulationError):
         raise b.Rejected("entry_probability_evidence")
     _simulation_weights(scenarios, simulation_error)
-    work = _Work(limits)
+    work = _Work(limits, _decoded_books)
     work.consume(0, scenarios=len(scenarios))
     digest, estimator_digest = _scenarios_digest(scenarios), estimator.content_hash
     reference_paths = tuple(_simulate(x, policy, None, "reference", None, work) for x in scenarios)

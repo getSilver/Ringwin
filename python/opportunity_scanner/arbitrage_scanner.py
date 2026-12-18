@@ -223,9 +223,9 @@ class Plan:
     def key(self):
         return self.pair, self.policy.direction, self.policy.mode, self.maker_leg
 
-    def evaluate_economics(self):
+    def evaluate_economics(self, *, _decoded_books=None):
         return v.evaluate(self.scenarios, self.policy, self.estimator, self.calibration,
-                          self.simulation_error, self.limits)
+                          self.simulation_error, self.limits, _decoded_books=_decoded_books)
 
     def quantity_rank(self, profit_atoms):
         """Ascending selection key within a candidate."""
@@ -353,7 +353,7 @@ def _valid_until(plan, legs, times, max_age_ns):
 
 
 def _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, max_skew_ns,
-                   legacy, frame_evaluations):
+                   legacy, frame_evaluations, decoded_books):
     policy = plan.policy
     reason = health or (unsupported if not legacy else "")
     if not reason:
@@ -372,7 +372,7 @@ def _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, ma
             if cache_key in frame_evaluations:
                 return frame_evaluations[cache_key]
         try:
-            outcome = plan.evaluate_economics()
+            outcome = plan.evaluate_economics(_decoded_books=decoded_books)
             reason = outcome.reason
         except (ValueError, OverflowError, ZeroDivisionError) as error:
             reason = str(error)[:256]
@@ -382,7 +382,8 @@ def _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, ma
     return evaluated
 
 
-def evaluate_plan(plan, observations, *, at_ns, max_age_ns, max_skew_ns, _frame_evaluations=None):
+def evaluate_plan(plan, observations, *, at_ns, max_age_ns, max_skew_ns, _frame_evaluations=None,
+                  _decoded_books=None):
     """Evaluate one plan against its observations without building scanner rows."""
     v._tuple(observations, 64)
     if any(not isinstance(x, Observation) for x in observations):
@@ -398,7 +399,7 @@ def evaluate_plan(plan, observations, *, at_ns, max_age_ns, max_skew_ns, _frame_
     sell = 1 if plan.policy.direction == 1 else 0
     unsupported = _unsupported(legs, sell, e.compatible_quotes(legs[0].rules, legs[1].rules), False)
     return _evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns, max_skew_ns,
-                          False, _frame_evaluations)
+                          False, _frame_evaluations, _decoded_books)
 
 
 def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=None,
@@ -480,8 +481,9 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
             options = grouped.get(key, {})
             if len(rows) >= 256:
                 raise b.Rejected("scan_candidate_capacity")
+            decoded_books = v._DecodedBooks() if len(options) > 1 else None
             evaluated = [_evaluate_plan(plan, legs, times, health, unsupported, at_ns, max_age_ns,
-                                        max_skew_ns, legacy, _frame_evaluations)
+                                        max_skew_ns, legacy, _frame_evaluations, decoded_books)
                          for plan in options.values()]
             # Qualified quantities first; then actual-plan profit, lower occupancy, lower quantity.
             evaluated.sort(key=lambda x: (not x.qualified, *x.plan.quantity_rank(

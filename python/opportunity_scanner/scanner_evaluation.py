@@ -213,14 +213,18 @@ class EvaluationInputs:
             cases = indexed.get(key, ())
             if not cases:
                 failures[identity] = "evaluation_case_missing"
+                continue
+            legs = pairs[key[0]]
+            books = tuple(o.depth for o in legs)
+            sweep_depths = {} if len(cases) > 1 else None
             for case in cases:
                 try:
                     if live_funds is not None:
                         case = dict(case, funds_available=tuple(
                             min(available, historical) for available, historical in
                             zip((live_funds[leg] for leg in key[0]), case["funds_available"], strict=True)))
-                    plan = self._plan(case, pairs[key[0]], at_ns, max_age_ns, max_skew_ns, bindings,
-                                      doc["valid_until_ns"], fee_rules.get(key[0]), points)
+                    plan = self._plan(case, legs, at_ns, max_age_ns, max_skew_ns, bindings,
+                                      doc["valid_until_ns"], fee_rules.get(key[0]), points, books, sweep_depths)
                     if live_funds is not None:
                         plan = replace(plan, entry_orders=tuple(zip(case["target_lots"], case["entry_limits"])))
                     if fee_version is not None:
@@ -259,6 +263,8 @@ class EvaluationInputs:
         indexed = {o.identity: o for o in observations}
         route = next((route for route in funds.routes if route.identity == route_identity), None)
         points = {}
+        sweep_depths = {}
+        books = {identity: o.depth for identity, o in indexed.items()}
 
         def build_option(base, lots, fills, fees, version):
             case = case_for_quantity(base, lots, fills)
@@ -273,14 +279,16 @@ class EvaluationInputs:
             account_atoms = {}
             plan = self._plan(case, legs, facts.at_ns, selection.config.max_book_age_ns,
                               selection.config.max_leg_skew_ns, {}, case_until_ns,
-                              fees if version is not None else None, points, account_atoms=account_atoms)
+                              fees if version is not None else None, points,
+                              tuple(books[o.identity] for o in legs), sweep_depths,
+                              account_atoms=account_atoms)
             return admission.Option(replace(plan, fee_version=version), lots, tuple(account_atoms.items()),
                                     occupancy_ns, approval.execution_hash)
 
         return build_option
 
-    def _plan(self, case, legs, at, max_age, max_skew, bindings, package_end, current_fees, points, *,
-              account_atoms=None):
+    def _plan(self, case, legs, at, max_age, max_skew, bindings, package_end, current_fees, points,
+              books, sweep_depths, *, account_atoms=None):
         components = {"policy": v.Policy, "estimator": v.Estimator, "calibration": p.Calibration,
                       "simulation_error": p.SimulationError, "limits": v.Limits, "bounds": v.RebaseBounds}
         for name, cls in components.items():
@@ -315,7 +323,6 @@ class EvaluationInputs:
             raise b.Rejected("calibration_expired")
         if any(not o.continuous for o in legs):
             raise b.Rejected("data_gap")
-        books = tuple(o.depth for o in legs)
         if any(not 0 <= at-book["visible_at_ns"] < min(max_age, old.max_book_age_ns) for book in books):
             raise b.Rejected("stale_data")
         if abs(books[0]["visible_at_ns"]-books[1]["visible_at_ns"]) > max_skew:
@@ -389,7 +396,8 @@ class EvaluationInputs:
                 notional = rule.notional(limit, lots)
                 full_fills = ((limit, lots),)
             else:
-                sweep = e.sweep(books[i], rule, side, lots, limit, now_ns=at, max_age_ns=policy.max_book_age_ns)
+                sweep = e.sweep(books[i], rule, side, lots, limit, now_ns=at, max_age_ns=policy.max_book_age_ns,
+                                _depths=sweep_depths)
                 if sweep.remaining_lots:
                     raise LegUnavailable(i, "insufficient_depth")
                 notional = sweep.quote_atoms

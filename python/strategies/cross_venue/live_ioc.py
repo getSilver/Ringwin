@@ -11,6 +11,7 @@ from opportunity_scanner.arbitrage_scanner import Observation, candidate_id
 from opportunity_scanner.fee_schedules import FeeSchedules
 from opportunity_scanner.scanner_evaluation import EvaluationInputs, system_evaluation_clock_id
 from strategies.cross_venue import arbitrage_baseline as baseline
+from strategies.cross_venue.arbitrage_evaluation import _DecodedBooks
 from strategies.cross_venue.arbitrage_cycle import excess_lots
 from strategies.cross_venue.arbitrage_economics import InstrumentRules, sweep
 from strategy_api import ExactLimitPrice, FeeCheckedIntentGroup, IntentGroup, OrderIntent, OrderQuery
@@ -272,9 +273,10 @@ class LiveIOC:
             return self.wait(reason["reason"] if isinstance(reason, dict) else reason)
         selected = None
         reason = "route_funds_insufficient"
+        decoded_books = _DecodedBooks() if len(plans) > 1 else None
         for plan in plans:
             try:
-                result = plan.evaluate_economics()
+                result = plan.evaluate_economics(_decoded_books=decoded_books)
             except (ValueError, OverflowError, ZeroDivisionError) as error:
                 reason = str(error)
                 continue
