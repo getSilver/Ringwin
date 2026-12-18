@@ -41,6 +41,7 @@ Status: open
 
 ## Decisions so far
 
+- [10](issues/10-linux-cpu-isolation.md) 已完成[容量细分](linux-cpu-isolation-boundary-report.md)。25 帧/s/实例下五轮计时最大通过档为 20，21 超期，17 也曾失效。同时通过计时与跟踪的最高档为 18。正式窗口仍缺独占和限额合格轮次。
 - [10](issues/10-linux-cpu-isolation.md) 已补采[部署版运行态](linux-cpu-isolation-runtime-report.md)，验证隔离后的 Trial 容量与真实时钟过期阻断。正式快档三配置对照仍欠独占和限额合格轮次。
 - [10](issues/10-linux-cpu-isolation.md) 已归档[Linux CPU 隔离与容量诊断](linux-cpu-isolation-report.md)。正式窗口仅共享组完成五轮，冻结回放容量和服务链容量的证据范围见报告。
 - 已保存[离线基线](baseline-report.md)，并固定[复测窗口与波动判据](baseline-method.md)。
