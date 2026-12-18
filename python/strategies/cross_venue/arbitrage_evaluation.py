@@ -3,16 +3,17 @@
 Positions/fills below are hypothetical or injected core projections, never an
 OMS or a second authoritative ledger. The module emits no trading commands.
 """
-from dataclasses import dataclass, replace
+from dataclasses import InitVar, dataclass, replace
 from fractions import Fraction
 import hashlib
 import math
+from types import MappingProxyType
 from typing import Optional, Tuple
 
 from strategies.cross_venue import arbitrage_baseline as b
 from strategies.cross_venue import arbitrage_economics as e
 from strategies.cross_venue import arbitrage_probability as p
-from strategy_host import decode_depth_snapshot, encode_depth_snapshot, RecoveryNeeded
+from strategy_host import _pack_depth_snapshot, decode_depth_snapshot, encode_depth_snapshot, RecoveryNeeded
 
 
 def _tuple(items, capacity=256):
@@ -24,6 +25,20 @@ def _tuple(items, capacity=256):
 def _ratio(value):
     value = e.exact(value)
     return [value.numerator, value.denominator]
+
+
+class _DecodedBooks:
+    """Read-only canonical depth, keyed by the complete payload for one evaluation."""
+
+    def __init__(self):
+        self._books = {}
+
+    def __getitem__(self, payload):
+        book = self._books.get(payload)
+        if book is None:
+            book = MappingProxyType(decode_depth_snapshot(payload))
+            self._books[payload] = book
+        return book
 
 
 @dataclass(frozen=True)
@@ -193,14 +208,15 @@ class Market:
     model_invalid: bool
     unknown: bool
     unknown_refs: Tuple[str, ...] = ()
+    _decoded_books: InitVar[Optional[_DecodedBooks]] = None
 
-    def __post_init__(self):
+    def __post_init__(self, _decoded_books):
         b.uint(self.at_ns)
         if len(_tuple(self.books, 2)) != 2 or any(type(x) is not bytes for x in self.books):
             raise b.Rejected("joint_depth")
         for payload in self.books:
             try:
-                book = decode_depth_snapshot(payload)
+                book = decode_depth_snapshot(payload) if _decoded_books is None else _decoded_books[payload]
             except RecoveryNeeded as error:
                 raise b.Rejected("invalid_depth") from error
             if book["visible_at_ns"] > self.at_ns:
@@ -318,8 +334,8 @@ class ExitValue:
     legs: Tuple[Optional[e.CycleValue], ...]
 
 
-def _close_leg(leg, market, index, policy, normal, usdc_assets=None):
-    book = decode_depth_snapshot(market.books[index])
+def _close_leg(leg, market, index, policy, normal, decoded_books, usdc_assets=None):
+    book = decoded_books[market.books[index]]
     side = "sell" if leg.direction == 1 else "buy"
     lots = leg.gross_lots if leg.kind == "linear" else e.floor_atoms(leg.base_atoms/leg.rules.base_atoms_per_lot)
     limit = (policy.normal_limits if normal else policy.risk_limits)[index]
@@ -396,7 +412,7 @@ def _close_leg(leg, market, index, policy, normal, usdc_assets=None):
     return value, remaining, closed, usdc_units
 
 
-def value_exit(entry, market, policy, *, normal):
+def value_exit(entry, market, policy, *, normal, _decoded_books=None):
     """Immediately executable protected two-leg liquidation, before exit delay."""
     if not isinstance(entry, Entry) or not isinstance(market, Market) or not isinstance(policy, Policy):
         raise b.Rejected("economic_projection_input")
@@ -408,10 +424,11 @@ def value_exit(entry, market, policy, *, normal):
         return ExitValue(None, False, tuple(x.base_atoms for x in entry.legs), "unqualified_exit", ())
     if market.at_ns < entry.holding_at_ns:
         raise b.Rejected("future_entry")
+    decoded_books = _DecodedBooks() if _decoded_books is None else _decoded_books
     values, remaining, closed = [], [], True
     try:
         for index, leg in enumerate(entry.legs):
-            value, rest, complete, _ = _close_leg(leg, market, index, policy, normal)
+            value, rest, complete, _ = _close_leg(leg, market, index, policy, normal, decoded_books)
             values.append(value)
             remaining.append(rest)
             closed &= complete
@@ -638,7 +655,7 @@ class Estimator:
             [[[c.name, _ratio(c.atoms), c.treatment] for c in costs] for costs in (policy.reference_buffers, policy.plan_buffers)],
             policy.reference_policy_ref, policy.plan_policy_ref])
 
-    def generate(self, context):
+    def generate(self, context, *, _decoded_books=None):
         if (not isinstance(context, Context) or context.entry.state != "matched"
                 or self.model_hash != context.policy.model_hash or self.training_end_ns > context.market.at_ns):
             raise b.Rejected("conditional_evidence")
@@ -646,7 +663,7 @@ class Estimator:
         if row is None:
             raise b.Rejected("conditional_scope")
         try:
-            return _condition(row, context, self.forecast)
+            return _condition(row, context, self.forecast, _decoded_books)
         except (OverflowError, ZeroDivisionError) as error:
             raise b.Rejected("conditional_numeric") from error
 
@@ -655,8 +672,9 @@ def _mid(book, rule):
     return e.positive(e.exact(Fraction(book["bids"][0][0]+book["asks"][0][0], 2)*rule.tick_quote_atoms_per_base_atom))
 
 
-def _scaled_book(payload, factor, time_shift, depth_factors):
-    book = decode_depth_snapshot(payload)
+def _scaled_book(payload, factor, time_shift, depth_factors, decoded_books=None):
+    decoded_books = _DecodedBooks() if decoded_books is None else decoded_books
+    book = dict(decoded_books[payload])
     book["visible_at_ns"] = b.uint(book["visible_at_ns"]+time_shift)
     for side in ("bids", "asks"):
         levels = []
@@ -673,12 +691,15 @@ def _scaled_book(payload, factor, time_shift, depth_factors):
                 levels.append((price, lots))
         book[side] = tuple(levels)
     try:
-        return encode_depth_snapshot(book)
+        scaled_payload = _pack_depth_snapshot(book)
+        # Validate the transformed wire once before Market and liquidation use it.
+        decoded_books[scaled_payload]
+        return scaled_payload
     except (RecoveryNeeded, OverflowError, ValueError) as error:
         raise b.Rejected("conditioned_depth_not_legal") from error
 
 
-def _condition(row, context, forecast):
+def _condition(row, context, forecast, decoded_books=None):
     """Joint historical residual paths, rebased using only the visible prefix.
 
     A returns/depth/latency/failure stay in the SAME block. B receives the frozen
@@ -687,7 +708,8 @@ def _condition(row, context, forecast):
     output = []
     if context.entry.model_point is None:
         raise b.Rejected("missing_grid_model_observation")
-    current_books = tuple(decode_depth_snapshot(x) for x in context.market.books)
+    decoded_books = _DecodedBooks() if decoded_books is None else decoded_books
+    current_books = tuple(decoded_books[x] for x in context.market.books)
     current_mids = tuple(_mid(book, leg.rules) for book, leg in zip(current_books, context.entry.legs))
     factor = e.quote_factor(context.entry.legs[1].rules, context.entry.legs[0].rules)
     current_s = b.finite(math.log(float(e.exact(current_mids[1]*factor/current_mids[0]))))
@@ -698,7 +720,7 @@ def _condition(row, context, forecast):
             raise b.Rejected("conditional_instrument_or_quantity_scope")
         first = source.markets[0]
         shift = context.market.at_ns-first.at_ns
-        first_books = tuple(decode_depth_snapshot(x) for x in first.books)
+        first_books = tuple(decoded_books[x] for x in first.books)
         source_mids = tuple(_mid(book, leg.rules) for book, leg in zip(first_books, source.entry.legs))
         source_s = b.finite(math.log(float(e.exact(source_mids[1]*factor/source_mids[0]))))
         factors = tuple(e.exact(a/z) for a, z in zip(current_mids, source_mids))
@@ -735,7 +757,8 @@ def _condition(row, context, forecast):
                                   -mean_change(source.entry.model_point, first.at_ns, frame.at_ns))
             adjusted = e.positive(Fraction.from_float(b.positive(math.exp(correction))))
             scaled_factors = (factors[0], e.exact(factors[1]*adjusted))
-            books = tuple(_scaled_book(payload, factor, shift, depth) for payload, factor, depth in zip(frame.books, scaled_factors, depth_factors))
+            books = tuple(_scaled_book(payload, factor, shift, depth, decoded_books)
+                          for payload, factor, depth in zip(frame.books, scaled_factors, depth_factors))
             valuations = tuple(e.exact(now*later/before) for now, later, before in
                                zip(context.market.fee_valuations, frame.fee_valuations, first.fee_valuations))
             balances = tuple(min(now, max(0, now+later-before)) for now, later, before in
@@ -747,7 +770,8 @@ def _condition(row, context, forecast):
                                                b.uint(item.at_ns+shift), e.ceil_atoms(item.atoms*factors[item.leg])))
             refs = tuple("conditional:"+source.identity+":"+ref for ref in frame.unknown_refs)
             projected.append(Market(b.uint(context.market.at_ns+offset), books, valuations, balances,
-                                    tuple(funding), frame.qualified, frame.risk, frame.model_invalid, frame.unknown, refs))
+                                    tuple(funding), frame.qualified, frame.risk, frame.model_invalid, frame.unknown,
+                                    refs, _decoded_books=decoded_books))
         output.append(Scenario(source.identity, source.weight, context.entry, tuple(projected),
                                source.exit_delays_ns, source.exit_status, source.exit_refs))
     return tuple(output)
@@ -789,6 +813,7 @@ class _Work:
         if not isinstance(limits, Limits):
             raise b.Rejected("evaluation_limits")
         self.limits, self.steps, self.nested = limits, 0, 0
+        self.decoded_books = _DecodedBooks()
 
     def consume(self, count, scenarios=0, nested=0):
         if (scenarios > self.limits.max_scenarios or self.steps+count > self.limits.max_steps
@@ -816,7 +841,7 @@ class PathResult:
     usdc_units: Optional[Fraction] = None
 
 
-def _market_at(scenario, at_ns):
+def _market_at(scenario, at_ns, decoded_books):
     if not scenario.markets[0].at_ns <= at_ns <= scenario.markets[-1].at_ns:
         return None
     low, high = 0, len(scenario.markets)
@@ -826,10 +851,10 @@ def _market_at(scenario, at_ns):
             low = middle+1
         else:
             high = middle
-    return replace(scenario.markets[low-1], at_ns=at_ns)
+    return replace(scenario.markets[low-1], at_ns=at_ns, _decoded_books=decoded_books)
 
 
-def _execute_exit(scenario, trigger, target, reason, policy, holding_probability):
+def _execute_exit(scenario, trigger, target, reason, policy, holding_probability, decoded_books):
     remaining = tuple(x.base_atoms for x in scenario.entry.legs)
     triggered = reason == "profit"
     if any(x != "filled" for x in scenario.exit_status):
@@ -842,7 +867,7 @@ def _execute_exit(scenario, trigger, target, reason, policy, holding_probability
     arrivals = []
     for delay in scenario.exit_delays_ns:
         due = b.uint(trigger.at_ns+delay)
-        arrival = _market_at(scenario, due)
+        arrival = _market_at(scenario, due, decoded_books)
         if arrival is None or not arrival.qualified or arrival.unknown:
             return PathResult(scenario.identity, scenario.weight, target, triggered, trigger.at_ns,
                               None, None, None, "unclosed_exit", remaining, holding_probability,
@@ -854,7 +879,8 @@ def _execute_exit(scenario, trigger, target, reason, policy, holding_probability
     usdc_assets = dict(unit for leg in scenario.entry.legs if (unit := _usdc_asset(leg.rules)))
     try:
         for leg_index, (leg, market) in enumerate(zip(scenario.entry.legs, arrivals)):
-            value, rest, complete, units = _close_leg(leg, market, leg_index, policy, triggered, usdc_assets)
+            value, rest, complete, units = _close_leg(leg, market, leg_index, policy, triggered,
+                                                      decoded_books, usdc_assets)
             values.append(value)
             remaining.append(rest)
             closed &= complete
@@ -898,7 +924,7 @@ def _holding_probability(context, estimator, work):
         return None, "conditional_training_partition"
     work.consume(sum(len(x.markets) for x in row.scenarios), scenarios=len(row.scenarios), nested=1)
     try:
-        conditioned = estimator.generate(context)
+        conditioned = estimator.generate(context, _decoded_books=work.decoded_books)
     except ValueError as error:
         return None, "conditional_projection:"+str(error)
     paths = tuple(_simulate(x, context.policy, context.target_atoms, "continuation", None, work) for x in conditioned)
@@ -958,7 +984,7 @@ def _simulate(scenario, policy, target, mode, estimator, work):
     times.update(t for t in timers if first.at_ns <= t <= scenario.markets[-1].at_ns)
     work.consume(len(times)-len(scenario.markets))
     for index, at_ns in enumerate(sorted(times)):
-        market = _market_at(scenario, at_ns)
+        market = _market_at(scenario, at_ns, work.decoded_books)
         if market.unknown:
             return PathResult(scenario.identity, scenario.weight, frozen_target, None, None, None,
                               None, None, "reconciliation", tuple(x.base_atoms for x in entry.legs),
@@ -969,11 +995,12 @@ def _simulate(scenario, policy, target, mode, estimator, work):
         if mode == "reference" and not reason and market.at_ns >= policy.reference_exit_ns:
             reason = "reference_exit"
         if mode != "reference" and not reason:
-            quote = value_exit(entry, market, policy, normal=True)
+            quote = value_exit(entry, market, policy, normal=True, _decoded_books=work.decoded_books)
             if quote.closed and quote.net_atoms >= frozen_target:
                 reason = "profit"
         if reason:
-            return _execute_exit(scenario, market, frozen_target, reason, policy, holding_probability)
+            return _execute_exit(scenario, market, frozen_target, reason, policy, holding_probability,
+                                 work.decoded_books)
     return PathResult(scenario.identity, scenario.weight, frozen_target, None, None, None, None, None,
                       "censored", tuple(x.base_atoms for x in entry.legs), holding_probability, ())
 

@@ -31,14 +31,19 @@ Status: open
 
 9. [09 固定 Linux 基线并定位 Shadow Trial 的 CPU 消耗](issues/09-linux-trial-cpu.md)
 10. [10 降低 Trial 竞争并测定单机实例容量](issues/10-linux-cpu-isolation.md)
+11. [11 在单次经济评估内复用场景盘口](issues/11-scenario-book-reuse.md)
+12. [12 复用不可变场景摘要与规则换算结果](issues/12-economic-invariants.md)
 
 执行顺序为固定基线 → 复用评估输入、费率和盘口 → 分离候选评估与展示、消除同帧重复评估 → 复测并判断剩余瓶颈。
 
 ## Frontier
 
+- [12 复用不可变场景摘要与规则换算结果](issues/12-economic-invariants.md)
 - [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
 
 ## Decisions so far
+
+- [11](issues/11-scenario-book-reuse.md) 已完成[盘口复用验收](scenario-book-reuse-report.md)。单档、双档直接评估解码均下降 70%，冻结输入逐游标业务输出一致，缓存随评估释放。
 
 - [10](issues/10-linux-cpu-isolation.md) 已完成[三组正式对照](linux-cpu-isolation-stability-report.md)。统一启用 CPU 2 空闲调度类活动后，六配置各取得五轮正式计时与一轮调度跟踪。独占降低完整 IOC 竞争，试验中的扫描和限额 Trial 仍有时效代价。
 - [10](issues/10-linux-cpu-isolation.md) 已完成[容量细分](linux-cpu-isolation-boundary-report.md)。25 帧/s/实例下五轮计时最大通过档为 20，21 超期，17 也曾失效。同时通过计时与跟踪的最高档为 18。正式窗口仍缺独占和限额合格轮次。

@@ -304,6 +304,12 @@ def decode_depth_snapshot(payload):
 
 def encode_depth_snapshot(book):
     """Canonical depth inverse for offline joint-path replay; same validated wire."""
+    encoded = _pack_depth_snapshot(book)
+    decode_depth_snapshot(encoded)
+    return encoded
+
+
+def _pack_depth_snapshot(book):
     if type(book) is not dict or set(book) - {"sequence_kind", "capture_epoch"} != {"instrument", "rules_version", "sequence", "visible_at_ns",
                                              "bids", "asks", "bids_truncated", "asks_truncated"}:
         raise ValueError("invalid depth fields")
@@ -336,9 +342,7 @@ def encode_depth_snapshot(book):
             payload[offset:offset+16] = ticks.to_bytes(16, "little", signed=True)
             payload[offset+16] = lots is not None
             payload[offset+24:offset+40] = (0 if lots is None else lots).to_bytes(16, "little", signed=True)
-    encoded = bytes(payload)
-    decode_depth_snapshot(encoded)
-    return encoded
+    return bytes(payload)
 
 
 def trade_once(args, session, zig_sequence, host_sequence):
