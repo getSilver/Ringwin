@@ -44,18 +44,19 @@ def collect(log, stages, sizes):
     if (len(windows) != 1 or len(rows["python_decision"]) != 2 or
             len(rows["trade_to_writer_and_host_complete"]) != 6 or
             any(len(rows[stage]) != 4 for stage in (
-                "snapshot_encode", "snapshot_socket_write", "snapshot_socket_read",
-                "gateway_restore", "gateway_attempt_commit", "writer_receipt_commit",
+                "dispatch_evidence_encode", "dispatch_evidence_socket_write",
+                "dispatch_evidence_socket_read", "dispatch_evidence_decode",
+                "gateway_attempt_commit", "writer_receipt_commit",
             ))):
-        raise SystemExit("routed workload differs from the frozen baseline")
+        raise SystemExit("incomplete routed dispatch trace")
     window_start, window_end, _ = windows[0]
     trades = {step: start for start, _, step in rows["trade_to_writer_and_host_complete"]}
-    for write, read in zip(rows["snapshot_socket_write"], rows["snapshot_socket_read"]):
+    for write, read in zip(rows["dispatch_evidence_socket_write"], rows["dispatch_evidence_socket_read"]):
         start, _, sent = write
         _, end, received = read
         if sent != received or not window_start <= start <= end <= window_end:
-            raise SystemExit("snapshot transfer trace did not match the serial dispatch")
-        stages["snapshot_socket_transfer"].append(end - start)
+            raise SystemExit("evidence transfer trace did not match the serial dispatch")
+        stages["dispatch_evidence_socket_transfer"].append(end - start)
     for _, end, command in rows["gateway_attempt_commit"]:
         stages["canonical_trade_to_gateway_attempt_committed"].append(end - trades[5 if command <= 2 else 6])
     for start, end, step in rows["trade_to_writer_and_host_complete"]:
@@ -66,7 +67,7 @@ def collect(log, stages, sizes):
             stages["canonical_trade_no_intent_to_pump_complete"].append(end - start)
     for stage, entries in rows.items():
         stages[stage].extend(end - start for start, end, _ in entries if window_start <= start <= end <= window_end)
-    sizes.extend(size for _, _, size in rows["snapshot_encode"])
+    sizes.extend(size for _, _, size in rows["dispatch_evidence_encode"])
 
 
 def main():
@@ -135,7 +136,7 @@ def main():
         active_seconds=active,
         trades_per_active_second=args.runs * 6 / active,
         commands_per_active_second=args.runs * 4 / active,
-        snapshot_bytes=dict(min=min(sizes), max=max(sizes), samples=len(sizes)),
+        dispatch_evidence_bytes=dict(min=min(sizes), max=max(sizes), samples=len(sizes)),
         stages={stage: distribution(values) for stage, values in sorted(stages.items())},
     )
     (args.output / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")

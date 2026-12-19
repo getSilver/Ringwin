@@ -4,7 +4,8 @@ const trace = @import("../../runtime/hot_path_trace.zig");
 const builtin = @import("builtin");
 const engine = @import("../../runtime/production_engine.zig");
 const formal = @import("../../runtime/production_strategy_host.zig");
-const Owner = @import("../../runtime/decision_writer.zig").Owner;
+const decision_writer = @import("../../runtime/decision_writer.zig");
+const Owner = decision_writer.Owner;
 const durable = @import("../../persistence/durable_store.zig");
 const execution = @import("../../execution/execution_gateway.zig");
 const trading = @import("../../trading/trading_shard.zig");
@@ -540,22 +541,21 @@ const RemoteGateway = struct {
 
     fn fillPair(self: *RemoteGateway, gpa: std.mem.Allocator, owner: *Owner, legs: [2]@import("../../trading/pair_trading_authorization.zig").Leg, reducing: bool) !void {
         const business = @import("../support/linux_role_business.zig");
-        const storage = try gpa.alloc(u8, durable.max_snapshot_bytes);
+        const storage = try gpa.alloc(u8, decision_writer.max_dispatch_handoff_bytes);
         defer gpa.free(storage);
         const first: u64 = if (reducing) 3 else 1;
         for (legs, 0..) |leg, index| {
             const order = owner.shard.oms.orderById(first + index).?;
             const encode_start = trace.stamp(owner.io);
-            const snapshot = try owner.committedSnapshot(storage);
-            trace.record(owner.io, "snapshot_encode", encode_start, snapshot.len);
+            const evidence = try owner.committedSimulationDispatch(&.{first + index}, .{ null, null }, storage);
+            trace.record(owner.io, "dispatch_evidence_encode", encode_start, evidence.len);
             const send_start = trace.stamp(owner.io);
             var writer = self.stream.writer(owner.io, &.{});
-            try writer.interface.writeByte('Y');
-            try writer.interface.writeInt(u64, first + index, .little);
-            try writer.interface.writeInt(u32, @intCast(snapshot.len), .little);
-            try writer.interface.writeAll(snapshot);
+            try writer.interface.writeByte(@intFromEnum(@import("../../runtime/production_runtime.zig").Command.dispatch_committed));
+            try writer.interface.writeInt(u32, @intCast(evidence.len), .little);
+            try writer.interface.writeAll(evidence);
             try writer.interface.flush();
-            trace.record(owner.io, "snapshot_socket_write", send_start, snapshot.len);
+            trace.record(owner.io, "dispatch_evidence_socket_write", send_start, evidence.len);
             const batch = try business.readBatch(self.stream, owner.io);
             trace.record(owner.io, "gateway_handoff_to_receipts", send_start, first + index);
             var lots: i128 = 0;

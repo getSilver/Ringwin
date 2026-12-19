@@ -48,6 +48,8 @@ Status: open
 
 ## Decisions so far
 
+- [08](issues/08-verify-performance.md) 已补采[当前工作树 Linux 验收](linux-08-current-report.md)。两版独立模拟 Gateway 各完成五轮开平仓，恢复、扫描历史和原生扫描上游对照一致。Trial IOC 的 p95 降幅低于冻结基线波动，08 保留在 Frontier。
+
 - [16](issues/16-linux-integrated-verification.md) 已回填 [Linux 组合复测](linux-integrated-verification-report.md)。五条路径通过同资源波动判据，Trial IOC 未达到 15% 建议降幅。08 继续跟踪目标和持续运行证据。
 
 - [15](issues/15-scanner-serialization.md) 已完成[扫描发布序列化验收](scanner-serialization-report.md)。6、48、192 个候选的已有计划路径编码字节下降 16.4%、30.8%、38.7%，快照、回放和 SQLite 历史读回一致。组合尾延迟等待 16。
