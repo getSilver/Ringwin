@@ -3,7 +3,7 @@
 Type: task
 Status: ready-for-agent
 Assignee:
-Blocked by: [02 让完整 IOC 和扫描器复用已发布的模型输入](02-model-inputs.md)、[03 让开仓评估复用费率并保留提交复核](03-fee-revisions.md)、[04 让行情更新与多档采样复用盘口](04-book-sampling.md)、[06 统一完整 IOC 与扫描器的合格数量排序](06-ioc-ranking.md)、[07 离线 Shadow 同帧复用逐数量评估](07-shadow-frame.md)
+Blocked by:
 Parent: [模块地图](../map.md)
 Labels: ready-for-agent
 
@@ -24,7 +24,22 @@ Labels: ready-for-agent
 - [ ] 目标稳态 p95 改善超过预先记录的波动，p99 与扫描时效无超出波动的退化，覆盖不缩减，持续更新内存有界。
 - [x] 样本不足或目标未达时保留未完成状态。按实测占比记录剩余热点和后续建议，不将离线结果认定为生产资格。
 
-## Answer
+## Linux 组合复测
+
+[复测报告](../linux-integrated-verification-report.md) · [逐轮指标](../linux-integrated-verification-metrics.csv) · [原始证据](../linux-integrated-verification-evidence.tar.gz)
+
+08 保持开放。Trial IOC 低于建议降幅，当前分发合同的独立 Gateway 正常开平仓对照、扫描上游新鲜度和长期内存平台仍待实测。
+
+| 原规格验收项 | 16 回填 |
+| --- | --- |
+| 同条件前后对照 | [16](16-linux-integrated-verification.md) 沿用 [09](09-linux-trial-cpu.md) 的冻结输入、解释器、CPU 2 和校准门槛。五条路径各有两版五轮合格样本。CSV 保留冷启动、更新、稳态样本、延迟、吞吐、RSS、逐轮进程 CPU 和主线程调度等待。 |
+| 模型与费率复用 | 读取次数与冻结版一致，完整 IOC 仍调用 135 次模型加载入口，费率历史校验每条 IOC 仍为 9 次。沿用 [14](14-publication-reads.md) 的全量读取及缓存解析结果。 |
+| 多档盘口采样 | 完整 IOC 盘口解码 14151 → 6367，通用资金准入 7124 → 2074，离线 Shadow 7398 → 2298，扫描发布 7429 → 2379，Trial IOC 维持 647。 |
+| 单计划评估与离线 Shadow 复用 | 相对 09 的经济评估次数一致，涵盖阶段 05–07 已纳入冻结版的路径，组合收益主要来自每次评估内部重复工作的减少。逐游标建议与资金准入结果一致。 |
+| 业务与约束一致性 | 55 个完成计时的运行逐游标输出一致，覆盖精确限价、有效期、资金、批准、拒绝、扫描历史读回和 Shadow 建议。正式进程内开平仓、独立 Gateway 重建后查询及 Writer 恢复后的首个修复决定覆盖两版。旧路由探针在首个开仓决定后因旧消息类型中止；报告单列首个 `PythonDecisionLatency` 及缺失范围。 |
+| 尾延迟、扫描时效和持续内存 | 同资源 p95 降幅依次为 32.70%、4.12%、40.42%、31.44%、29.79%。五条均过原波动门槛，Trial IOC 低于 15% 目标。扫描 120 秒窗口逐条一致，固定业务时钟下覆盖和盘口龄一致，RSS 增速在接近诊断缓存上限时放缓。四个合成常驻 Host 各版约 70 秒，RSS 峰值约 90 MiB，待应答批次每 Host 为 1。 |
+
+## 首轮复测记录
 
 五条原离线路径已复测，均未达到稳态 p95 收益门槛。完整 IOC 的 p95 从 68.79 ms 升至 119.04 ms，其 p99 增量仍在基线轮间波动内。其余四条路径的 p95 中位数下降，降幅均小于各自的基线轮间波动。已采范围的业务输出一致。正式 StrategyHost 恢复与权威交易授权仍缺前后对照，08 保留在 Frontier。
 

@@ -12,6 +12,8 @@ Status: open
 
 ## Rules
 
+- 09–16 仅在 Linux 建立基线和复测。历史 Windows 数据仅供追溯。所有新票沿用 09 冻结的 Linux 输入、环境与比较窗口。
+
 - 先留基线，分阶段交付，每阶段独立记录行为与性能证据。只认领当前 Frontier。
 - 遵守 ADR 0007、0012、0017。扫描结果不授予交易权限，TradingShard 保留权威状态和准入决定。
 - 复用现有离线入口，不新增单元测试或测试用例。证据按实际覆盖的分支和运行环境记录。
@@ -42,9 +44,11 @@ Status: open
 
 ## Frontier
 
-- [16 在 Linux 复测五条路径并回填 08](issues/16-linux-integrated-verification.md)
+- [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
 
 ## Decisions so far
+
+- [16](issues/16-linux-integrated-verification.md) 已回填 [Linux 组合复测](linux-integrated-verification-report.md)。五条路径通过同资源波动判据，Trial IOC 未达到 15% 建议降幅。08 继续跟踪目标和持续运行证据。
 
 - [15](issues/15-scanner-serialization.md) 已完成[扫描发布序列化验收](scanner-serialization-report.md)。6、48、192 个候选的已有计划路径编码字节下降 16.4%、30.8%、38.7%，快照、回放和 SQLite 历史读回一致。组合尾延迟等待 16。
 
@@ -68,7 +72,8 @@ Status: open
 - [05](issues/05-single-plan.md) 已让通用资金准入直接使用有类型的经济评估结果，并记录逐帧对照、历史读回和发布成本。
 - [06](issues/06-ioc-ranking.md) 已共享单计划经济评估与候选内数量排序，并记录完整 IOC 逐游标输出、有效期、扫描发布及 Trial 的独立路径证据。
 - [07](issues/07-shadow-frame.md) 已记录离线 Shadow 同帧逐档复用、逐帧一致性和整帧耗时。资金限制仍可使准入选择较小档位。
-- [08](issues/08-verify-performance.md) 已归档[五条离线路径的整体复测](verify-performance-report.md)。已测业务输出一致，五条 p95 均未达到既定收益门槛，正式授权、恢复及长期内存证据仍缺，Frontier 保持开放。
+- [08](issues/08-verify-performance.md) 保留[首轮复测](verify-performance-report.md)和[Linux 调度归因](full-ioc-tail-report.md)作为历史证据。首轮五条路径 p95 均未达到当时的收益门槛。
+- 本轮建议的稳态 p95 降幅为完整 IOC 30%、Trial IOC 15%、通用资金准入 30%、离线 Shadow 25%、扫描发布 20%。验收仍按[既定波动判据](baseline-method.md)逐项核对。
 - 完整模型、Trial IOC、通用资金准入和离线 Shadow 分开计量，扫描器单独报告覆盖率与耗时。
 - 共享计算逻辑。每个 StrategyInstance 仍按当前行情、资金与授权独立决策。
 - 与[扫描历史配对批准](../scanner-history-approval/map.md)和[长日志恢复优化](../shadow-simulation/strategy-host-replay-optimization.md)分别跟踪。
