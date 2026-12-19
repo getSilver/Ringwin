@@ -10,7 +10,7 @@ from opportunity_scanner.scanner_event_history import DAY_MS as WINDOW_MS, Event
 
 
 def encoded(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
 
 
 def detached(value):
@@ -86,9 +86,10 @@ class History:
             self.gaps.append(gap)
         self.gaps = self.gaps[-64:]
 
-    def _put(self, table, kind, identity, row):
+    def _put(self, table, kind, identity, row, *, size=None):
         key = kind, identity
-        size = len(encoded(row).encode())
+        if size is None:
+            size = len(encoded(row))
         self.bytes += size-self.weights.get(key, 0)
         self.weights[key] = size
         table[identity] = row
@@ -199,12 +200,16 @@ class History:
             self._prune(now)
             session, sequence = envelope["session"], int(envelope["sequence"])
             identity = session+":"+str(sequence)
-            fingerprint = hashlib.sha256(encoded([envelope, threshold, wall_ms]).encode()).hexdigest()
             previous = self.batches.get(identity)
             if previous:
                 if previous["payload"] != envelope or previous["threshold"] != threshold or previous["wall_ms"] != wall_ms:
                     raise ValueError("history identity conflict")
                 return
+            batch_row = dict(kind="batches", identity=identity, session=session,
+                             sequence=sequence, wall_ms=wall_ms, payload=envelope, threshold=threshold)
+            # Reuse the detached batch encoding for retry identity and ASCII cache weight.
+            batch_json = encoded(batch_row)
+            fingerprint = hashlib.sha256(batch_json.encode()).hexdigest()
             head = self.batch_heads.get(session)
             if head and sequence <= head[0]:
                 if sequence == head[0] and fingerprint == head[1]:
@@ -250,8 +255,7 @@ class History:
                             if row.get("legs") and all(leg.get("depth") is not None for leg in row["legs"])}
             self._commit_events(changed, observed_at=wall_ms if observed and coverage else None,
                                 coverage=coverage, interrupt=observed and not coverage, route_states=route_states)
-            self._put(self.batches, "batches", identity, dict(kind="batches", identity=identity, session=session,
-                sequence=sequence, wall_ms=wall_ms, payload=envelope, threshold=threshold))
+            self._put(self.batches, "batches", identity, batch_row, size=len(batch_json))
             self.batch_heads[session] = sequence, fingerprint, wall_ms
             for digest, content in evidence.items():
                 if digest in self.artifacts:

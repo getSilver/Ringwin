@@ -617,8 +617,8 @@ def scan(observations, plans, *, at_ns, cursor, max_age_ns, max_skew_ns, scope=N
             **({"scope": scope.display()} if scope is not None else {})}
 
 
-def display_json(snapshot, *, at_ns):
-    """Strategy-side display adapter; refresh expiry even without market events."""
+def display_snapshot(snapshot, *, at_ns):
+    """Refresh display expiry even without market events."""
     b.uint(at_ns)
     if type(snapshot) is not dict or snapshot.get("schema") != SCHEMA or at_ns < int(snapshot["at_ns"]):
         raise b.Rejected("display_snapshot")
@@ -637,5 +637,9 @@ def display_json(snapshot, *, at_ns):
         if fixed and at_ns >= int(fixed["valid_until_ns"]):
             row.update(fixed_notional=None, fixed_notional_reason="expired")
         rows.append(row)
-    return json.dumps(dict(snapshot, at_ns=str(at_ns), candidates=rows),
+    return dict(snapshot, at_ns=str(at_ns), candidates=rows)
+
+
+def display_json(snapshot, *, at_ns):
+    return json.dumps(display_snapshot(snapshot, at_ns=at_ns),
                       sort_keys=True, separators=(",", ":"), allow_nan=False)

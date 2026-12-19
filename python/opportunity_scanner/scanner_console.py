@@ -547,10 +547,12 @@ class ScannerConsole:
                                     supplied_evidence=evidence or {},
                                     **({"quote_candidates": freeze(quote_candidates)} if quote_candidates else {}),
                                     **({"pairs": freeze(pairs)} if pairs is not None else {})))
-            if len(material.encode()) > MAX_BYTES:
+            material_bytes = material.encode()
+            if len(material_bytes) > MAX_BYTES:
                 self._gap("scanner archive capacity")
                 raise ValueError("scanner archive capacity")
-            evidence_digest = hashlib.sha256(material.encode()).hexdigest()
+            evidence_digest = hashlib.sha256(material_bytes).hexdigest()
+            del material_bytes
             envelope["evidence"] = [evidence_digest]
             self.last_evidence = {evidence_digest: material}
             evaluated_pairs = {tuple(map(tuple, row["pair"])) for row in snapshot["candidates"]
@@ -1012,11 +1014,11 @@ class ScannerConsole:
 
     def _envelope(self):
         return dict(schema="scanner_console_v1", session=self.session, config_version=self.config["version"],
-                    sequence=str(self.sequence), snapshot=json.loads(encoded(self.snapshot)), sources=self.sources())
+                    sequence=str(self.sequence), snapshot=self.snapshot, sources=self.sources())
 
     def _refresh_display(self, now):
         if int(self.snapshot["at_ns"]) <= now:
-            refreshed = json.loads(scanner.display_json(self.snapshot, at_ns=now))
+            refreshed = scanner.display_snapshot(self.snapshot, at_ns=now)
             if refreshed["candidates"] != self.snapshot["candidates"] and self.session:
                 self.snapshot = refreshed
                 self.sequence += 1

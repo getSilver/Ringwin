@@ -35,14 +35,18 @@ Status: open
 12. [12 复用不可变场景摘要与规则换算结果](issues/12-economic-invariants.md)
 13. [13 减少多数量深度计算与精确运算开销](issues/13-exact-multitier.md)
 14. [14 减少未变模型与费率发布的文件读取](issues/14-publication-reads.md)
+15. [15 减少扫描快照和历史发布中的重复序列化](issues/15-scanner-serialization.md)
+16. [16 在 Linux 复测五条路径并回填 08](issues/16-linux-integrated-verification.md)
 
-执行顺序为固定基线 → 复用评估输入、费率和盘口 → 分离候选评估与展示、消除同帧重复评估 → 复测并判断剩余瓶颈。
+09 固定 Linux 基线后，优先处理 10 的 CPU 竞争和 11 的场景盘口。12、13 依次按剩余热点推进，14 和 15 各自依赖 09。16 汇总四条工作线，将证据交给 08 判定。
 
 ## Frontier
 
-- [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
+- [16 在 Linux 复测五条路径并回填 08](issues/16-linux-integrated-verification.md)
 
 ## Decisions so far
+
+- [15](issues/15-scanner-serialization.md) 已完成[扫描发布序列化验收](scanner-serialization-report.md)。6、48、192 个候选的已有计划路径编码字节下降 16.4%、30.8%、38.7%，快照、回放和 SQLite 历史读回一致。组合尾延迟等待 16。
 
 - [14](issues/14-publication-reads.md) 已完成 [Linux 发布读取验收](publication-reads-report.md)。外部文件缺少可信发布身份，模型与费率继续完整读取，稳态复用解析结果。
 
