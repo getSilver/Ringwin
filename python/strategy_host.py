@@ -47,23 +47,31 @@ class RecoveryNeeded(RuntimeError):
         self.last_cursor = last_cursor
 
 
-def _crc32c_table():
+def _crc32c_tables():
     entries = []
     for value in range(256):
         crc = value
         for _ in range(8):
             crc = (crc >> 1) ^ (0x82F63B78 if crc & 1 else 0)
         entries.append(crc)
-    return tuple(entries)
+    tables = [tuple(entries)]
+    for _ in range(3):
+        tables.append(tuple((crc >> 8) ^ entries[crc & 0xFF] for crc in tables[-1]))
+    return tuple(tables)
 
 
-_CRC32C_TABLE = _crc32c_table()
+_CRC32C_TABLES = _crc32c_tables()
 
 
 def crc32c(data):
+    t0, t1, t2, t3 = _CRC32C_TABLES
     crc = 0xFFFFFFFF
-    for byte in data:
-        crc = (crc >> 8) ^ _CRC32C_TABLE[(crc ^ byte) & 0xFF]
+    end = len(data) & ~3
+    for (word,) in struct.iter_unpack("<I", memoryview(data)[:end]):
+        crc ^= word
+        crc = t3[crc & 0xFF] ^ t2[(crc >> 8) & 0xFF] ^ t1[(crc >> 16) & 0xFF] ^ t0[crc >> 24]
+    for byte in data[end:]:
+        crc = (crc >> 8) ^ t0[(crc ^ byte) & 0xFF]
     return crc ^ 0xFFFFFFFF
 
 

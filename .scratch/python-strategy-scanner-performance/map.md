@@ -1,6 +1,6 @@
 # Python 跨 Venue 策略与机会扫描器性能优化
 
-Status: open
+Status: closed
 
 ## Destination
 
@@ -44,11 +44,13 @@ Status: open
 
 ## Frontier
 
-- [08 核对整体决策一致性与尾延迟收益](issues/08-verify-performance.md)
+无待办任务。
 
 ## Decisions so far
 
-- [08](issues/08-verify-performance.md) 已补采[当前工作树 Linux 验收](linux-08-current-report.md)。两版独立模拟 Gateway 各完成五轮开平仓，恢复、扫描历史和原生扫描上游对照一致。Trial IOC 的 p95 降幅低于冻结基线波动，08 保留在 Frontier。
+- [08](issues/08-verify-performance.md) 已通过[最终 Linux 验收](linux-08-followup-report.md)。Trial IOC 相对 09 的稳态 p95 下降 25.12%，五路径通过预先记录的判据。扫描诊断缓存保持原容量，六分钟窗口最后一分钟 RSS 为 45.33–45.45 MiB。
+
+- [08](issues/08-verify-performance.md) 的[前一轮 Linux 验收](linux-08-current-report.md)补齐独立模拟 Gateway、恢复、扫描历史和原生扫描上游对照。当时 Trial IOC 的 p95 降幅低于基线波动。
 
 - [16](issues/16-linux-integrated-verification.md) 已回填 [Linux 组合复测](linux-integrated-verification-report.md)。五条路径通过同资源波动判据，Trial IOC 未达到 15% 建议降幅。08 继续跟踪目标和持续运行证据。
 

@@ -91,21 +91,17 @@ def check_opening_fees(outputs, source):
             raise ValueError("fees_version_missing")
         path, deployed_scopes = source
         if current is None:
-            from opportunity_scanner.fee_schedules import FeeSchedules, percent_ppm
+            from opportunity_scanner.fee_schedules import FeeSchedules
 
             current = FeeSchedules(path)
         scopes = tuple(deployed_scopes[(member.exchange_account_identity, member.instrument_identity)]
                        for member in members)
         if maker:
             scopes += (deployed_scopes[(output.peer_account, output.peer_instrument)],)
-        current.require_opening(output.fee_version, scopes)
-        rows = {(int(row["venue"]), int(row["account"]), row["product"]): row
-                for row in current.view()["rows"]}
-        for index, ((venue, account, instrument), product) in enumerate(scopes):
-            row = rows[(venue, account, product)]
+        payments = current.require_opening(output.fee_version, scopes)
+        for index, (((_, account, instrument), _), (asset, maker_rate, taker_rate)) in enumerate(zip(scopes, payments)):
             post_only = maker and index == 0 and output.member.time_in_force == "post-only"
-            rate = max(0, percent_ppm(row["maker_percent" if post_only else "taker_percent"]))
-            charges[(account, instrument)] = int(row["fee_asset"]), rate
+            charges[(account, instrument)] = asset, maker_rate if post_only else taker_rate
     return charges
 
 

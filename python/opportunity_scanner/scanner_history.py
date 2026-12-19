@@ -5,6 +5,8 @@ import json
 import secrets
 from threading import RLock
 import time
+from typing import NamedTuple
+import zlib
 
 from opportunity_scanner.scanner_event_history import DAY_MS as WINDOW_MS, EventHistory, RETENTION_MS
 
@@ -15,6 +17,18 @@ def encoded(value):
 
 def detached(value):
     return json.loads(encoded(value))
+
+
+class DiagnosticBatch(NamedTuple):
+    wall_ms: int
+    session: str
+    body: bytes
+
+
+class ReplayArtifact(NamedTuple):
+    wall_ms: int
+    size: int
+    body: bytes
 
 
 class History:
@@ -109,7 +123,10 @@ class History:
         cutoff = now-WINDOW_MS
         if self.event_store is not None:
             self.event_store.prune(now)
-        for table, kind in ((self.records, "records"), (self.batches, "batches"), (self.events, "events")):
+        for identity, batch in list(self.batches.items()):
+            if batch.wall_ms < cutoff:
+                self._drop(self.batches, "batches", identity)
+        for table, kind in ((self.records, "records"), (self.events, "events")):
             if kind == "events" and self.event_store is not None:
                 for identity, row in list(table.items()):
                     if row["last_wall_ms"] < now-RETENTION_MS:
@@ -120,8 +137,8 @@ class History:
                 if row.get("last_wall_ms", row["wall_ms"]) < cutoff:
                     self._drop(table, kind, identity)
         self.batch_heads = {key: head for key, head in self.batch_heads.items() if head[2] >= cutoff}
-        for digest, (_, stamp) in list(self.artifacts.items()):
-            if stamp < cutoff:
+        for digest, artifact in list(self.artifacts.items()):
+            if artifact.wall_ms < cutoff:
                 self._drop_artifact(digest)
         self.gaps = [gap for gap in self.gaps if gap["wall_ms"] >= cutoff]
 
@@ -149,8 +166,7 @@ class History:
                 self._gap(now, "history_memory_capacity")
 
     def _drop_artifact(self, digest):
-        content, _ = self.artifacts.pop(digest)
-        self.evidence_bytes -= len(content.encode())
+        self.evidence_bytes -= self.artifacts.pop(digest).size
 
     def record(self, kind, identity, payload, *, session="", sequence=0, wall_ms=None, sources=None):
         payload = detached(payload)
@@ -202,6 +218,7 @@ class History:
             identity = session+":"+str(sequence)
             previous = self.batches.get(identity)
             if previous:
+                previous = json.loads(zlib.decompress(previous.body))
                 if previous["payload"] != envelope or previous["threshold"] != threshold or previous["wall_ms"] != wall_ms:
                     raise ValueError("history identity conflict")
                 return
@@ -255,13 +272,15 @@ class History:
                             if row.get("legs") and all(leg.get("depth") is not None for leg in row["legs"])}
             self._commit_events(changed, observed_at=wall_ms if observed and coverage else None,
                                 coverage=coverage, interrupt=observed and not coverage, route_states=route_states)
-            self._put(self.batches, "batches", identity, batch_row, size=len(batch_json))
+            batch = DiagnosticBatch(wall_ms, session, zlib.compress(batch_json.encode("ascii"), level=1))
+            self._put(self.batches, "batches", identity, batch, size=len(batch_json))
             self.batch_heads[session] = sequence, fingerprint, wall_ms
             for digest, content in evidence.items():
                 if digest in self.artifacts:
                     self._drop_artifact(digest)
-                self.artifacts[digest] = content, wall_ms
-                self.evidence_bytes += len(content.encode())
+                raw = content.encode()
+                self.artifacts[digest] = ReplayArtifact(wall_ms, len(raw), zlib.compress(raw, level=1))
+                self.evidence_bytes += len(raw)
             self._trim(now)
 
     def _commit_events(self, changed, *, observed_at=None, coverage=None, interrupt=True, route_states=None):
@@ -381,7 +400,8 @@ class History:
     def artifact(self, digest):
         with self.lock:
             self._prune(self._now(), force=True)
-            return self.artifacts[digest][0] if digest in self.artifacts else None
+            artifact = self.artifacts.get(digest)
+            return zlib.decompress(artifact.body).decode() if artifact is not None else None
 
     def _event_view(self, row, cutoff):
         item = detached(row)
@@ -409,7 +429,15 @@ class History:
         with self.lock:
             now = self._now()
             self._prune(now, force=True)
-            source = self._event_rows(now) if kind == "events" else self.batches.values() if kind == "batches" else (
+            if kind == "batches":
+                selected = sorted(
+                    (batch.wall_ms, identity, batch.body)
+                    for identity, batch in self.batches.items()
+                    if (session is None or session == batch.session)
+                    and (since_wall_ms is None or since_wall_ms <= batch.wall_ms)
+                    and (until_wall_ms is None or batch.wall_ms < until_wall_ms))
+                return [json.loads(zlib.decompress(body)) for _, _, body in selected[offset:offset+limit]]
+            source = self._event_rows(now) if kind == "events" else (
                 row for row in self.records.values() if row["kind"] == kind)
             if kind == "summaries":
                 source = [dict(kind=kind, identity="current", session="", sequence=0, wall_ms=now, payload=self.summarize())]

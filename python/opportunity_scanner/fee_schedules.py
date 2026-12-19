@@ -43,10 +43,11 @@ class FeeSchedules:
                 raw = stream.read(MAX_BYTES + 1)
         except FileNotFoundError:
             self._document = dict(schema=SCHEMA, version="0", revisions=[])
+            self._current = {}
         else:
             if len(raw) > MAX_BYTES:
                 raise ValueError("fee schedule capacity")
-            self._document = self._decode(raw)
+            self._document, self._current = self._decode(raw)
 
     @staticmethod
     @lru_cache(maxsize=1)
@@ -60,7 +61,19 @@ class FeeSchedules:
             raise ValueError("fee schedule version")
         for rows in doc["revisions"]:
             FeeSchedules._validate_rows(rows)
-        return doc
+        return doc, FeeSchedules._index_current(doc)
+
+    @staticmethod
+    def _payment(row):
+        # Admission never banks on an unconfirmed rebate.
+        return (int(row["fee_asset"]), max(0, percent_ppm(row["maker_percent"])),
+                max(0, percent_ppm(row["taker_percent"])))
+
+    @staticmethod
+    def _index_current(doc):
+        revisions = doc["revisions"]
+        return {(row["venue"], row["account"], row["product"]): FeeSchedules._payment(row)
+                for row in (revisions[-1] if revisions else ())}
 
     @staticmethod
     def _validate_rows(rows):
@@ -101,6 +114,7 @@ class FeeSchedules:
             doc["version"] = str(len(doc["revisions"]))
             atomic_json(self.path, doc, MAX_BYTES)
             self._document = doc
+            self._current = self._index_current(doc)
             return self.view()
 
     def rule(self, observation, *, version=None):
@@ -111,16 +125,16 @@ class FeeSchedules:
             index = uint_text(version, minimum=1)
             if index > len(self._document["revisions"]):
                 raise ValueError("unknown fee version")
-            row = next((r for r in self._document["revisions"][index-1]
-                        if (r["venue"], r["account"], r["product"]) ==
-                        (str(observation.venue), str(observation.account), observation.kind)), None)
-            if row is None:
+            scope = str(observation.venue), str(observation.account), observation.kind
+            if version == self._document["version"]:
+                payment = self._current.get(scope)
+            else:
+                payment = next((self._payment(row) for row in self._document["revisions"][index-1]
+                                if (row["venue"], row["account"], row["product"]) == scope), None)
+            if payment is None:
                 raise ValueError("fees_missing_leg:" + ":".join(map(str, observation.identity)))
-            # Admission never banks on an unconfirmed rebate. Actual fees/rebates
-            # remain canonical execution facts in the core ledger.
-            return FeeRule(observation.rules.instrument, observation.rules.version, int(row["fee_asset"]),
-                           max(0, percent_ppm(row["taker_percent"])), max(0, percent_ppm(row["maker_percent"])),
-                           0, (1 << 127)-1)
+            asset, maker, taker = payment
+            return FeeRule(observation.rules.instrument, observation.rules.version, asset, taker, maker, 0, (1 << 127)-1)
 
     def require_current(self, version):
         with self.lock:
@@ -139,8 +153,10 @@ class FeeSchedules:
             raise ValueError("fees_version_missing")
         with self.lock:
             self.require_current(version)
-            rows = self._document["revisions"][-1]
-        scopes = {(row["venue"], row["account"], row["product"]) for row in rows}
-        for (venue, account, instrument), product in legs:
-            if (str(venue), str(account), product) not in scopes:
-                raise ValueError(f"fees_missing_leg:{venue}:{account}:{instrument}")
+            payments = []
+            for (venue, account, instrument), product in legs:
+                payment = self._current.get((str(venue), str(account), product))
+                if payment is None:
+                    raise ValueError(f"fees_missing_leg:{venue}:{account}:{instrument}")
+                payments.append(payment)
+            return tuple(payments)
