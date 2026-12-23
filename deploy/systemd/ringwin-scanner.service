@@ -1,0 +1,23 @@
+[Unit]
+Description=RingWin public scanner and BTC virtual execution pilot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ringwin-scanner
+Group=ringwin-scanner
+WorkingDirectory=/opt/ringwin-scanner/app
+ExecStart=/opt/ringwin-scanner/venv/bin/python -B python/control_plane_node.py --directory /var/lib/ringwin-scanner --ui /opt/ringwin-scanner/app/ui/index.html --port 8765 --shadow
+StateDirectory=ringwin-scanner
+StateDirectoryMode=0700
+UMask=0077
+LimitSTACK=512M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

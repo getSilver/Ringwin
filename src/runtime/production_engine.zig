@@ -779,6 +779,8 @@ pub const Engine = struct {
                 if (!binding.strategy_active or shard.strategyFenced(strategy) or binding.portfolio_identity != process.portfolio or
                     binding.strategy_config_version != process.config_version or binding.host_activation_identity != 0 or
                     shard.fencing_token != process.session.fencing) return error.StrategyBindingMismatch;
+                // A recovered strategy can still have the previous session's full journal tail.
+                if (process.restoring_binding) try self.owner.checkpointCommittedTail();
                 if (!shard.pairTradingScopeBound(strategy))
                     try commitStrategyFact(self.owner, .{ .pair_trading_scope_bound = strategy });
                 if (process.predecessor) |predecessor| {

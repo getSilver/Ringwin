@@ -1,7 +1,7 @@
 # 01 Linux 动态原生策略独立发布、切换与恢复
 
 Type: spec
-Status: open
+Status: resolved
 Assignee:
 Blocked by:
 Parent: [模块地图](../map.md)
@@ -53,7 +53,7 @@ Linux Engine 随首版交付动态策略运行能力。操作员通过现有 Web
 
 ### 完成条件
 
-- [ ] 用同一 Engine 映像运行全过程。首个实例直接绑定签名动态包 A；独立构建并安装内容不同的策略包 B 后，Engine 的进程身份和 generation 连续。库内容与签名包不符或 ABI 不兼容时，目标版本无法成为 Ready。
+- [x] 用同一 Engine 映像运行全过程。首个实例直接绑定签名动态包 A；独立构建并安装内容不同的策略包 B 后，Engine 的进程身份和 generation 连续。库内容与签名包不符或 ABI 不兼容时，目标版本无法成为 Ready。
 - [x] A 在 Ready 时触发行情无订单命令。显式启用后，已批准配对产生一组完整双腿候选，两个模拟回报由原 Writer 提交。记录包摘要、实例身份、屏障和订单身份。
 - [x] 策略进程停止响应期间 Writer 仍然推进。该进程崩溃后 Engine 仍可提交在途订单回报与对账。旧会话迟到输出无法增加订单命令数。
 - [x] Web 手动恢复同一签名版本时，实例身份延续，会话更新。完整重放在相同屏障得到一致的私有状态摘要、游标和下一意图序号，恢复期间历史命令数不因重放增加；历史不足时无法启用。
@@ -88,3 +88,16 @@ OMS 提交 105 和原 Writer 的 Filled 回报提交 129、147。撤销配对的
 [工单 07 的中断恢复证据](07-recover-interrupted-cutover.md#验收) 对照了排空前失败、排空后手动恢复旧实例、激活回执丢失和暂时无法查询事实，并核对原操作重试时的后继身份与激活事实数量。
 
 [工单 08 的回退证据](08-forward-rollback.md#验收) 记录了原签名包校验、持久回退屏障、同一 VirtualPortfolio 的历史承接，以及回退实例无权 Ready 和显式启用后的价格边界行为。
+
+## 模块整体验收
+
+2026-12-07 通过 Windows 任务计划程序独立运行 WSL1 验收。正式 Linux Engine、Market Feed 和模拟 Execution Gateway 使用 SHA-256 为 `73c5b3bb6c3c5b320c7a6b37d42a725ce7b0556dc314d571afdfa8d33070987e` 的 ReleaseSafe 映像。Web 使用 `9b164af2` 的已提交源码。
+
+- **同一进程部署、换代和回退。** Engine PID 20、启动 tick 1341、generation 1 连续。Web 先拒绝实际 ABI 不符和已安装库摘要不符的绑定，再将首个有效实例绑定到签名包 A。原 Engine 安装独立签名包 B，持久切至 B，再于 117 回退到 A 的新实例并停在无权 Ready。显式启用后，Writer 在 139 提交双腿命令，至 181 提交两腿模拟成交。[单进程主链](../../build/native-strategy-module/20261207-134432/single-engine.log)
+- **交易、失效和恢复。** 同一映像分别验收 A 的双腿成交、进程退出、响应超时、迟到候选抑制和缺段拒绝。完整重放在屏障 152 保留两条历史命令并返回无权 Ready，独立续跑场景显式启用后在 113 提交 IntentSequence 5、6。带两条历史命令的场景在后续准入时仍触发工单 05 记录的 `AdmissionCapacity`。[A 的成交](../../build/native-strategy-module/20261207-134432/trade-a.log) · [进程退出](../../build/native-strategy-module/20261207-134817/fault-exit.log) · [响应超时](../../build/native-strategy-module/20261207-134432/fault-timeout.log) · [迟到候选](../../build/native-strategy-module/20261207-134432/fault-late.log) · [缺段拒绝](../../build/native-strategy-module/20261207-134432/signed-history-missing.log) · [历史重放](../../build/native-strategy-module/20261207-135202/recover-history.log) · [序号续跑](../../build/native-strategy-module/20261207-134432/recover-continuity.log)
+- **切换门槛和中断。** 同一映像复验挂单或对账责任未闭合时拒绝换代、排空前拒绝、排空后恢复原实例、回执丢失后复用原后继，以及事实暂不可确认时停权。已确认 B 在显式启用后提交两腿模拟成交。[责任门槛](../../build/native-strategy-module/20261207-134432/cutover-guard.log) · [排空前](../../build/native-strategy-module/20261207-134432/cutover-pre-drain.log) · [排空后](../../build/native-strategy-module/20261207-134432/cutover-draining.log) · [提交后](../../build/native-strategy-module/20261207-134432/cutover-committed.log) · [事实暂未确认](../../build/native-strategy-module/20261207-134432/cutover-unconfirmed.log)
+- **回退历史。** 原四笔 Filled 订单、成交、持仓和账本延续至屏障 185，命令 1–4 无可派发证据。WSL1 的模拟种子生成程序在 `__zig_probe_stack` 发生段错误。2026-12-07 在远程原生 Linux 6.8 上用同一个种子生成二进制重建了闭合模拟周期，并用上述 Engine 映像重新通过快照对照与 Gateway 检查。[WSL1 种子生成](../../build/native-strategy-module/20261207-135202/seed.log) · [远程种子生成](../../build/native-strategy-module/remote-rerun/evidence/results/seed.log) · [远程快照对照](../../build/native-strategy-module/remote-rerun/evidence/results/history-snapshots.log) · [远程旧命令派发检查](../../build/native-strategy-module/remote-rerun/evidence/results/history.log)
+
+修复前，远程同版本恢复在屏障 152 保留两条已提交命令并返回无权 Ready。重新启用后，屏障 159 的两腿候选在 Writer 预检被 `AdmissionCapacity` 拒绝，未新增命令。日志段容量为 196,608 字节，两腿准入和安全预留分别占 25,628 与 93,146 字节，现有日志尾最多可占 77,834 字节。当时活动段实际占 108,453 字节，超出门槛 30,619 字节。[远程恢复](../../build/native-strategy-module/remote-rerun/evidence/results/recovery-full.log) · [日志段长度](../../build/native-strategy-module/remote-rerun/evidence/results/recovery-journal-sizes.log) · [预算计算](../../build/native-strategy-module/remote-rerun/journal-budget.log)
+
+修复后，恢复实例在显式 EnableTrading 提交授权前执行 Writer 的持久 checkpoint。远程闭合历史场景的原日志尾为 106,440 字节，Writer 在 163 提交 checkpoint、167 提交 Host 激活，180 接纳恢复后的双腿 IntentSequence 3、4，生成命令 5、6。原四笔 Filled 订单和经济摘要保持一致，Engine 进程和 generation 连续。原周期仍开放的场景通过容量预检后，候选在 166 被 `instrument_occupied` 拒绝。[远程闭合历史复验](../../build/native-strategy-module/recovery-fix/evidence/results/recovery-closed.log) · [快照对照](../../build/native-strategy-module/recovery-fix/evidence/results/recovery-closed-snapshots.log) · [原周期占用](../../build/native-strategy-module/recovery-fix/rejection.log)

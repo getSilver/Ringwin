@@ -1,6 +1,6 @@
 # Linux 原生策略热加载
 
-Status: open
+Status: closed
 
 ## Destination
 
@@ -61,6 +61,9 @@ Status: open
 
 [工单 08](issues/08-forward-rollback.md#验收) 已验收同一 VirtualPortfolio 的历史签名内容回退。
 原 Engine 排空 B 后持久激活新的无权实例，延续原订单和经济历史，显式启用后按 A 的价格边界出单。
+
+[模块整体验收](issues/01-native-strategy-hot-reload.md#模块整体验收) 将主链和分支证据固定到同一 Engine 映像。
+同一 Engine 进程拒绝库摘要和 ABI 不符的绑定，随后完成签名包 A 首次绑定、切向 B、回退及显式启用后的双腿模拟成交。
 
 ## Not yet specified
 

@@ -35,8 +35,8 @@ pub fn provision(init: std.process.Init, dir: std.Io.Dir, owner: *writer.Owner, 
     defer parsed.deinit();
     const opening = parsed.value;
     if (run.accounts.len != 2 or run.accounts[0].venue != 1 or run.accounts[1].venue != 21 or
-        run.accounts[0].rules.len != 1 or run.accounts[1].rules.len != 1 or
-        run.accounts[0].settlement_asset == run.accounts[1].settlement_asset) return error.InvalidShadowOpening;
+        run.accounts[0].rules.len != 1 or run.accounts[1].rules.len != 1) return error.InvalidShadowOpening;
+    const shared_settlement = run.accounts[0].settlement_asset == run.accounts[1].settlement_asset;
 
     var deployment: allocation.Configuration = .{};
     try deployment.apply(.{ .begin = .{
@@ -44,16 +44,23 @@ pub fn provision(init: std.process.Init, dir: std.Io.Dir, owner: *writer.Owner, 
         .epoch = 1,
         .domain_count = 1,
         .account_count = 2,
-        .asset_count = 2,
+        .asset_count = if (shared_settlement) 1 else 2,
         .account_limit_count = 2,
         .ownership_count = 2,
         .slice_count = 2,
         .expected_digest = @splat(1),
     } });
     try deployment.apply(.{ .domain = .{ .identity = 1, .stream = run.decisionStream(), .portfolio = run.portfolio } });
+    if (shared_settlement) {
+        try deployment.apply(.{ .asset_limit = .{
+            .asset = run.accounts[0].settlement_asset,
+            .atoms = try std.math.add(i128, run.accounts[0].risk_budget_atoms, run.accounts[1].risk_budget_atoms),
+        } });
+    }
     for (run.accounts) |account| {
         try deployment.apply(.{ .account = .{ .identity = account.identity, .venue = account.venue } });
-        try deployment.apply(.{ .asset_limit = .{ .asset = account.settlement_asset, .atoms = account.risk_budget_atoms } });
+        if (!shared_settlement)
+            try deployment.apply(.{ .asset_limit = .{ .asset = account.settlement_asset, .atoms = account.risk_budget_atoms } });
         try deployment.apply(.{ .account_limit = .{ .account = account.identity, .asset = account.settlement_asset, .atoms = account.risk_budget_atoms } });
         try deployment.apply(.{ .slice = .{ .account = account.identity, .asset = account.settlement_asset, .domain = 1, .atoms = account.risk_budget_atoms } });
         try deployment.apply(.{ .ownership = .{ .account = account.identity, .instrument = account.rules[0].instrument, .domain = 1 } });

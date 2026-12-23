@@ -191,7 +191,15 @@ test "successor refuses active cycles unknown work late facts positions and resi
             },
             .unknown => run.shard.oms.recovery_only = true,
             .late_fact => run.shard.open_economic_fact_count = 1,
-            .position => run.shard.economic_projection.portfolio.swap.quantity = 1,
+            .position => {
+                const projection = &run.shard.economic_projection;
+                // Model a legacy position without instrument ownership on either layer.
+                for ([_]*@TypeOf(projection.portfolio){ &projection.portfolio, &projection.exchange }) |layer| {
+                    layer.instrument_position_count = 0;
+                    layer.swap = .{ .quantity = 1, .open_cost_atoms = 1 };
+                }
+                try projection.assertClosed();
+            },
             .residual => {
                 run.shard.cycles.residual_lifecycle.live[0] = .{ .strategy = run.shard.strategy_identity, .remaining = 1 };
                 run.shard.cycles.residual_lifecycle.live_count = 1;

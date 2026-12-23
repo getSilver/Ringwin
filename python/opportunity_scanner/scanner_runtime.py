@@ -6,7 +6,6 @@ activated-registry projection. No credentials or execution capability.
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import replace
 from fractions import Fraction
-from functools import cache
 import hashlib
 import copy
 import json
@@ -14,22 +13,24 @@ import os
 from pathlib import Path
 import secrets
 import subprocess
-import sys
 import threading
 import time
 from typing import NamedTuple, Optional
 import urllib.request
 from urllib.parse import urlsplit
+from uuid import UUID
 
 from strategies.cross_venue import arbitrage_economics as economics
+from strategies.cross_venue import virtual_execution
+from strategies.cross_venue.arbitrage_admission import trial_ioc
 from strategies.cross_venue.arbitrage_fx_archive import read_fx_sample
 from opportunity_scanner.arbitrage_scanner import Observation, compatible_pairs
 from opportunity_scanner.scanner_console import CanonicalSource, CatalogueEntry, ScannerConsole
-from opportunity_scanner.scanner_config import atomic_json, _object
+from opportunity_scanner.scanner_config import atomic_json, uint_text, _object
 from opportunity_scanner.scanner_history import History
 from opportunity_scanner.scanner_segments import CaptureSegments, CaptureStorageError
 from opportunity_scanner.scanner_assets import AssetBindings
-from opportunity_scanner.scanner_evaluation import EvaluationInputs
+from opportunity_scanner.scanner_evaluation import EvaluationInputs, system_evaluation_clock_id as _system_evaluation_clock_id
 from opportunity_scanner.scanner_stream import DepthStream, Subscription
 from strategy_instance import NativeAuthority
 
@@ -409,36 +410,15 @@ class PublicTransport:
         return self.adapters[binding["venue"]].request(self, "book", binding["environment"], binding["product"], binding["symbol"])
 
 
-@cache
-def _system_evaluation_clock_id():
-    """Keep registered deadlines across process restarts within the same OS clock."""
-    try:
-        if os.name == "nt":
-            powershell = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
-            identity = subprocess.check_output(
-                [str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-                 "$ErrorActionPreference='Stop'; $os=Get-CimInstance Win32_OperatingSystem; "
-                 "$os.CSName + ':' + $os.LastBootUpTime.ToUniversalTime().Ticks"],
-                timeout=5, stderr=subprocess.DEVNULL, text=True, creationflags=subprocess.CREATE_NO_WINDOW).strip()
-            if identity and identity.rpartition(":")[2].isdigit():
-                return "windows:" + hashlib.sha256(identity.encode()).hexdigest()
-        elif sys.platform == "linux":
-            boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
-            namespace = Path("/proc/self/ns/time")
-            if boot:
-                return f"linux:{boot}:{namespace.stat().st_ino if namespace.exists() else 0}"
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
-        pass
-    return None
-
-
 class ScannerRuntime:
     def __init__(self, directory, *, transport=None, clock=time.monotonic_ns,
                  utc_clock=time.time_ns, automatic=True, asset_provider=None, adapters=DEFAULT_SCANNER_ADAPTERS,
-                 evaluation_clock_id=None, depth_subscriptions_per_source=DEPTH_SUBSCRIPTIONS_PER_SOURCE):
+                 evaluation_clock_id=None, depth_subscriptions_per_source=DEPTH_SUBSCRIPTIONS_PER_SOURCE,
+                 shadow_enabled=False):
         if type(depth_subscriptions_per_source) is not int or depth_subscriptions_per_source < 0:
             raise ValueError("depth subscription limit must be a nonnegative integer")
         self.depth_subscriptions_per_source = depth_subscriptions_per_source
+        self.shadow_enabled = shadow_enabled
         configuration = dict(schema=1, assets=[], bindings=[])
         bindings = []
         self.directory = Path(directory).resolve()
@@ -454,6 +434,13 @@ class ScannerRuntime:
         self.asset_binding_digest = None
         from opportunity_scanner.fee_schedules import FeeSchedules
         self.fees = FeeSchedules(self.directory/"manual-fees.json")
+        trial_path = self.directory/"scanner-trial.json"
+        self.trial = json.loads(trial_path.read_bytes()) if trial_path.is_file() else None
+        if self.trial is not None:
+            if set(self.trial) != {"max_quote", "minimum_edge_bp"}:
+                raise ValueError("scanner trial requires max_quote and minimum_edge_bp")
+            economics.integer(self.trial["max_quote"], 1)
+            economics.integer(self.trial["minimum_edge_bp"])
         clock_id = evaluation_clock_id
         if clock_id is None and clock is time.monotonic_ns:
             clock_id = _system_evaluation_clock_id()
@@ -1227,6 +1214,7 @@ class ScannerRuntime:
                     and (previous.book == depth or
                     self.evidence[identity]["raw_sha256"] == result["raw_sha256"])):
                 # Preserve the canonical time and archive evidence of duplicate snapshots.
+                self.failures.pop(identity, None)
                 return
             self.observations[identity] = replace(current, book=depth, continuous=result["healthy"])
         captured_environment = worker[2]["environment"]
@@ -1348,6 +1336,75 @@ class ScannerRuntime:
         if issue:
             raise ValueError(f"current evaluated candidate required: {issue}")
 
+    def _shadow_pair(self, selected):
+        legs = {}
+        for identity in selected:
+            row = self.bindings[identity]
+            if row["environment"] != "production":
+                continue
+            if (row["venue"], row["product"], row["symbol"]) in (
+                    (1, "spot", "BTC-USDT"), (21, "linear", "BTC")):
+                codes = self._asset_codes(row, self.adapters[row["venue"]])
+                if (codes["base"], codes["quote"]) == ("BTC", "USDT"):
+                    legs[row["venue"]] = identity
+        return (legs[1], legs[21]) if len(legs) == 2 else ()
+
+    def _shadow_status(self, now):
+        if self.console.desired != "running" or self.console.settings_pending:
+            return dict(state="stopped")
+        pair = self._shadow_pair(self.console._selected())
+        issue = self._book_issue(pair, now) if pair else "scope_missing"
+        if issue:
+            return dict(state="pending", reason=issue)
+        buy, sell = (self.observations[i] for i in pair)
+        ask = buy.depth["asks"][0][0] * buy.rules.tick_quote_atoms_per_base_atom
+        bid = sell.depth["bids"][0][0] * sell.rules.tick_quote_atoms_per_base_atom
+        return dict(state="ready", pair=[list(map(str, leg)) for leg in pair],
+                    gross_edge_bp=economics.ratio(economics.edge_bp(bid - ask, ask)),
+                    positive_gross_edge=bid > ask, trading_qualified=False)
+
+    def execute_shadow(self, request):
+        if (type(request) is not dict or request.keys() != {"request_id", "budget_usdt"}
+                or type(request["request_id"]) is not str):
+            raise ValueError("shadow request requires request_id and budget_usdt")
+        identity = UUID(request["request_id"]).hex
+        budget = uint_text(request["budget_usdt"], minimum=1, maximum=5000)
+        path = self.directory / "scanner-shadow" / (identity + ".json")
+        with self.console.lock:
+            if path.is_file():
+                result = json.loads(path.read_bytes())
+                if result["budget_usdt"] != str(budget):
+                    raise ValueError("shadow request identity conflict")
+                return result
+            if self.console.desired != "running" or self.console.settings_pending:
+                raise ValueError("start the scanner before submitting a shadow order")
+            with self.source.lock, self.lock:
+                pair = self._shadow_pair(self.console._selected())
+                if not pair:
+                    raise ValueError("select OKX BTC-USDT spot and Hyperliquid BTC perpetual")
+                now = self.clock()
+                issue = self._book_issue(pair, now)
+                if issue:
+                    raise ValueError(f"shadow depth unavailable: {issue}")
+                observations = tuple(self.observations[i] for i in pair)
+                if any(o.market_source[2] != "venue_public" or o.market_source[0] != "production"
+                       for o in observations):
+                    raise ValueError("shadow execution requires live production public depth")
+                orders = virtual_execution.execute(observations, budget * 10**18, now=now,
+                                                    max_age_ns=self.console.max_age_ns)
+                for index, (book_id, order) in enumerate(zip(pair, orders), 1):
+                    fact = self.evidence[book_id]
+                    order.update(order_id=f"{identity}-{index}", venue=str(book_id[0]),
+                                 instrument=str(book_id[2]), symbol=self.bindings[book_id]["symbol"],
+                                 capture_segment=Path(fact["raw_path"]).name,
+                                 raw_sequence=fact["raw_sequence"], raw_sha256=fact["raw_sha256"],
+                                 market_source=list(observations[index-1].market_source))
+            result = dict(schema="scanner_shadow_execution_v1", request_id=identity,
+                          budget_usdt=str(budget), quote_atomic_scale=18, base_atomic_scale=18,
+                          simulated=True, trading_qualified=False, at_utc_ns=str(self.utc_clock()), orders=orders)
+            atomic_json(path, result, 32768)
+            return result
+
     def _book_issue(self, identities, now):
         if any(i not in self.observations or not self._book_healthy(i, now) for i in identities):
             return "data_gap"
@@ -1450,8 +1507,10 @@ class ScannerRuntime:
         }
         self.paired_markets = {identity for pair in self.coverage_routes for identity in pair}
         # Keep small one-Venue diagnostic scopes usable.
-        self.diagnostic_markets = (selected if len(selected) <= ACTIVE_BOOKS
+        self.diagnostic_markets = (set(selected) if len(selected) <= ACTIVE_BOOKS
                                    and len({i[0] for i in selected}) == 1 else set())
+        if self.shadow_enabled:
+            self.diagnostic_markets.update(self._shadow_pair(selected))
         self.attempted = {}
         self.skew_retried.clear()
         self.round_remaining = set(self.coverage_routes)
@@ -1762,6 +1821,16 @@ class ScannerRuntime:
                     evidence[str(identity)].get("source_expires_ns", plan.valid_until_ns)
                     for identity in plan.pair))) for plan in plans)
                 evidence["evaluation"] = dict(self.evaluation.state, input_versions=versions)
+                if self.trial is not None:
+                    version = self.fees.version
+                    by_identity = {observation.identity: observation for observation in selected_observations}
+                    evidence["trial"] = [
+                        dict(pair=[list(map(str, identity)) for identity in pair],
+                             decisions=[self._trial_view(tuple(by_identity[identity] for identity in pair),
+                                                         direction, version, at_ns)
+                                        for direction in (1, -1)])
+                        for pair in pairs
+                    ]
                 self.cursor += 1
                 self.console.publish(session, self.cursor, selected_observations, plans, at_ns=at_ns,
                     evidence=evidence, plan_failures=failures, input_versions=versions, fx_rate=self._fx_rate(at_ns),
@@ -1772,12 +1841,34 @@ class ScannerRuntime:
                 with self.source.lock, self.lock:
                     self._sync_depth_streams(())
 
+    def _trial_view(self, legs, direction, version, now):
+        view = dict(direction=direction, fee_version=version)
+        buy = legs[0 if direction == 1 else 1]
+        sell = legs[1 if direction == 1 else 0]
+        if ((buy.venue, buy.kind), (sell.venue, sell.kind)) != ((1, "spot"), (21, "linear")):
+            return dict(view, reason="trial_execution_unsupported")
+        if buy.rules.quote_unit is None:
+            return dict(view, reason="trial_quote_unit_missing")
+        try:
+            fees = tuple(self.fees.rule(leg, version=version) for leg in legs)
+            orders, edge = trial_ioc(
+                legs, fees, direction=direction, at_ns=now,
+                max_quote_atoms=self.trial["max_quote"] * 10**buy.rules.quote_unit[1],
+                minimum_edge_bp=self.trial["minimum_edge_bp"],
+                max_age_ns=self.console.max_age_ns, max_skew_ns=self.console.max_skew_ns)
+        except ValueError as error:
+            return dict(view, reason=str(error))
+        return dict(view, orders=[dict(lots=str(lots), limit_ticks=str(ticks)) for lots, ticks in orders],
+                    edge_bp=economics.ratio(edge))
+
     def status(self):
         observations = []
         with self.console.lock, self.source.lock, self.lock:
+            now = self.clock()
+            shadow = self._shadow_status(now) if self.shadow_enabled else None
             coverage = None
+            scope_admission = []
             if self.console.desired == "running" and not self.console.settings_pending:
-                now = self.clock()
                 self._refresh_coverage_scope(self.console._selected(include_unavailable=True), now)
                 signals, reasons, focus = self._quote_priorities(now)
                 coverage, recent = self._coverage(now, signals, focus)
@@ -1792,9 +1883,30 @@ class ScannerRuntime:
                     sampled_at_ns=str(sampled) if sampled is not None else None,
                     sample_age_ms=(now-sampled)//1_000_000 if sampled is not None else None)
                     for pair, sampled, state, books, mode in recent]
+                if self.trial is not None:
+                    version = self.fees.version
+                    for row, (pair, _, state, _, _) in zip(coverage["routes"], recent):
+                        if state != "fresh" or self._book_issue(pair, now) is not None:
+                            continue
+                        legs = tuple(self.observations[identity] for identity in pair)
+                        row["trial"] = [self._trial_view(legs, direction, version, now)
+                                        for direction in (1, -1)]
                 coverage["depth_streams"] = [dict(venue=str(venue), endpoint=endpoint,
                     limit=stream.limit, targets=len(stream.targets))
                     for (venue, endpoint), stream in sorted(self.depth_streams.items())]
+                for index, scope in enumerate(self.console.config["scopes"]):
+                    selected = self.console._selected(include_unavailable=True, scope_index=index)
+                    available = selected - self.source.unavailable
+                    admitted = available & (self.paired_markets | self.diagnostic_markets)
+                    entered_assets = {str(self.source.registered[identity].rules.exposure_asset)
+                                      for identity in admitted}
+                    scope_admission.append(dict(venue=scope["venue"], environment=scope["environment"],
+                        product=scope["product"], selected=len(selected), admitted=len(admitted),
+                        unavailable=len(selected - available), unpaired=len(available - admitted),
+                        missing_assets=[asset for asset in scope["include_assets"] if asset not in entered_assets],
+                        blocked=[dict(symbol=self.bindings[identity]["symbol"], instrument=str(identity[2]),
+                                      reason="catalogue_unavailable" if identity in self.source.unavailable else "no_route")
+                                 for identity in sorted(selected - admitted, key=lambda i: self.bindings[i]["symbol"])]))
             scales = {int(a["identity"]): a["atomic_scale"] for a in self.source.assets}
             bases = {identity: row.get("asset_basis") for identity, row in self.evidence.items()}
             active = {i for i, worker in self.workers.items() if worker is not None} | self.pending.keys() | self.stream_markets.keys()
@@ -1820,7 +1932,9 @@ class ScannerRuntime:
                 bid_levels=len(book["bids"]), ask_levels=len(book["asks"]),
                 truncated=book["bids_truncated"] or book["asks_truncated"],
                 visible_at_ns=str(book["visible_at_ns"]), rules_version=str(o.rules.version)))
-        return dict(discovery=copy.deepcopy(self.discovery_status), active_subscriptions=len(active), coverage=coverage, routes=[
+        return dict(discovery=copy.deepcopy(self.discovery_status), active_subscriptions=len(active), coverage=coverage,
+                    scope_admission=scope_admission,
+                    **({"shadow": shadow} if self.shadow_enabled else {}), routes=[
                         dict(venue=str(adapter.venue), requested_environment=environment, actual_environment=actual,
                              endpoint=url, products=list(adapter.products))
                         for adapter in self.adapters.values() for environment, (url, actual) in adapter.routes.items()],

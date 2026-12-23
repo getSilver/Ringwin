@@ -235,7 +235,7 @@ class ControlPlaneApp:
                  projection_provider=None, ui_path=None, release_manager=None,
                  lifecycle_outbox=None, instance_source=None, scanner_console=None, asset_provider=None,
                  scanner_adapters=None, engine_strategy_reader=None, engine_strategy_authority=None,
-                 engine_strategy_query=None):
+                 engine_strategy_query=None, shadow_enabled=False):
         self.directory = directory
         self.clock = clock
         self.passphrases = owner_session.PassphraseStore(directory)
@@ -261,7 +261,7 @@ class ControlPlaneApp:
         self.exchange_settings_store = ExchangeSettings(Path(directory)/"exchange-settings.json", adapters=adapters)
         self.scanner_runtime = None
         if scanner_console is None:
-            self.scanner_runtime = ScannerRuntime(directory, adapters=adapters,
+            self.scanner_runtime = ScannerRuntime(directory, adapters=adapters, shadow_enabled=shadow_enabled,
                 asset_provider=asset_provider if asset_provider is not None else
                 getattr(projection_provider, "asset_bindings", None))
             scanner_console = self.scanner_runtime.console
@@ -293,6 +293,8 @@ class ControlPlaneApp:
                          "result": record.get("lifecycle_result", {})})
         self._command_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
+        self._login_lock = threading.Lock()
+        self._pending_totp: tuple[str, str, int] | None = None
 
     # -- authentication ---------------------------------------------------
 
@@ -309,17 +311,46 @@ class ControlPlaneApp:
         return 200, {"ok": True, "totp_secret": secret}
 
     def login(self, passphrase: str, code: str, client_identity: str) -> tuple[int, dict]:
-        if not self.rate_limiter.check(client_identity, self.clock):
-            return 429, {"ok": False, "error": "rate limited"}
-        if not self.passphrases.verify(passphrase, self.clock) \
-                or not self.totp.verify(code, self.clock):
-            self.rate_limiter.record_failure(client_identity, self.clock)
-            return 401, {"ok": False, "error": "invalid credentials"}
-        self.rate_limiter.record_success(client_identity)
-        token = self.sessions.issue(self.clock)
-        csrf = secrets.token_urlsafe(32)
-        self.csrf_by_token_hash[hashlib.sha256(token.encode()).hexdigest()] = csrf
-        return 200, {"ok": True, "session_token": token, "csrf_token": csrf}
+        with self._login_lock:
+            if not self.rate_limiter.check(client_identity, self.clock):
+                return 429, {"ok": False, "error": "rate limited"}
+            if (not isinstance(passphrase, str) or not isinstance(code, str)
+                    or not self.passphrases.verify(passphrase, self.clock) or not self._verify_login_code(code)):
+                self.rate_limiter.record_failure(client_identity, self.clock)
+                return 401, {"ok": False, "error": "invalid credentials"}
+            self.rate_limiter.record_success(client_identity)
+            token = self.sessions.issue(self.clock)
+            self._pending_totp = None
+            csrf = secrets.token_urlsafe(32)
+            self.csrf_by_token_hash[hashlib.sha256(token.encode()).hexdigest()] = csrf
+            return 200, {"ok": True, "session_token": token, "csrf_token": csrf}
+
+    def _verify_login_code(self, code: str) -> bool:
+        return self.totp.verify(code, self.clock)
+
+    def change_passphrase(self, headers: dict, request: dict, client_identity: str) -> tuple[int, dict]:
+        with self._login_lock:
+            status, body = self.authorize(headers)
+            if status != 200:
+                return status, body
+            if not isinstance(request, dict) or set(request) != {"current_passphrase", "new_passphrase"}:
+                return 400, {"ok": False, "error": "invalid passphrase change request"}
+            current, new = request["current_passphrase"], request["new_passphrase"]
+            if not isinstance(current, str) or not isinstance(new, str) or len(new) < 12 or new == current:
+                return 400, {"ok": False, "error": "new passphrase must differ and be at least 12 characters"}
+            if not self.rate_limiter.check(client_identity, self.clock):
+                return 429, {"ok": False, "error": "rate limited"}
+            try:
+                if not self.passphrases.verify(current, self.clock):
+                    self.rate_limiter.record_failure(client_identity, self.clock)
+                    return 400, {"ok": False, "error": "incorrect current passphrase"}
+                self.sessions.revoke()
+                self.csrf_by_token_hash.clear()
+                self.passphrases.replace(new)
+            except OSError:
+                return 503, {"ok": False, "error": "passphrase storage unavailable"}
+            self.rate_limiter.record_success(client_identity)
+            return 200, {"ok": True}
 
     def authorize(self, headers: dict) -> tuple[int, dict]:
         headers = {name.lower(): value for name, value in headers.items()}
@@ -342,6 +373,53 @@ class ControlPlaneApp:
         if not self.sessions.renew(token, clock):
             return 401, {"ok": False, "error": "session revoked"}
         return 200, {"ok": True, "token_hash": token_hash}
+
+    def two_factor_status(self, headers: dict) -> tuple[int, dict]:
+        status, body = self.authorize(headers)
+        if status != 200:
+            return status, body
+        return 200, {"ok": True, "configured": os.path.isfile(self.totp.path)}
+
+    def enroll_two_factor(self, headers: dict, request: dict, client_identity: str) -> tuple[int, dict]:
+        with self._login_lock:
+            status, body = self.authorize(headers)
+            if status != 200:
+                return status, body
+            if os.path.isfile(self.totp.path):
+                return 409, {"ok": False, "error": "totp already configured"}
+            if not isinstance(request, dict):
+                return 400, {"ok": False, "error": "invalid enrollment request"}
+            if not self.rate_limiter.check(client_identity, self.clock):
+                return 429, {"ok": False, "error": "rate limited"}
+            token_hash = body["token_hash"]
+            action = request.get("action")
+            if action == "begin":
+                passphrase = request.get("current_passphrase")
+                if not isinstance(passphrase, str) or not self.passphrases.verify(passphrase, self.clock):
+                    self.rate_limiter.record_failure(client_identity, self.clock)
+                    return 400, {"ok": False, "error": "incorrect current passphrase"}
+                secret = owner_session.generate_totp_secret()
+                self._pending_totp = (token_hash, secret, self.clock() + 300)
+                return 200, {"ok": True, "totp_secret": secret}
+            if action != "confirm":
+                return 400, {"ok": False, "error": "invalid enrollment request"}
+            pending = self._pending_totp
+            if not pending or pending[0] != token_hash or pending[2] <= self.clock():
+                return 409, {"ok": False, "error": "totp enrollment expired"}
+            code = request.get("code")
+            if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
+                return 400, {"ok": False, "error": "invalid totp code"}
+            try:
+                if not self.totp.enroll(pending[1], code, self.clock):
+                    self.rate_limiter.record_failure(client_identity, self.clock)
+                    return 400, {"ok": False, "error": "invalid totp code"}
+            except FileExistsError:
+                return 409, {"ok": False, "error": "totp already configured"}
+            except OSError:
+                return 503, {"ok": False, "error": "totp storage unavailable"}
+            self._pending_totp = None
+            self.rate_limiter.record_success(client_identity)
+            return 200, {"ok": True, "configured": True}
 
     def logout(self, headers: dict) -> tuple[int, dict]:
         status, body = self.authorize(headers)
@@ -646,6 +724,8 @@ class ControlPlaneApp:
                     result = console.pause()
                 elif operation == "configure":
                     result = console.configure(request["payload"])
+                elif operation == "shadow_execute" and self.scanner_runtime and self.scanner_runtime.shadow_enabled:
+                    result = self.scanner_runtime.execute_shadow(request["payload"])
                 elif operation == "history":
                     payload = request["payload"]
                     if type(payload) is not dict:
@@ -835,7 +915,7 @@ def make_handler(app: ControlPlaneApp):
                 status, response = handler_fn(body)
             except (ValueError, KeyError, json.JSONDecodeError) as error:
                 status, response = 400, {"ok": False, "error": str(error)}
-            extra = {}
+            extra = {"Cache-Control": "no-store"} if self.path == "/api/auth/two-factor" else {}
             if (getattr(handler_fn, "__name__", "") == "_handle_login"
                     and response.get("ok")):
                 extra["Set-Cookie"] = (
@@ -875,6 +955,10 @@ def make_handler(app: ControlPlaneApp):
                 "/setup": lambda: self._post(lambda body: app.setup(body.get("passphrase", ""))),
                 "/login": lambda: self._post(self._handle_login),
                 "/logout": lambda: self._post(lambda body: app.logout(dict(self.headers))),
+                "/api/auth/passphrase": lambda: self._post(
+                    lambda body: app.change_passphrase(dict(self.headers), body, self.client_address[0])),
+                "/api/auth/two-factor": lambda: self._post(
+                    lambda body: app.enroll_two_factor(dict(self.headers), body, self.client_address[0])),
                 "/risk-warning": lambda: self._post(
                     lambda body: app.risk_warning(dict(self.headers), body)),
                 "/command": lambda: self._post(
@@ -909,6 +993,7 @@ def make_handler(app: ControlPlaneApp):
             routes = {
                 "/operator-records": lambda: self._get(app.operator_records),
                 "/api/credentials": lambda: self._get(app.credentials),
+                "/api/auth/two-factor": lambda: self._get(app.two_factor_status),
                 "/api/projection": lambda: self._get(app.projection),
                 "/api/releases": lambda: self._get(app.releases),
                 "/api/strategy-instances": lambda: self._get(app.strategy_instances),

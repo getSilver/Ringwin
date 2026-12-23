@@ -373,7 +373,7 @@ fn replayCapture(init: std.process.Init, path: []const u8, session: u64, target:
     defer store.close(init.io);
     var audit: capture.Audit = .{ .allocator = init.gpa, .target = target, .allow_incomplete_tail = target == null };
     defer audit.deinit();
-    try audit.run(store.interface(), init.io, .{ .domain = .raw_ingress, .id = session });
+    try audit.runPublished(store, init.io, .{ .domain = .raw_ingress, .id = session });
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &buffer);
     if (target) |sequence| {

@@ -250,7 +250,7 @@ class ScannerConsole:
                 environment=row["environment"]))
         return scanner.Scope(max(1, int(config["version"])), members=tuple(members))
 
-    def _selected(self, *, include_unavailable=False):
+    def _selected(self, *, include_unavailable=False, scope_index=None):
         if self.settings_pending:
             raise ValueError("exchange settings reconciliation pending")
         scope = self._scope()
@@ -265,10 +265,13 @@ class ScannerConsole:
                            and row.get("setting_id", s["identity"]) == s["identity"] for s in settings):
                     raise ValueError("scanner scope requires saved exchange setting")
         with self.source.lock:
+            members = list(zip(self.config["scopes"], scope.members))
+            if scope_index is not None:
+                members = [members[scope_index]]
             for identity, observed in self.source.registered.items():
                 if not include_unavailable and identity in self.source.unavailable:
                     continue
-                for row, member in zip(self.config["scopes"], scope.members):
+                for row, member in members:
                     # Depth is evaluated per fresh publication, not on catalogue admission.
                     match = (observed.venue == int(row["venue"]) and observed.kind == row["product"]
                              and observed.environment == row["environment"])

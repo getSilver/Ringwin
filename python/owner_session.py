@@ -85,6 +85,12 @@ class PassphraseStore:
     def set(self, passphrase: str) -> None:
         if self.exists():
             raise PermissionError("passphrase already initialized")
+        self._write(passphrase, create_only=True)
+
+    def replace(self, passphrase: str) -> None:
+        self._write(passphrase, create_only=False)
+
+    def _write(self, passphrase: str, *, create_only: bool) -> None:
         if len(passphrase) < 12:
             raise ValueError("passphrase must be at least 12 characters")
         salt = secrets.token_bytes(16)
@@ -95,7 +101,7 @@ class PassphraseStore:
             "n": SCRYPT_N, "r": SCRYPT_R, "p": SCRYPT_P,
             "hash": digest.hex(),
         }
-        _write_private_atomic(self.path, json.dumps(payload), create_only=True)
+        _write_private_atomic(self.path, json.dumps(payload), create_only=create_only)
 
     def verify(self, passphrase: str, clock=default_clock) -> bool:
         if not self.exists():
@@ -134,23 +140,39 @@ class TotpStore:
         with open(self.path) as handle:
             return handle.read().strip()
 
+    def enroll(self, secret: str, code: str, clock=default_clock) -> bool:
+        with self._verify_lock:
+            if os.path.exists(self.path):
+                raise FileExistsError("totp already initialized")
+            now = clock()
+            counter = self._matching_counter(secret, code, now, set())
+            if counter is None:
+                return False
+            self._write_consumed({counter}, now)
+            self._write_secret(secret)
+            return True
+
     def verify(self, code: str, clock=default_clock) -> bool:
         with self._verify_lock:
             if not os.path.exists(self.path) or not code.isdigit():
                 return False
-            code = code.zfill(TOTP_DIGITS)
             now = clock()
             consumed = self._read_consumed(now)
-            for offset in range(-TOTP_WINDOW_STEPS, TOTP_WINDOW_STEPS + 1):
-                counter = (now // TOTP_STEP) + offset
-                if counter in consumed:
-                    continue
-                expected = hotp(self.read_secret(), counter)
-                if hmac.compare_digest(expected.zfill(TOTP_DIGITS), code):
-                    consumed.add(counter)
-                    self._write_consumed(consumed, now)
-                    return True
-            return False
+            counter = self._matching_counter(self.read_secret(), code, now, consumed)
+            if counter is None:
+                return False
+            consumed.add(counter)
+            self._write_consumed(consumed, now)
+            return True
+
+    @staticmethod
+    def _matching_counter(secret: str, code: str, now: int, consumed: set[int]) -> int | None:
+        code = code.zfill(TOTP_DIGITS)
+        for offset in range(-TOTP_WINDOW_STEPS, TOTP_WINDOW_STEPS + 1):
+            counter = now // TOTP_STEP + offset
+            if counter not in consumed and hmac.compare_digest(hotp(secret, counter).zfill(TOTP_DIGITS), code):
+                return counter
+        return None
 
     def _read_consumed(self, now: int) -> set[int]:
         if not os.path.exists(self.consumed_path):

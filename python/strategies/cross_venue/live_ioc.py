@@ -12,6 +12,7 @@ from opportunity_scanner.fee_schedules import FeeSchedules
 from opportunity_scanner.scanner_evaluation import EvaluationInputs, system_evaluation_clock_id
 from strategies.cross_venue import arbitrage_baseline as baseline
 from strategies.cross_venue.arbitrage_evaluation import _DecodedBooks
+from strategies.cross_venue.arbitrage_admission import trial_ioc
 from strategies.cross_venue.arbitrage_cycle import excess_lots
 from strategies.cross_venue.arbitrage_economics import InstrumentRules, sweep
 from strategy_api import ExactLimitPrice, FeeCheckedIntentGroup, IntentGroup, OrderIntent, OrderQuery
@@ -37,6 +38,9 @@ class LiveIOC:
         self.max_age = baseline.uint(config["max_book_age_ns"], 1)
         self.max_skew = baseline.uint(config["max_leg_skew_ns"], 1)
         self.hold_ns = baseline.uint(config["hold_ns"]) if "hold_ns" in config else None
+        self.repeat_cycles = config.get("repeat_cycles", False)
+        if type(self.repeat_cycles) is not bool or (self.repeat_cycles and self.hold_ns is None):
+            raise ValueError("repeated IOC cycles require a holding interval")
         self.exit_slippage_ppm = baseline.uint(config.get("exit_slippage_ppm", 0))
         if self.exit_slippage_ppm >= 1_000_000:
             raise ValueError("invalid shadow IOC exit protection")
@@ -51,6 +55,8 @@ class LiveIOC:
             for field in ("tick_quote_atoms_per_base_atom", "base_atoms_per_lot"):
                 rule[field] = Fraction(rule[field])
             rule["quote_unit"] = tuple(rule["quote_unit"])
+            if "settlement" in rule:
+                rule["settlement"] = tuple(rule["settlement"])
             rules = InstrumentRules(**rule)
             self.legs[rules.instrument] = Observation(leg["venue"], int(leg["account"], 16), leg["product"],
                                                       rules, None, False)
@@ -62,13 +68,24 @@ class LiveIOC:
             raise ValueError("shadow IOC does not open a spot sell")
         self.key = pair, config["direction"], "taker_taker", None
         self.fee_path = Path(config["manual_fees"])
-        path = Path(config["evaluation_inputs"])
-        if not self.fee_path.is_absolute() or not path.is_absolute():
+        self.trial = config.get("trial")
+        self.inputs = None
+        if self.trial is None:
+            path = Path(config["evaluation_inputs"])
+            clock_id = system_evaluation_clock_id()
+            if clock_id is None:
+                raise ValueError("shadow IOC evaluation clock unavailable")
+            if not path.is_absolute():
+                raise ValueError("shadow IOC inputs require absolute paths")
+            self.inputs = EvaluationInputs(path, clock_id)
+        else:
+            if set(self.trial) - {"max_quote_atoms"} != {"minimum_edge_bp"} or self.hold_ns is None:
+                raise ValueError("shadow IOC trial requires edge and a holding interval")
+            if "max_quote_atoms" in self.trial:
+                baseline.uint(self.trial["max_quote_atoms"], 1)
+            baseline.uint(self.trial["minimum_edge_bp"])
+        if not self.fee_path.is_absolute():
             raise ValueError("shadow IOC inputs require absolute paths")
-        clock_id = system_evaluation_clock_id()
-        if clock_id is None:
-            raise ValueError("shadow IOC evaluation clock unavailable")
-        self.inputs = EvaluationInputs(path, clock_id)
         self.books = {}
         self.reason = None
         self.next_intent_sequence = 1
@@ -90,7 +107,8 @@ class LiveIOC:
         self.next_intent_sequence = saved["next"]
         self.opening = saved.get("opening")
         self.books.clear()
-        self.inputs.books.clear()
+        if self.inputs is not None:
+            self.inputs.books.clear()
 
     def on_event(self, event):
         self.update_market(event)
@@ -116,7 +134,8 @@ class LiveIOC:
             self.books.pop(instrument, None)
         else:
             return None
-        self.inputs.remember_observations(self.observations())
+        if self.inputs is not None:
+            self.inputs.remember_observations(self.observations())
         return instrument
 
     def observations(self):
@@ -128,6 +147,44 @@ class LiveIOC:
             self.reason = reason
         return ()
 
+    def opening_members(self, route, entry_orders):
+        return tuple(OrderIntent(self.next_intent_sequence + index, route.portfolio, leg.account,
+                                 leg.instrument, "buy" if (index == 0) == (route.direction == 1) else "sell",
+                                 "ioc", False, lots, leg.limit_price(ticks))
+                     for index, (leg, (lots, ticks)) in enumerate(zip(route.legs, entry_orders)))
+
+    def emit_opening(self, group, valid_until):
+        if time.monotonic_ns() >= valid_until:
+            return self.wait("evaluation_expired")
+        self.opening = self.next_intent_sequence
+        self.next_intent_sequence += 2
+        return (group,)
+
+    def trial_opening(self, route, observations, schedules, at):
+        version = schedules.version
+        buy = 0 if route.direction == 1 else 1
+        quote_budget = self.trial.get("max_quote_atoms")
+        if quote_budget is None:
+            quote_budget = route.legs[buy].available_atoms // observations[buy].rules.settlement_factor
+            if quote_budget <= 0:
+                return self.wait("route_funds_insufficient")
+        try:
+            fees = tuple(schedules.rule(leg, version=version) for leg in observations)
+            orders, _ = trial_ioc(observations, fees, direction=route.direction, route=route, at_ns=at,
+                                  max_age_ns=self.max_age, max_skew_ns=self.max_skew, max_quote_atoms=quote_budget,
+                                  minimum_edge_bp=self.trial["minimum_edge_bp"])
+        except ValueError as error:
+            return self.wait(str(error))
+        members = self.opening_members(route, orders)
+        charges = {(leg.account, leg.rules.instrument): (fee.fee_asset, fee.taker_ppm)
+                   for leg, fee in zip(observations, fees)}
+        if any(member.limit_price is None for member in members) or not route.affords(members, charges):
+            return self.wait("route_funds_insufficient")
+        valid_until = min(min(leg.rules.valid_until_ns,
+                              leg.depth["visible_at_ns"] + self.max_age)
+                          for leg in observations)
+        return self.emit_opening(FeeCheckedIntentGroup(members, version), valid_until)
+
     def restore_committed_cycle(self, event):
         view = json.loads(event.payload_bytes)
         if view["next_intent"] is None or view["barrier"] != event.sequence:
@@ -137,7 +194,7 @@ class LiveIOC:
             cycle, = view["cycles"]
             self.opening = cycle["first_sequence"]
         elif view["last_closed"] is not None:
-            self.opening = view["last_closed"]
+            self.opening = None if self.repeat_cycles else view["last_closed"]
 
     def manage_cycle(self, event):
         view = json.loads(event.payload_bytes)
@@ -228,6 +285,12 @@ class LiveIOC:
     def on_event_with_route_funds(self, event, funds):
         instrument = self.update_market(event)
         if self.opening is not None:
+            if self.repeat_cycles and event.event_type == 9:
+                cycle = json.loads(event.payload_bytes)
+                if (cycle["barrier"] == event.sequence and not cycle["recovery"]
+                        and cycle["last_closed"] == self.opening):
+                    self.opening = None
+                    return self.wait("cycle_closed")
             receipt = funds.opening_receipt(self.opening)
             if receipt.status == "reserved" and self.hold_ns is not None:
                 return self.manage_cycle(event) if event.event_type == 9 else ()
@@ -252,18 +315,22 @@ class LiveIOC:
         for bound, leg in zip(route.legs, observations):
             rules = leg.rules
             product = "spot" if leg.kind == "spot" else "isolated_linear"
+            settlement = rules.settlement[0] if rules.settlement else rules.quote_asset
             if ((bound.rules_version, bound.product, bound.base_asset, bound.settlement_asset,
-                 bound.settlement_scale) != (rules.version, product, rules.base_asset, rules.quote_asset,
-                                            rules.quote_unit[1])
-                    or bound.tick_atoms != rules.tick_quote_atoms_per_base_atom * 10**self.base_scale
+                 bound.settlement_scale) != (rules.version, product, rules.base_asset, settlement,
+                                            rules.settlement_unit[1])
+                    or bound.tick_atoms != rules.tick_quote_atoms_per_base_atom * rules.settlement_factor * 10**self.base_scale
                     or Fraction(bound.quantity_numerator, bound.quantity_denominator) * 10**self.base_scale
                     != rules.base_atoms_per_lot):
                 return self.wait("route_rules_changed")
         try:
-            self.inputs.fees = FeeSchedules(self.fee_path)
+            schedules = FeeSchedules(self.fee_path)
         except (OSError, ValueError):
             return self.wait("fee_schedule_unavailable")
         at = time.monotonic_ns()
+        if self.trial is not None:
+            return self.trial_opening(route, observations, schedules, at)
+        self.inputs.fees = schedules
         plans, failures, _ = self.inputs.build(
             observations, at_ns=at, max_age_ns=self.max_age, max_skew_ns=self.max_skew,
             bindings={}, pairs=(pair,), candidate_key=self.key,
@@ -283,10 +350,7 @@ class LiveIOC:
             if not result.allowed:
                 reason = result.reason
                 continue
-            members = tuple(OrderIntent(self.next_intent_sequence + index, route.portfolio, leg.account,
-                                        leg.instrument, "buy" if (index == 0) == (route.direction == 1) else "sell",
-                                        "ioc", False, lots, leg.limit_price(ticks))
-                            for index, (leg, (lots, ticks)) in enumerate(zip(route.legs, plan.entry_orders)))
+            members = self.opening_members(route, plan.entry_orders)
             fees = tuple(self.inputs.fees.rule(leg, version=plan.fee_version) for leg in observations)
             charges = {(leg.account, leg.rules.instrument): (fee.fee_asset, fee.taker_ppm)
                        for leg, fee in zip(observations, fees)}
@@ -300,8 +364,4 @@ class LiveIOC:
                 selected = rank, FeeCheckedIntentGroup(members, plan.fee_version), valid_until
         if selected is None:
             return self.wait(reason)
-        if time.monotonic_ns() >= selected[2]:
-            return self.wait("evaluation_expired")
-        self.opening = self.next_intent_sequence
-        self.next_intent_sequence += 2
-        return (selected[1],)
+        return self.emit_opening(selected[1], selected[2])

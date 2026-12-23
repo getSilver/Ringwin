@@ -134,7 +134,7 @@ class EngineStrategyAuthority:
 @contextmanager
 def open_node_web(*, directory, ui_path, port, projection, command_server, release_manager=None,
                   lifecycle_outbox=None, instance_source=None, engine_strategy_reader=None,
-                  engine_strategy_authority=None, engine_strategy_query=None):
+                  engine_strategy_authority=None, engine_strategy_query=None, shadow_enabled=False):
     """Open the Web control plane. The node drives committed input via app.instance_manager."""
     if instance_source is not None and instance_source.authority is None:
         raise ValueError("strategy instance access requires node authority")
@@ -148,7 +148,7 @@ def open_node_web(*, directory, ui_path, port, projection, command_server, relea
                               lifecycle_outbox=lifecycle_outbox, instance_source=instance_source,
                               engine_strategy_reader=engine_strategy_reader,
                               engine_strategy_authority=engine_strategy_authority,
-                              engine_strategy_query=engine_strategy_query)
+                              engine_strategy_query=engine_strategy_query, shadow_enabled=shadow_enabled)
         cleanup.callback(app.scanner_runtime.close)
         if app.instance_manager is not None:
             cleanup.callback(app.instance_manager.close)
@@ -187,6 +187,7 @@ def main():
     parser.add_argument("--core-directory", type=Path, help="Directory containing the core shard journals")
     parser.add_argument("--projection-probe", type=Path, default=DEFAULT_PROJECTION_PROBE)
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--shadow", action="store_true", help="Enable the isolated BTC virtual execution pilot")
     parser.add_argument("--engine-authority-fd", type=int,
                         help="Supervisor-provided relay for engine strategy queries and pair approval changes")
     parser.add_argument("--engine-pair-approval", action="store_true",
@@ -196,6 +197,8 @@ def main():
     args = parser.parse_args()
     if (args.engine_pair_approval or args.native_strategy_config) and args.engine_authority_fd is None:
         parser.error("strategy mutations require --engine-authority-fd")
+    if args.shadow and args.engine_authority_fd is not None:
+        parser.error("--shadow requires a standalone scanner")
     args.directory.mkdir(parents=True, exist_ok=True)
     core_directory = args.core_directory or args.directory
     if not core_directory.is_dir():
@@ -216,7 +219,7 @@ def main():
             command_server=CommandServer(key), release_manager=releases, instance_source=source,
             engine_strategy_reader=authority.instances if authority and source is None else None,
             engine_strategy_authority=authority if args.engine_pair_approval else None,
-            engine_strategy_query=authority.request if authority else None))
+            engine_strategy_query=authority.request if authority else None, shadow_enabled=args.shadow))
         print("Web control plane: http://127.0.0.1:" + str(server.server_port), flush=True)
         try:
             server.serve_forever()

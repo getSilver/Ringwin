@@ -1288,6 +1288,14 @@ pub const LinuxFileAdapter = struct {
         return .{ .dir = self.dir, .entry = entry };
     }
 
+    /// Read the authenticated committed prefix of a capture without changing its files.
+    pub fn replayPublishedPrefix(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, consumer: SegmentConsumer) !u64 {
+        const stream = try self.loadStreamAtManifest(io, identity, false, true);
+        const committed = stream.committed_barrier;
+        try self.replaySegmentRange(io, identity, 0, std.math.maxInt(usize), consumer, true);
+        return committed;
+    }
+
     fn loadStreamAtManifest(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, create: bool, pinned: bool) !*Stream {
         if (findStream(&self.streams, identity, false)) |stream| return stream else |_| {}
         try self.loadManifest(io);
@@ -1643,6 +1651,11 @@ pub const LinuxFileAdapter = struct {
         return replaySegmentsAfterImpl(context, io, identity, 0, std.math.maxInt(usize), consumer);
     }
 
+    fn replaySegmentsAfterImpl(context: *anyopaque, io: std.Io, identity: StreamIdentity, barrier: u64, byte_budget: usize, consumer: SegmentConsumer) anyerror!void {
+        const self: *LinuxFileAdapter = @ptrCast(@alignCast(context));
+        return self.replaySegmentRange(io, identity, barrier, byte_budget, consumer, false);
+    }
+
     fn openReplayImpl(context: *anyopaque, io: std.Io, allocator: std.mem.Allocator, identity: StreamIdentity, after: u64, through: u64, budget: usize) anyerror!ReplayCursor {
         const self: *LinuxFileAdapter = @ptrCast(@alignCast(context));
         var store_failed = true;
@@ -1699,8 +1712,7 @@ pub const LinuxFileAdapter = struct {
         };
     }
 
-    fn replaySegmentsAfterImpl(context: *anyopaque, io: std.Io, identity: StreamIdentity, barrier: u64, byte_budget: usize, consumer: SegmentConsumer) anyerror!void {
-        const self: *LinuxFileAdapter = @ptrCast(@alignCast(context));
+    fn replaySegmentRange(self: *LinuxFileAdapter, io: std.Io, identity: StreamIdentity, barrier: u64, byte_budget: usize, consumer: SegmentConsumer, published_prefix: bool) !void {
         var consumer_failed = false;
         errdefer {
             if (!consumer_failed) self.gate = .closed;
@@ -1730,10 +1742,17 @@ pub const LinuxFileAdapter = struct {
             last = receipt.latest_first_sequence - 1;
         }
         if (index == 0 and (last != 0 or !std.mem.allEqual(u8, &root, 0))) return error.ArchiveRootConflict;
-        const include_active = stream.journal.records != 0 and stream.journal.last_sequence > barrier;
-        const active_bytes = stream.journal.bytes();
+        const include_active = if (published_prefix)
+            stream.committed_barrier > @max(barrier, active.archived_barrier)
+        else
+            stream.journal.records != 0 and stream.journal.last_sequence > barrier;
+        var active_bytes: []const u8 = &.{};
         if (include_active) {
-            if (stream.journal.last_sequence != stream.committed_barrier) return error.UncommittedReplaySegment;
+            if (!published_prefix and stream.journal.last_sequence != stream.committed_barrier) return error.UncommittedReplaySegment;
+            active_bytes = if (published_prefix)
+                stream.journal.bytes()[0..stream.committedPrefix().len]
+            else
+                stream.journal.bytes();
             total = try std.math.add(usize, total, active_bytes.len);
         }
         if (total > byte_budget) return error.ReplayByteBudgetExceeded;
@@ -1752,7 +1771,7 @@ pub const LinuxFileAdapter = struct {
         if (include_active) {
             const bytes = self.replay_scratch[0..active_bytes.len];
             @memcpy(bytes, active_bytes);
-            const reader = try verifyRecords(bytes, firstSequence(stream), stream.committed_barrier, stream.journal.sealed, stream.committed_barrier);
+            const reader = try verifyRecords(bytes, firstSequence(stream), stream.committed_barrier, !published_prefix and stream.journal.sealed, stream.committed_barrier);
             consumer.consume(reader) catch |err| {
                 consumer_failed = true;
                 return err;

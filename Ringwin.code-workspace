@@ -1,0 +1,15 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"path": "../RingwinUi"
+		}
+	],
+	"settings": {
+		"git.ignoreLimitWarning": true,
+		"telemetry.feedback.enabled": false,
+		"telemetry.editStats.enabled": false
+	}
+}

@@ -257,23 +257,28 @@ def _fill_prefix(fills, lots):
         lots -= take
 
 
-def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capacity, fees, at_ns, max_age_ns):
+def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capacity, fees, at_ns, max_age_ns,
+                    *, direction=None):
     """Yield paired order lots and the entry fills used to build each scenario set."""
     first, second = (Fraction(o.rules.base_atoms_per_lot) for o in legs)
     ratio = second / first
     steps = ratio.numerator, ratio.denominator
     unit = first * steps[0]
-    a, z = route.legs
-    if (not e.compatible_exposure(legs[0].rules, legs[1].rules)
-            or Fraction(a.quantity_numerator, a.quantity_denominator) * steps[0]
-            != Fraction(z.quantity_numerator, z.quantity_denominator) * steps[1]):
+    if not e.compatible_exposure(legs[0].rules, legs[1].rules):
         raise b.Rejected("route_quantity_units")
-    buy = 0 if route.direction == 1 else 1
+    if route is not None:
+        a, z = route.legs
+        if (Fraction(a.quantity_numerator, a.quantity_denominator) * steps[0]
+                != Fraction(z.quantity_numerator, z.quantity_denominator) * steps[1]):
+            raise b.Rejected("route_quantity_units")
+        direction = route.direction
+    mode = route.mode if route is not None else "taker_taker"
+    buy = 0 if direction == 1 else 1
     fee = fees[buy]
     base_rate = Fraction(0)
     if legs[buy].kind == "spot" and fee and fee.fee_asset == legs[buy].rules.base_asset:
         role = "maker_first" if buy == 0 else "maker_second"
-        base_rate = Fraction(fee.maker_ppm if route.mode == role else fee.taker_ppm, 1_000_000)
+        base_rate = Fraction(fee.maker_ppm if mode == role else fee.taker_ppm, 1_000_000)
     if base_rate:
         if base_rate >= 1:
             return
@@ -285,15 +290,16 @@ def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capa
         atom_size = legs[buy].rules.base_atoms_per_lot
         return sum(n * atom_size - e.ceil_atoms(n * atom_size * base_rate)
                    for _, n in _fill_prefix(depth[buy], lots))
-    for index, (leg, o, step, limit, fee) in enumerate(zip(route.legs, legs, steps, entry_limits, fees)):
+    for index, (o, step, limit, fee) in enumerate(zip(legs, steps, entry_limits, fees)):
         rule = o.rules
-        if (leg.rules_version, leg.base_asset, leg.settlement_asset) != (
+        leg = route.legs[index] if route is not None else None
+        if leg is not None and (leg.rules_version, leg.base_asset, leg.settlement_asset) != (
                 rule.version, rule.base_asset, rule.settlement[0] if rule.settlement else rule.quote_asset):
             raise b.Rejected("route_rules")
         if not o.continuous or not rule.valid_from_ns <= at_ns < rule.valid_until_ns:
             return
-        side = "buy" if (index == 0) == (route.direction == 1) else "sell"
-        maker = route.mode == ("maker_first" if index == 0 else "maker_second")
+        side = "buy" if index == buy else "sell"
+        maker = mode == ("maker_first" if index == 0 else "maker_second")
         book = o.depth
         if not 0 <= at_ns - book["visible_at_ns"] < max_age_ns:
             return
@@ -319,13 +325,15 @@ def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capa
         charge = None if fee is None else (fee.fee_asset, fee.maker_ppm if maker else fee.taker_ppm)
         # At a fixed protected price the required cash is monotone. Reducing
         # margin exemptions can only disappear as lots increase.
-        bottom, top = 0, maximum
-        while bottom < top:
-            middle = (bottom + top + 1) // 2
-            if leg.affords_at(middle, side, limit, charge):
-                bottom = middle
-            else:
-                top = middle - 1
+        bottom = maximum
+        if leg is not None:
+            bottom, top = 0, maximum
+            while bottom < top:
+                middle = (bottom + top + 1) // 2
+                if leg.affords_at(middle, side, limit, charge):
+                    bottom = middle
+                else:
+                    top = middle - 1
         if bottom < minimum:
             return
         if net_spot:
@@ -369,6 +377,52 @@ def _quantity_tiers(route, legs, entry_limits, minimum_notionals, max_base, capa
                 continue
             lots[buy] = left
         yield count * unit, tuple(lots), tuple(tuple(_fill_prefix(f, n)) for f, n in zip(depth, lots))
+
+
+def trial_ioc(legs, fees, *, direction, max_quote_atoms, minimum_edge_bp,
+              at_ns, max_age_ns, max_skew_ns, route=None):
+    """Price a two-leg IOC from visible depth, using committed funds when supplied."""
+    buy = 0 if direction == 1 else 1
+    sell = 1 - buy
+    buy_rules, sell_rules = legs[buy].rules, legs[sell].rules
+    if (legs[sell].kind == "spot" or buy_rules.quote_asset != sell_rules.quote_asset
+            or not e.compatible_quotes(buy_rules, sell_rules)):
+        raise b.Rejected("trial_unsupported_pair")
+    if any(not leg.continuous or leg.book is None for leg in legs):
+        raise b.Rejected("trial_book_missing")
+    books = tuple(leg.depth for leg in legs)
+    if abs(books[0]["visible_at_ns"] - books[1]["visible_at_ns"]) > max_skew_ns:
+        raise b.Rejected("data_skew")
+    levels = tuple(book["asks" if index == buy else "bids"] for index, book in enumerate(books))
+    if not all(levels):
+        raise b.Rejected("trial_book_missing")
+    limits = tuple(side[0][0] for side in levels)
+    buy_price = limits[buy] * buy_rules.tick_quote_atoms_per_base_atom
+    max_base = max_quote_atoms / buy_price
+    reason = "trial_insufficient_depth_or_funds"
+    for _, lots, fills in _quantity_tiers(route, legs, limits, (0, 0), max_base, 4, fees, at_ns, max_age_ns,
+                                          direction=direction):
+        notionals = tuple(sum(leg.rules.notional(price, count) for price, count in levels)
+                          for leg, levels in zip(legs, fills))
+        costs = 0
+        for index, (leg, fee, levels) in enumerate(zip(legs, fees, fills)):
+            rules = leg.rules
+            if index == buy and leg.kind == "spot" and fee.fee_asset == rules.base_asset:
+                continue  # The quantity tier already paid the fee by buying extra spot lots.
+            for price, count in levels:
+                fee_budget = None
+                if fee.fee_asset == (rules.settlement[0] if rules.settlement else rules.quote_asset):
+                    fee_budget = (route.legs[index].available_atoms if route is not None else
+                                  e.ceil_atoms(max_quote_atoms * rules.settlement_factor))
+                charge = e.estimate_fee(rules, fee, ticks=price, lots=count, role="taker", now_ns=at_ns,
+                                        quote_atoms_per_fee_atom=rules.fee_valuation(fee.fee_asset, price, None),
+                                        available_fee_atoms=fee_budget)
+                costs += charge.quote_atoms
+        edge = e.edge_bp(notionals[sell] - notionals[buy] - costs, notionals[buy])
+        if notionals[buy] <= max_quote_atoms and edge >= minimum_edge_bp:
+            return tuple(zip(lots, limits)), edge
+        reason = "trial_entry_edge"
+    raise b.Rejected(reason)
 
 
 class Admission:

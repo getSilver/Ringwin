@@ -127,41 +127,6 @@ pub fn replayCommittedAfter(store: durable.Store, io: std.Io, stream: durable.St
     const recovered = try store.recover(io, stream);
     if (recovered.gate != .open or recovered.last_sequence == 0 or recovered.last_sequence != recovered.committed_barrier)
         return error.RawIngressUnavailable;
-    const Walker = struct {
-        consumer: ReplayConsumer,
-        after: u64,
-        next_sequence: u64,
-        fn segment(ptr: *anyopaque, segment_reader: journal.Reader) !void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            var reader = segment_reader;
-            while (true) switch (try reader.next()) {
-                .end => break,
-                .record => |entry| {
-                    if (entry.sequence <= self.after) continue;
-                    if (entry.sequence != self.next_sequence) return error.InvalidRawIngress;
-                    if (entry.type_id != record_type or entry.schema_version != production_contract.journal_schema_version or entry.payload.len < header_bytes)
-                        return error.InvalidRawIngress;
-                    if (get(u16, entry.payload, 0) != schema_version) return error.InvalidRawIngress;
-                    const length: usize = get(u32, entry.payload, 4);
-                    if (length > max_frame_bytes or entry.payload.len != header_bytes + length) return error.InvalidRawIngress;
-                    const frame = entry.payload[header_bytes..];
-                    var digest: [32]u8 = undefined;
-                    std.crypto.hash.sha2.Sha256.hash(frame, &digest, .{});
-                    if (!std.mem.eql(u8, &digest, entry.payload[40..72])) return error.InvalidRawIngress;
-                    try self.consumer.consume(entry.sequence, .{
-                        .source_session = get(u64, entry.payload, 8),
-                        .origin = get(u16, entry.payload, 2),
-                        .receive_time_utc_ns = get(u64, entry.payload, 16),
-                        .monotonic_time_ns = get(u64, entry.payload, 24),
-                        .wall_time_utc_ns = get(u64, entry.payload, 32),
-                        .byte_len = @intCast(length),
-                        .sha256 = digest,
-                    }, frame);
-                    self.next_sequence = try std.math.add(u64, self.next_sequence, 1);
-                },
-            };
-        }
-    };
     if (after > recovered.committed_barrier) return error.InvalidRawIngress;
     var walker: Walker = .{ .consumer = consumer, .after = after, .next_sequence = try std.math.add(u64, after, 1) };
     if (after != 0)
@@ -172,6 +137,49 @@ pub fn replayCommittedAfter(store: durable.Store, io: std.Io, stream: durable.St
         try Walker.segment(&walker, try journal.Reader.init(recovered.tail));
     if (walker.next_sequence != try std.math.add(u64, recovered.last_sequence, 1)) return error.InvalidRawIngress;
 }
+
+/// Replay a scanner capture using only the records covered by its published barrier.
+pub fn replayCapturePrefix(store: *durable.LinuxFileAdapter, io: std.Io, stream: durable.StreamIdentity, consumer: ReplayConsumer) !void {
+    var walker: Walker = .{ .consumer = consumer, .after = 0, .next_sequence = 1 };
+    const committed = try store.replayPublishedPrefix(io, stream, .{ .ptr = &walker, .consume_fn = Walker.segment });
+    if (walker.next_sequence != try std.math.add(u64, committed, 1)) return error.InvalidRawIngress;
+}
+
+const Walker = struct {
+    consumer: ReplayConsumer,
+    after: u64,
+    next_sequence: u64,
+    fn segment(ptr: *anyopaque, segment_reader: journal.Reader) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        var reader = segment_reader;
+        while (true) switch (try reader.next()) {
+            .end => break,
+            .record => |entry| {
+                if (entry.sequence <= self.after) continue;
+                if (entry.sequence != self.next_sequence) return error.InvalidRawIngress;
+                if (entry.type_id != record_type or entry.schema_version != production_contract.journal_schema_version or entry.payload.len < header_bytes)
+                    return error.InvalidRawIngress;
+                if (get(u16, entry.payload, 0) != schema_version) return error.InvalidRawIngress;
+                const length: usize = get(u32, entry.payload, 4);
+                if (length > max_frame_bytes or entry.payload.len != header_bytes + length) return error.InvalidRawIngress;
+                const frame = entry.payload[header_bytes..];
+                var digest: [32]u8 = undefined;
+                std.crypto.hash.sha2.Sha256.hash(frame, &digest, .{});
+                if (!std.mem.eql(u8, &digest, entry.payload[40..72])) return error.InvalidRawIngress;
+                try self.consumer.consume(entry.sequence, .{
+                    .source_session = get(u64, entry.payload, 8),
+                    .origin = get(u16, entry.payload, 2),
+                    .receive_time_utc_ns = get(u64, entry.payload, 16),
+                    .monotonic_time_ns = get(u64, entry.payload, 24),
+                    .wall_time_utc_ns = get(u64, entry.payload, 32),
+                    .byte_len = @intCast(length),
+                    .sha256 = digest,
+                }, frame);
+                self.next_sequence = try std.math.add(u64, self.next_sequence, 1);
+            },
+        };
+    }
+};
 
 fn put(comptime T: type, bytes: []u8, offset: usize, value: T) void {
     std.mem.writeInt(T, bytes[offset..][0..@sizeOf(T)], value, .little);

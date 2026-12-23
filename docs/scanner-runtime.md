@@ -8,6 +8,33 @@ Python 跨场所策略实现位于 `python/strategies/cross_venue/`，机会扫�
 
 ## 启动
 
+### Linux 远程试运行
+
+在 Linux 主机准备 RingWin 源码、`.zig-version` 指定的 Zig、Python 3.11 或更新版本及 `venv` 模块，并上传 RingwinUi 运行 `npm ci` 和 `npm run build` 后生成的整个 `dist/`。用运行扫描器的普通用户执行下列命令，状态目录应专用于这次扫描部署。
+
+```bash
+bash tools/deploy-scanner-linux.sh prepare "$HOME/ringwin-scanner-state" /path/to/RingwinUi/dist
+bash tools/deploy-scanner-linux.sh run "$HOME/ringwin-scanner-state" /path/to/RingwinUi/dist
+```
+
+`prepare` 安装 WebSocket 依赖并构建两个扫描所需的 Zig 程序。`run` 前台启动现有 Web 控制面。首次启动在终端设置 Owner 口令并保存 TOTP 信息。日常重启只运行 `run`，更新源码时先停止进程再执行 `prepare`。启动后扫描仍需在 Web 页面显式开启。
+
+在本机另开终端执行 `ssh -N -L 8765:127.0.0.1:8765 <user>@<host>`，然后打开 `http://127.0.0.1:8765`。
+
+### BTC 影子执行试运行
+
+独立扫描节点可用 `control_plane_node.py --shadow` 启用 BTC 试运行。服务器上使用 [ringwin-scanner.service](../deploy/systemd/ringwin-scanner.service) 时，程序、两个 Zig 二进制和 UI 分别装入 `/opt/ringwin-scanner/app/python`、`/opt/ringwin-scanner/app/zig-out/bin` 和 `/opt/ringwin-scanner/app/ui`，Python 虚拟环境位于 `/opt/ringwin-scanner/venv`。服务使用 `ringwin-scanner` 系统用户和 `/var/lib/ringwin-scanner` 状态目录，Web 继续监听本地回环。重启后通过 Web 重新开启扫描。
+
+在生产公共行情的扫描范围内选择 OKX BTC-USDT 现货与 Hyperliquid BTC 标准永续。OwnerSession 可向 `POST /api/scanner` 发送 `shadow_execute`，带正常的认证 Cookie 和 `X-Owner-CSRF`。
+
+```json
+{"operation":"shadow_execute","payload":{"request_id":"83e3ec1592d540ec9db8c05c505ed71a","budget_usdt":"100"}}
+```
+
+认证后的 `GET /api/scanner` 在 `market.shadow` 提供双腿盘口状态及当前毛价差基点。试运行按两腿共同的最小数量单位，用新鲜且时间对齐的盘口模拟现货买入和永续卖出。预算限制买腿，虚拟 IOC 只消耗有明确数量的可见盘口。两张虚拟订单和逐档成交随原始行情摘要一起保存到 `scanner-shadow/<request_id>.json`。相同请求身份和预算返回原回执。该模式没有真实下单通道，也没有费率、延迟、排队、资金或完整平仓模型。触发由 Owner 发起，BTC 试运行可以独立于核心资产登记取证。正式跨所机会的生成和完整策略评估沿用现有登记及评估规则。
+
+### Windows
+
 ```powershell
 python -m pip install "websockets>=15,<16"
 python tools/zig-entry.py build-exe src/runtime/scanner_market_node.zig -O ReleaseSafe --stack 536870912 "-femit-bin=zig-out/bin/ringwin-scanner-market.exe"

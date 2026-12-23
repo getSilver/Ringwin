@@ -24,6 +24,9 @@ _Avoid_: HostSessionIdentity, process id, strategy name
 承载同一 DecisionDomain 内一组 Python 中低频 StrategyInstance 的隔离运行归属；其故障不得阻塞交易核心或其他 StrategyHost。
 _Avoid_: Python worker, strategy thread
 
+**动态原生策略进程**:
+单个动态原生 StrategyInstance 的隔离运行归属，持有该实例的 StrategyPrivateState 并提出候选订单意图。进程故障撤销该实例的交易授权，恢复原实例时沿用其 StrategyInstanceIdentity。
+
 **StrategyHostFramedBridge**:
 由 Zig HostSupervisor 拥有、经匿名单向 pipe 与 Python 交换有界版本化帧的 IPC 桥；Zig 在发送 input batch 前及接收 strategy output 后校验完整帧、会话、序列、容量与 cursor，Python 只获得自有 `bytes`。Python 不得获得共享内存句柄、指针、映射大小或原子游标。
 _Avoid_: StrategyHostAtomicBridge, Python atomic cursor, zero-copy strategy view, shared-memory capability

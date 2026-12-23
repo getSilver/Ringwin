@@ -127,6 +127,15 @@ pub const Audit = struct {
     }
     pub fn run(self: *Audit, store: durable.Store, io: std.Io, stream: durable.StreamIdentity) !void {
         try raw.replayCommitted(store, io, stream, self.consumer());
+        try self.finish();
+    }
+
+    pub fn runPublished(self: *Audit, store: *durable.LinuxFileAdapter, io: std.Io, stream: durable.StreamIdentity) !void {
+        try raw.replayCapturePrefix(store, io, stream, self.consumer());
+        try self.finish();
+    }
+
+    fn finish(self: *Audit) !void {
         // A write fault after a header does not invalidate an earlier complete capture.
         if (self.remaining != 0 and !self.matched and !self.allow_incomplete_tail) return error.IncompleteCapture;
         if (self.target != null and !self.matched) return error.CaptureNotFound;
